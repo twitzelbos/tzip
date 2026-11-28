@@ -88,6 +88,11 @@ struct ServerState {
     /// client's If-Match actually matches. Lets a test force
     /// the concurrent-writer code path without racing threads.
     force_complete_412: bool,
+    /// Same idea for the single-PUT (`PutObject`) path. Lets a
+    /// test assert the same CAS invariants (exit non-zero, object
+    /// unchanged) on the single-PUT fallback branch, which has
+    /// its own If-Match code path.
+    force_put_412: bool,
     /// Per-verb request counts. `get_count` lets the probe-trim
     /// regression test assert that `tzip u` doesn't fan out
     /// into one LFH probe per kept entry.
@@ -125,6 +130,12 @@ impl ServerGuard {
     fn force_complete_412(&self) {
         self.state.lock().unwrap().force_complete_412 = true;
     }
+    /// Mirror of `force_complete_412` for the single-PUT path.
+    /// The next `PutObject` returns 412 and the object stays
+    /// byte-identical.
+    fn force_put_412(&self) {
+        self.state.lock().unwrap().force_put_412 = true;
+    }
     fn upload_count(&self) -> usize {
         self.state.lock().unwrap().uploads.len()
     }
@@ -156,6 +167,7 @@ fn serve_mock_s3_mpu(bucket: &str, key: &str, fixture: Vec<u8>) -> ServerGuard {
         uploads: BTreeMap::new(),
         etag_counter: 0,
         force_complete_412: false,
+        force_put_412: false,
         get_count: 0,
     }));
     let state_srv = Arc::clone(&state);
@@ -536,6 +548,16 @@ fn handle_put_object(mut req: tiny_http::Request, state: &Arc<Mutex<ServerState>
 
     let new_etag = {
         let mut s = state.lock().unwrap();
+        // Force-412 hook: simulate a concurrent writer that
+        // flipped the object between the client's open and this
+        // PUT, so the server would reject it with a stale
+        // If-Match. Mirrors the `force_complete_412` hook on the
+        // multipart path.
+        if s.force_put_412 {
+            drop(s);
+            let _ = req.respond(tiny_http::Response::empty(tiny_http::StatusCode(412)));
+            return;
+        }
         if let Some(wanted) = if_match {
             if wanted != s.etag {
                 drop(s);
@@ -999,6 +1021,70 @@ fn s3_append_fails_cleanly_on_etag_mismatch_without_mutating_object() {
         server.current_etag(),
         initial_etag,
         "object etag must not change on a 412"
+    );
+}
+
+#[test]
+fn s3_append_fails_cleanly_on_etag_mismatch_single_put_without_mutating_object() {
+    // Mirror of `s3_append_fails_cleanly_on_etag_mismatch_without_mutating_object`
+    // for the single-PUT branch. The multipart test proves the
+    // CAS invariants hold when `tzip u` takes the multipart path;
+    // this one proves they also hold when `tzip u` takes the
+    // single-PUT fallback (small combined body, per PR #113's
+    // SINGLE_PUT_MAX_TOTAL threshold).
+    //
+    // The invariant we want on BOTH paths:
+    //   (1) `tzip u` exits non-zero when the CAS check fails
+    //   (2) The live object's body + ETag are byte-identical to
+    //       what the second writer left there — no partial
+    //       composed-archive bytes leak into S3.
+    let tmp = tempfile::tempdir().unwrap();
+    // Tiny archive — stays below SINGLE_PUT_MAX_TOTAL (32 MiB)
+    // combined with the tiny new entry, so `tzip u` picks the
+    // single-PUT branch.
+    fs::write(tmp.path().join("a.txt"), b"first-write\n").unwrap();
+    run_tzip_create(tmp.path(), &["create", "out.zip", "a.txt", "-q"]);
+    let initial_body = fs::read(tmp.path().join("out.zip")).unwrap();
+    assert!(initial_body.len() < 5 * 1024 * 1024);
+
+    let server = serve_mock_s3_mpu("mybucket", "out.zip", initial_body.clone());
+    let initial_etag = server.current_etag();
+
+    // Arm the single-PUT 412 hook before tzip runs.
+    server.force_put_412();
+
+    fs::write(tmp.path().join("new.txt"), b"concurrent-single-put\n").unwrap();
+    let env = env_s3(&server);
+    let env_ref = env_s3_refs(&env);
+    let (ok, _stdout, stderr) = run_tzip(
+        tmp.path(),
+        &["u", "s3://mybucket/out.zip", "new.txt"],
+        &env_ref,
+    );
+    // (1) non-zero exit
+    assert!(
+        !ok,
+        "tzip u must fail when PutObject returns 412: {}",
+        stderr
+    );
+    assert!(
+        stderr.to_lowercase().contains("precondition")
+            || stderr.contains("PutObject")
+            || stderr.contains("put_object")
+            || stderr.contains("412"),
+        "stderr must surface the single-PUT CAS failure: {}",
+        stderr
+    );
+    // (2) object body and etag unchanged
+    assert_eq!(
+        server.current_body(),
+        initial_body,
+        "object body must not change on a 412 in the single-PUT path"
+    );
+    assert_eq!(
+        server.current_etag(),
+        initial_etag,
+        "object etag must not change on a 412 in the single-PUT path"
     );
 }
 

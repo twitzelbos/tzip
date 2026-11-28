@@ -975,6 +975,11 @@ impl CreateArgs {
 
         let password = resolve_password(self.password.as_deref(), self.password_file.as_deref())?;
 
+        // Only mutated inside the `--apfs-device` cfg block below.
+        #[cfg_attr(
+            not(all(feature = "raw-apfs", any(target_os = "macos", target_os = "linux"))),
+            allow(unused_mut)
+        )]
         let mut paths = self.paths;
         #[cfg(all(feature = "raw-apfs", any(target_os = "macos", target_os = "linux")))]
         {
@@ -1753,18 +1758,8 @@ impl JqArgs {
     }
 }
 
-/// Resolve the user's `--cache-dir` + `--cache-size-mb` flags into
-/// an `IndexCacheSpec`. `cache_dir = None` → caching disabled;
-/// `cache_dir = Some(empty)` → platform default path; otherwise the
-/// given directory.
-pub(crate) fn cache_spec_from_flags(
-    dir: Option<PathBuf>,
-    size_mb: u64,
-) -> Option<crate::indexcache::IndexCacheSpec> {
-    cache_spec_from_flags_with_ram(dir, size_mb, None)
-}
-
-/// Same as `cache_spec_from_flags` but takes an explicit RAM-tier
+/// Resolve `--cache-dir` + `--cache-size-mb` into an
+/// `IndexCacheSpec`, with an explicit RAM-tier
 /// budget. `ram_mb = Some(0)` disables the RAM tier; `None` uses the
 /// Phase-6b default (64 MB). Called by the subcommands that expose
 /// `--cache-ram-mb`.

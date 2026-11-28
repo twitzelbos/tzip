@@ -114,7 +114,7 @@ pub fn run_update_s3(opts: Options) -> Result<()> {
     }
 
     // ── 1. Open archive; capture ETag + cd_offset + tail ─────
-    let mut source = S3Source::open(spec)
+    let source = S3Source::open(spec)
         .with_context(|| format!("open s3 archive {}", archive_url))?;
     let source_etag = source
         .fingerprint()

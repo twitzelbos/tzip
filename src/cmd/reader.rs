@@ -8,10 +8,11 @@
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[allow(unused_imports)]
 use crate::decompress::ReadMethod;
 use crate::sources::{http::HttpSource, s3::S3Source};
 use crate::zipreader::{method_from_id, stream_entry_source_to, Archive, ReadEntry};
@@ -132,9 +133,10 @@ pub(crate) struct OpenedArchive {
 
 impl OpenedArchive {
     /// Consume the wrapper, returning the underlying `Archive`.
-    /// Used by sites (mount) that don't need the remote fingerprint
-    /// — the mount keeps one source for its lifetime, so the
-    /// per-worker If-Match pinning doesn't apply.
+    /// Used by mount (FUSE3 on Linux, FSKit on macOS); dead
+    /// on platforms / feature-combos that compile neither mount
+    /// backend.
+    #[allow(dead_code)]
     pub(crate) fn into_archive(self) -> Archive {
         self.arch
     }

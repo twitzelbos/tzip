@@ -134,7 +134,7 @@ fn serve_file(file_path: PathBuf, support_ranges: bool) -> ServerGuard {
 }
 
 fn serve_one(req: tiny_http::Request, body: &[u8], support_ranges: bool) {
-    use tiny_http::{Header, Response, StatusCode};
+    use tiny_http::{Response, StatusCode};
 
     let is_head = matches!(req.method(), tiny_http::Method::Head);
 

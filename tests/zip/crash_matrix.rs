@@ -223,7 +223,6 @@ fn crash_undo_rejects_short_header() {
     // worlds outcome.
     let tmp = tempfile::tempdir().unwrap();
     make_base_archive(tmp.path());
-    let archive = tmp.path().join("out.zip");
     let undo = tmp.path().join("out.zip.tzip-undo");
 
     // Fabricate a one-byte undo file.

@@ -79,11 +79,6 @@ impl Node {
             Node::Dir { path, .. } | Node::File { path, .. } => path,
         }
     }
-    fn mode(&self) -> Option<u32> {
-        match self {
-            Node::Dir { mode, .. } | Node::File { mode, .. } => *mode,
-        }
-    }
     fn set_path(&mut self, new_path: String) {
         match self {
             Node::Dir { path, .. } | Node::File { path, .. } => *path = new_path,

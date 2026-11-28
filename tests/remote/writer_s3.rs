@@ -188,7 +188,7 @@ fn serve_mock_s3_mpu(bucket: &str, key: &str, fixture: Vec<u8>) -> ServerGuard {
 }
 
 fn handle(
-    mut req: tiny_http::Request,
+    req: tiny_http::Request,
     state: &Arc<Mutex<ServerState>>,
     upload_id_counter: &Arc<AtomicU64>,
 ) {

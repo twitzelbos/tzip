@@ -1206,26 +1206,31 @@ fn encode_delete_tail(
 /// `UploadPart`). Produces one composed object atomically via
 /// `CompleteMultipartUpload`.
 ///
-/// Part-sizing rules (v1):
-///   * A keep-range ≥ `COPY_THRESHOLD` AND client-buffer empty
-///     → direct `UploadPartCopy`. Zero bytes cross the client.
-///   * Otherwise GET the range client-side, accumulate in
-///     `client_buffer`. When the buffer exceeds
-///     `2 × UPLOAD_PART_SIZE`, emit a 16 MiB `UploadPart` and
-///     keep the remainder for the next flush. The reserve keeps
-///     the next-emitted chunk ≥ `MIN_PART_SIZE`.
-///   * After all keep-ranges, splice in the temp bytes (new
-///     entries + CDR). Same accumulator discipline.
-///   * Final flush drains whatever's left into the last part
-///     (exempt from `MIN_PART_SIZE`).
+/// Part-sizing rules for each keep-range (`size` ≥ `COPY_THRESHOLD`
+/// means "eligible for server-side copy"; `MIN_PART_SIZE` is S3's
+/// 5-MiB non-last-part floor):
 ///
-/// Edge case not handled: `client_buffer` has 0 < len <
-/// `MIN_PART_SIZE` when the next source is a big-enough
-/// keep-range. A future optimization could "steal" bytes from
-/// the front of that keep-range to pad `client_buffer` up to
-/// `MIN_PART_SIZE`, flush, then `UploadPartCopy` the remainder.
-/// For v1 we take the simple fallback: GET the whole range and
-/// keep accumulating.
+///   * `size ≥ COPY_THRESHOLD` AND client buffer empty
+///     → direct `UploadPartCopy`. Zero bytes cross the client.
+///   * `size ≥ COPY_THRESHOLD` AND buffer has ≥ `MIN_PART_SIZE`
+///     → flush the buffer as a valid non-last part, then
+///       `UploadPartCopy`.
+///   * `size ≥ COPY_THRESHOLD` AND buffer has 0 < len <
+///     `MIN_PART_SIZE` AND `size - (MIN_PART_SIZE - buffer.len())
+///     ≥ MIN_PART_SIZE`
+///     → *steal-pad*: GET the first few bytes of the keep-range
+///       into the buffer to pad it up to `MIN_PART_SIZE`, flush,
+///       then `UploadPartCopy` the remainder. Keeps the copy
+///       optimization alive even when a small keep-range or
+///       Phase-B tail precedes a big one.
+///   * Otherwise (small range, or steal would leave < MIN_PART_SIZE
+///     remainder): GET the whole range client-side, accumulate in
+///     `client_buffer`, emit 16-MiB `UploadPart`s when the buffer
+///     exceeds `2 × UPLOAD_PART_SIZE`.
+///
+/// After Phase A, Phase B splices in the temp bytes (new entries +
+/// CDR) with the same accumulator discipline. Final flush drains
+/// whatever's left as the last part (exempt from `MIN_PART_SIZE`).
 #[allow(clippy::too_many_arguments)]
 fn multipart_rebuild_with_deletes(
     target: &S3Target,
@@ -1285,13 +1290,20 @@ fn multipart_rebuild_with_deletes(
             Ok(())
         };
 
-        // ── Phase A: keep-ranges in source order ──
-        for &(start, end) in keep_ranges {
-            let size = end - start;
-            if client_buffer.is_empty() && size >= COPY_THRESHOLD {
-                // Direct UploadPartCopy. Split into MAX_COPY_PART_SIZE
-                // chunks if the range is larger, keeping each chunk
-                // ≥ MIN_PART_SIZE.
+        // Inline helper: emit `[start, end)` as one or more
+        // `UploadPartCopy` parts, chunking at `MAX_COPY_PART_SIZE`
+        // if the range is bigger than that. Each chunk ≥ `MIN_PART_SIZE`.
+        //
+        // Callers must ensure `client_buffer` is empty before
+        // invoking — this writes parts whose numbers must land
+        // in strict order between whatever flush preceded and
+        // whatever follows.
+        let mut emit_upload_part_copy =
+            |parts: &mut Vec<CompletedPart>,
+             part_number: &mut u32,
+             start: u64,
+             end: u64|
+             -> Result<()> {
                 let mut cursor = start;
                 while cursor < end {
                     let remaining = end - cursor;
@@ -1306,7 +1318,7 @@ fn multipart_rebuild_with_deletes(
                     if !quiet {
                         eprintln!(
                             "tzip: upload-part-copy #{}  bytes {}-{} ({} MiB)",
-                            part_number,
+                            *part_number,
                             cursor,
                             end_inclusive,
                             this_part / (1024 * 1024)
@@ -1314,39 +1326,120 @@ fn multipart_rebuild_with_deletes(
                     }
                     let etag = target.upload_part_copy(
                         &upload_id,
-                        part_number,
+                        *part_number,
                         cursor,
                         end_inclusive,
                         source_etag,
                     )?;
-                    parts.push(CompletedPart { part_number, etag });
-                    part_number += 1;
+                    parts.push(CompletedPart {
+                        part_number: *part_number,
+                        etag,
+                    });
+                    *part_number += 1;
                     cursor += this_part;
                 }
-            } else {
-                // Client-side GET for small keep-ranges, or when
-                // client_buffer is non-empty (we can't skip the
-                // flush without violating MIN_PART_SIZE).
-                let before = client_buffer.len();
-                client_buffer.resize(before + size as usize, 0);
-                client_src
-                    .seek(SeekFrom::Start(start))
-                    .context("seek s3 source to keep-range start")?;
-                client_src
-                    .read_exact(&mut client_buffer[before..])
-                    .context("read keep-range bytes from s3 source")?;
+                Ok(())
+            };
 
-                // Flush in 16 MiB chunks, keeping ≥ MIN_PART_SIZE
-                // reserve so the eventual last emit is still valid.
-                while client_buffer.len() >= (UPLOAD_PART_SIZE + MIN_PART_SIZE) as usize {
+        // ── Phase A: keep-ranges in source order ──
+        for &(start, end) in keep_ranges {
+            let size = end - start;
+
+            // Case 1 — big-enough keep-range, buffer empty:
+            //   direct `UploadPartCopy`. Cheapest path; zero
+            //   bytes cross the client.
+            if size >= COPY_THRESHOLD && client_buffer.is_empty() {
+                emit_upload_part_copy(&mut parts, &mut part_number, start, end)?;
+                continue;
+            }
+
+            // Case 2 — big-enough keep-range, buffer has
+            //   ≥ MIN_PART_SIZE: flush the buffer as a valid
+            //   non-last part, then `UploadPartCopy` the range.
+            if size >= COPY_THRESHOLD && client_buffer.len() >= MIN_PART_SIZE as usize {
+                let n = client_buffer.len();
+                flush_chunk(
+                    &mut parts,
+                    &mut part_number,
+                    &mut client_buffer,
+                    n,
+                    "kept bytes (flush before copy)",
+                )?;
+                emit_upload_part_copy(&mut parts, &mut part_number, start, end)?;
+                continue;
+            }
+
+            // Case 3 — big-enough keep-range, buffer has
+            //   0 < len < MIN_PART_SIZE: steal the first
+            //   `(MIN_PART_SIZE - buffer.len())` bytes from the
+            //   range's front, flush the padded buffer as a
+            //   valid part, then copy the REMAINDER server-side
+            //   — but only if the remainder itself is still
+            //   ≥ MIN_PART_SIZE. Otherwise fall through to the
+            //   simple "GET everything client-side" case.
+            if size >= COPY_THRESHOLD
+                && !client_buffer.is_empty()
+                && client_buffer.len() < MIN_PART_SIZE as usize
+            {
+                let steal = MIN_PART_SIZE - client_buffer.len() as u64;
+                if size - steal >= MIN_PART_SIZE {
+                    // GET the first `steal` bytes of the keep-range
+                    // into the client buffer and flush the now-
+                    // ≥ MIN_PART_SIZE padded part.
+                    let before = client_buffer.len();
+                    client_buffer.resize(before + steal as usize, 0);
+                    client_src
+                        .seek(SeekFrom::Start(start))
+                        .context("seek s3 source for steal-pad")?;
+                    client_src
+                        .read_exact(&mut client_buffer[before..])
+                        .context("read steal-pad bytes from s3 source")?;
+                    let n = client_buffer.len();
                     flush_chunk(
                         &mut parts,
                         &mut part_number,
                         &mut client_buffer,
-                        UPLOAD_PART_SIZE as usize,
-                        "kept bytes",
+                        n,
+                        "kept bytes (steal-padded)",
                     )?;
+                    emit_upload_part_copy(
+                        &mut parts,
+                        &mut part_number,
+                        start + steal,
+                        end,
+                    )?;
+                    continue;
                 }
+                // Remainder would be < MIN_PART_SIZE — stealing
+                // would strand a sub-5-MiB chunk we can't flush
+                // except as the final part. Fall through to GET
+                // the whole range.
+            }
+
+            // Case 4 — client-side fallback. Covers:
+            //   * small keep-ranges (< COPY_THRESHOLD)
+            //   * Case 3's "remainder too small" fall-through
+            //   * post-tail small chunks (doesn't apply here;
+            //     Phase B handles them)
+            let before = client_buffer.len();
+            client_buffer.resize(before + size as usize, 0);
+            client_src
+                .seek(SeekFrom::Start(start))
+                .context("seek s3 source to keep-range start")?;
+            client_src
+                .read_exact(&mut client_buffer[before..])
+                .context("read keep-range bytes from s3 source")?;
+
+            // Flush in 16 MiB chunks, keeping ≥ MIN_PART_SIZE
+            // reserve so the eventual last emit is still valid.
+            while client_buffer.len() >= (UPLOAD_PART_SIZE + MIN_PART_SIZE) as usize {
+                flush_chunk(
+                    &mut parts,
+                    &mut part_number,
+                    &mut client_buffer,
+                    UPLOAD_PART_SIZE as usize,
+                    "kept bytes",
+                )?;
             }
         }
 

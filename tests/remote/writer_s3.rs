@@ -1378,6 +1378,122 @@ fn s3_delete_rejects_deleting_every_entry() {
 }
 
 #[test]
+fn s3_delete_small_then_big_keep_range_uses_steal_pad() {
+    // Case 3 of multipart_rebuild_with_deletes: a SMALL keep-range
+    // precedes a BIG one, with a deleted entry in between. The
+    // naive v1 would GET the whole big range client-side; this
+    // test guards the steal-pad optimization that:
+    //   (a) puts the small range into client_buffer
+    //   (b) steals the first MIN_PART_SIZE - buffer.len() bytes
+    //       from the big range to pad the buffer up to
+    //       MIN_PART_SIZE
+    //   (c) flushes the padded buffer as a non-last part
+    //   (d) UploadPartCopy's the big range's remainder
+    //       server-side (zero bytes cross the client for that
+    //       remainder)
+    //
+    // Assertion: `upload-part-copy` appears in the stderr even
+    // though a small keep-range preceded a big one — i.e., the
+    // optimization fired and we didn't fall through to GET-
+    // everything.
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Archive layout: [small][deleted-mid][big][deleted-tail]
+    //   * small     — 1 KiB, kept     → tiny first keep-range
+    //   * deleted-mid — a few KiB, DELETED (separates the two kept ranges)
+    //   * big       — 20×2 MiB = 40 MiB corpus, kept → big keep-range
+    //   * deleted-tail — also deleted, so the big keep-range
+    //     ends at cd_offset cleanly
+    //
+    // Why we need deleted-tail: without it, the big corpus
+    // reaches cd_offset directly and the keep-range coalesces
+    // with any suffix — doesn't affect the test, but keeps the
+    // diagram symmetric.
+    fs::write(tmp.path().join("small.txt"), vec![0x41u8; 1024]).unwrap();
+    fs::write(tmp.path().join("deleted-mid.txt"), vec![0x42u8; 4096]).unwrap();
+    let corpus = tmp.path().join("corpus");
+    make_big_corpus(&corpus);
+    fs::write(tmp.path().join("deleted-tail.txt"), vec![0x43u8; 4096]).unwrap();
+    run_tzip_create(
+        tmp.path(),
+        &[
+            "create",
+            "out.zip",
+            "small.txt",
+            "deleted-mid.txt",
+            "corpus",
+            "deleted-tail.txt",
+            "-m",
+            "store",
+            "-q",
+        ],
+    );
+    let initial_body = fs::read(tmp.path().join("out.zip")).unwrap();
+    let server = serve_mock_s3_mpu("mybucket", "out.zip", initial_body);
+
+    let env = env_s3(&server);
+    let env_ref = env_s3_refs(&env);
+    let (ok, _stdout, stderr) = run_tzip(
+        tmp.path(),
+        &[
+            "u",
+            "--delete",
+            "deleted-mid.txt",
+            "--delete",
+            "deleted-tail.txt",
+            "s3://mybucket/out.zip",
+        ],
+        &env_ref,
+    );
+    assert!(
+        ok,
+        "small-then-big delete failed (expected steal-pad to succeed): {}",
+        stderr
+    );
+
+    // The steal-pad marker in stderr proves the optimization
+    // fired. Without the optimization we'd see only
+    // "kept bytes" (Case 4 fallthrough).
+    assert!(
+        stderr.contains("steal-padded"),
+        "stderr must surface the steal-pad case: {}",
+        stderr
+    );
+    // And an UploadPartCopy still runs — on the big range's
+    // REMAINDER after the steal.
+    assert!(
+        stderr.contains("upload-part-copy"),
+        "steal-pad should preserve server-side copy for the remainder: {}",
+        stderr
+    );
+
+    // Byte-level correctness: kept entries should round-trip.
+    let (ok, body, _) = run_tzip(
+        tmp.path(),
+        &["cat", "s3://mybucket/out.zip", "small.txt"],
+        &env_ref,
+    );
+    assert!(ok);
+    assert_eq!(body, vec![0x41u8; 1024], "small.txt body wrong after steal-pad");
+
+    let (ok, body, _) = run_tzip(
+        tmp.path(),
+        &[
+            "cat",
+            "s3://mybucket/out.zip",
+            "corpus/page_000.bin",
+        ],
+        &env_ref,
+    );
+    assert!(ok);
+    // page_000.bin content in make_big_corpus: for i=0,
+    // body[j] = (0.wrapping_mul(97) + j as u32) as u8 = j as u8.
+    // First bytes: 0, 1, 2, 3, ...
+    assert_eq!(body.len(), 2 * 1024 * 1024);
+    assert_eq!(&body[..4], &[0u8, 1, 2, 3]);
+}
+
+#[test]
 fn s3_delete_large_keep_range_uses_upload_part_copy() {
     // When the surviving bytes form a large contiguous range,
     // the delete path uses server-side `UploadPartCopy` for that

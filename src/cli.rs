@@ -42,6 +42,9 @@ pub enum Cmd {
     Create(CreateArgs),
 
     /// Modify an existing ZIP: add / replace entries, delete entries via `--delete`.
+    /// Works against local archives and `s3://bucket/key.zip` targets; `s3://`
+    /// updates are atomic (CompleteMultipartUpload with `If-Match`) and avoid
+    /// staging the whole object locally.
     U(UpdateArgs),
 
     /// List entries in an archive.
@@ -314,6 +317,10 @@ pub struct UpdateArgs {
     pub walk_jobs: Option<usize>,
 
     /// Delete archive entries matching this glob. Repeatable.
+    /// Works against local archives and `s3://bucket/key.zip` targets;
+    /// an `s3://` delete rewrites the CDR with shifted offsets and
+    /// assembles the composed object server-side via UploadPartCopy
+    /// over surviving byte ranges.
     #[arg(long)]
     pub delete: Vec<String>,
 

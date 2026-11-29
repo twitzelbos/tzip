@@ -525,17 +525,18 @@ Rebuild mode is inherently atomic — the temp file either lands via
 
 ### Updating an `s3://` archive
 
-`tzip u s3://bucket/key.zip ...` adds entries to a ZIP living in S3
-without staging the whole object locally. The append mode's
+`tzip u s3://bucket/key.zip ...` adds (and now deletes) entries in a ZIP
+living in S3 without staging the whole object locally. The append mode's
 truncate-at-cd_offset trick doesn't translate to S3 directly (objects
 are immutable), so tzip does the morally-equivalent dance via
 multipart upload with server-side part-copy:
 
 1. `CreateMultipartUpload` opens a staging slot; the live object is
    untouched.
-2. `UploadPartCopy` ranges copy the archive's prefix (bytes
-   `0 .. cd_offset`) into the staging upload server-side — no bytes
-   transit your machine.
+2. `UploadPartCopy` ranges copy the archive's kept bytes into the
+   staging upload server-side — no bytes transit your machine. For
+   pure append this is a single range `0 .. cd_offset`; for delete
+   it's one range per surviving contiguous span.
 3. `UploadPart` streams the new LFH+body records plus the rebuilt
    central directory into the final parts.
 4. `CompleteMultipartUpload` with `If-Match: <original-etag>` atomically
@@ -544,9 +545,31 @@ multipart upload with server-side part-copy:
    triggers `AbortMultipartUpload`, and a bucket lifecycle rule
    (`AbortIncompleteMultipartUpload`, standard setup) GCs any orphan.
 
-Scope matches the local append path: pure add only. `--delete`,
-`--sort`, `--atomic`, and name collisions with existing entries all
-error out — rebuild locally and re-upload if you need any of those.
+Dispatch is keyed on the **composed object's total size** — not just
+the existing object size — so a tiny seed plus a large append body
+reaches for multipart (and stays reliable over real networks) rather
+than falling through to a single multi-dozen-MB `PutObject` that
+real-world TCP routinely interrupts. See [#112](https://github.com/twitzelbos/tzip/issues/112)
+for the specific broken-pipe failure mode this avoids.
+
+```
+tzip u s3://bucket/key.zip new-file.txt         # append
+tzip u --delete 'old-*.log' s3://bucket/key.zip # delete by glob
+tzip u --delete gone.txt s3://bucket/key.zip \
+    added.txt                                   # delete + add in one call
+```
+
+The delete path rewrites the CDR with each kept entry's `lfh_offset`
+shifted down by the total bytes deleted before it; the composed object
+is `[kept bytes][new entries][new CDR]`. Large keep-ranges (≥ 5 MiB)
+ride `UploadPartCopy` server-side; small keep-ranges fall back to a
+client-side Range GET and get bundled into a buffered `UploadPart`.
+
+Still rejected: `--sort`, `--atomic`, name-collision with a **kept**
+existing entry (in-place replace isn't supported — delete + add
+under the same name is the pattern). Deleting *every* entry is
+refused up front; `aws s3 rm` the object and `tzip create` is the
+right flow there.
 
 ### Known limits
 

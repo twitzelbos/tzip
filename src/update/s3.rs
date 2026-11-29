@@ -1,4 +1,4 @@
-//! `tzip u` append mode for `s3://` archives — issue #68.
+//! `tzip u` append + delete modes for `s3://` archives — issues #68, #112.
 //!
 //! The local append path truncates at the old `cd_offset`, writes
 //! new LFH+body records and a rebuilt central directory onto the
@@ -26,10 +26,17 @@
 //!    Complete; we check the body, not just the status code (per
 //!    issue #68).
 //!
-//! ## Scope (v1, matches issue #68 proposal)
+//! ## Scope
 //!
-//! - Pure add only. `--delete`, `--sort`, `--atomic`, and name
-//!   collisions with existing entries all error out.
+//! - Add + delete supported (`--delete GLOB`). Delete rewrites the
+//!   CDR with kept entries' `lfh_offset`s shifted down by the
+//!   total bytes deleted before them; the composed object is
+//!   kept-bytes || new-entries || new-CDR, assembled server-side
+//!   by UploadPartCopy over large keep-ranges and a client-side
+//!   GET+UploadPart fallback for sub-5-MiB kept-ranges.
+//! - `--sort` and `--atomic` still error out; `--atomic` is
+//!   implicit (Complete is a CAS) and `--sort` would require a
+//!   full rebuild over kept bytes.
 //! - `s3://` only. Plain HTTP(S) targets stay read-only.
 //! - Index flags (`--index-names`, `--index-terms`, `--facet`,
 //!   `--write-columnar`) work as in local append — they only add
@@ -93,13 +100,9 @@ pub fn run_update_s3(opts: Options) -> Result<()> {
         .strip_prefix("s3://")
         .ok_or_else(|| anyhow!("not an s3 URL: {}", archive_url))?;
 
-    // ── Scope enforcement (v1: pure add only) ─────────────────
-    if !opts.delete.is_empty() {
-        bail!(
-            "tzip u on s3:// archives: --delete is not supported in v1 \
-             (would require range-copy of every kept entry; proposed as follow-up)"
-        );
-    }
+    // ── Scope enforcement ─────────────────────────────────────
+    // --delete is now supported (this change). --atomic / --sort
+    // still aren't — see module-level docs.
     if opts.atomic {
         bail!(
             "tzip u on s3:// archives: --atomic is implicit (CompleteMultipartUpload \
@@ -137,10 +140,34 @@ pub fn run_update_s3(opts: Options) -> Result<()> {
     let cd_offset = arch.cd_offset();
     let orig_file_size = arch.file_size();
 
-    // Collision check against existing names — pure-add scope
-    // forbids replacing an existing entry.
-    let old_names: HashSet<String> =
-        arch.iter_entries().map(|e| e.name.clone()).collect();
+    // ── Compute delete matches (names that match --delete globs) ──
+    let delete_matches: HashSet<String> = arch
+        .iter_entries()
+        .filter(|e| walker::is_excluded(&e.name, &opts.delete))
+        .map(|e| e.name.clone())
+        .collect();
+
+    // Safety rail: refuse to delete *every* entry — the resulting
+    // zip would be an empty-container-with-EOCD edge case we don't
+    // exercise in tests. Users who want this can `aws s3 rm` the
+    // object and start fresh.
+    if !delete_matches.is_empty() && delete_matches.len() == arch.len() {
+        bail!(
+            "tzip u on s3:// archives: --delete would remove every entry \
+             ({} matched). Delete the object directly with `aws s3 rm` \
+             instead of running `tzip u --delete` on all of them.",
+            delete_matches.len()
+        );
+    }
+
+    // Collision check against KEPT entries only — a new item
+    // replacing a deleted one is a valid delete-then-add pattern,
+    // just two independent ops.
+    let kept_names: HashSet<String> = arch
+        .iter_entries()
+        .filter(|e| !delete_matches.contains(&e.name))
+        .map(|e| e.name.clone())
+        .collect();
 
     // Walk new input paths.
     let mut new_items: Vec<WorkItem> = if opts.paths.is_empty() {
@@ -161,17 +188,19 @@ pub fn run_update_s3(opts: Options) -> Result<()> {
         new_items.retain(|it| seen.insert(it.name_in_archive.clone()));
     }
     for it in &new_items {
-        if old_names.contains(&it.name_in_archive) {
+        if kept_names.contains(&it.name_in_archive) {
             bail!(
-                "tzip u on s3:// archives: {} already exists in the archive. \
-                 Replace is not supported in v1 (pure-add only). Use a different \
-                 name or delete+re-upload for replacements.",
-                it.name_in_archive
+                "tzip u on s3:// archives: {} already exists in the archive \
+                 (and isn't in --delete). Pure-add + delete; in-place replace \
+                 is not supported in v1. Either `--delete {}` alongside, or \
+                 rename the new entry.",
+                it.name_in_archive,
+                it.name_in_archive,
             );
         }
     }
 
-    if new_items.is_empty() {
+    if new_items.is_empty() && delete_matches.is_empty() {
         if !opts.quiet {
             eprintln!("tzip: nothing to do");
         }
@@ -202,6 +231,25 @@ pub fn run_update_s3(opts: Options) -> Result<()> {
     // Phase 5b: resolve columnar schema before dropping arch.
     let columnar_schema = resolve_columnar_schema_for_s3(&opts, &mut arch)?;
     drop(arch);
+
+    // ── Delete path — takes over whenever at least one entry matched ──
+    if !delete_matches.is_empty() {
+        let target = S3Target::open(spec)
+            .with_context(|| format!("open s3 target for {}", archive_url))?;
+        return run_update_s3_delete(
+            &opts,
+            &target,
+            &object_url,
+            &source_etag,
+            spec,
+            orig_file_size,
+            cd_offset,
+            &existing,
+            &delete_matches,
+            new_items,
+            columnar_schema,
+        );
+    }
 
     if !opts.quiet {
         eprintln!(
@@ -759,6 +807,463 @@ fn single_put_fallback(
             new_etag,
             object_url,
             buf.len()
+        );
+    }
+    Ok(())
+}
+
+// ─────────────────────────────────────────────────────────────────
+// Delete path (`tzip u --delete GLOB s3://...`)
+// ─────────────────────────────────────────────────────────────────
+
+/// One kept entry's view: its byte span in the source object and
+/// its new `lfh_offset` in the composed-after-delete object.
+///
+/// `source_start` is the entry's original `lfh_offset`. `source_end`
+/// is the next entry's `lfh_offset` (or the archive's `cd_offset`
+/// for the last entry) — the entry's LFH+body occupies exactly
+/// `[source_start, source_end)` in the source object.
+///
+/// `new_lfh_offset = source_start - (cumulative deleted bytes
+/// before this entry)`. The rewritten CDR reports this new offset,
+/// so a reader of the composed object can locate the LFH+body at
+/// the shifted position.
+struct KeptSpan {
+    source_start: u64,
+    source_end: u64,
+    new_lfh_offset: u64,
+    entry: crate::zipreader::ReadEntry,
+}
+
+/// Minimum bytes a keep-range needs for direct server-side
+/// `UploadPartCopy`. Below this we fall back to a client-side
+/// Range GET and bundle with other small bytes into a single
+/// `UploadPart`. Anything above goes straight to
+/// `UploadPartCopy` (zero bytes cross our wire).
+///
+/// Keeping this equal to `MIN_PART_SIZE` means a single keep-range
+/// at exactly 5 MiB qualifies for direct copy — anything less and
+/// S3 would reject the part anyway for being under the non-last-
+/// part floor.
+const COPY_THRESHOLD: u64 = MIN_PART_SIZE;
+
+/// Append + delete entrypoint. `delete_matches` must be non-empty;
+/// callers who have nothing to delete should take the pure-add
+/// path. Composed object layout is `[keep_bytes][new_entries][new CDR]`,
+/// assembled into one multipart upload.
+#[allow(clippy::too_many_arguments)]
+fn run_update_s3_delete(
+    opts: &Options,
+    target: &S3Target,
+    object_url: &str,
+    source_etag: &str,
+    spec: &str,
+    orig_file_size: u64,
+    cd_offset: u64,
+    existing: &[crate::zipreader::ReadEntry],
+    delete_matches: &HashSet<String>,
+    new_items: Vec<WorkItem>,
+    columnar_schema: Option<crate::columnar::ColumnarSchema>,
+) -> Result<()> {
+    // ── 1. Compute kept spans and shifted offsets ──────────────
+    let mut kept_spans: Vec<KeptSpan> = Vec::with_capacity(existing.len());
+    let mut deleted_bytes_so_far: u64 = 0;
+    for (i, entry) in existing.iter().enumerate() {
+        let source_end = if i + 1 < existing.len() {
+            existing[i + 1].lfh_offset
+        } else {
+            cd_offset
+        };
+        if delete_matches.contains(&entry.name) {
+            deleted_bytes_so_far += source_end - entry.lfh_offset;
+        } else {
+            let new_lfh_offset = entry.lfh_offset - deleted_bytes_so_far;
+            kept_spans.push(KeptSpan {
+                source_start: entry.lfh_offset,
+                source_end,
+                new_lfh_offset,
+                entry: entry.clone(),
+            });
+        }
+    }
+
+    let total_kept_bytes: u64 = kept_spans
+        .iter()
+        .map(|s| s.source_end - s.source_start)
+        .sum();
+
+    // ── 2. Coalesce adjacent kept-entry spans into byte ranges ─
+    //
+    // Two kept entries are adjacent when the first's `source_end`
+    // equals the second's `source_start`. That's the common case
+    // when the user deletes a stretch of consecutive entries (CDR
+    // order) and leaves everything on either side untouched. The
+    // fewer / longer the ranges, the more we can offload to
+    // `UploadPartCopy`.
+    let mut keep_ranges: Vec<(u64, u64)> = Vec::new();
+    for span in &kept_spans {
+        match keep_ranges.last_mut() {
+            Some(last) if last.1 == span.source_start => {
+                last.1 = span.source_end;
+            }
+            _ => keep_ranges.push((span.source_start, span.source_end)),
+        }
+    }
+
+    if !opts.quiet {
+        eprintln!(
+            "tzip: s3 delete+add — object {} ({} bytes, etag {}): keep {}, delete {}, add {}; \
+             keep-ranges={}, deleted bytes={}",
+            object_url,
+            orig_file_size,
+            source_etag,
+            kept_spans.len(),
+            delete_matches.len(),
+            new_items.len(),
+            keep_ranges.len(),
+            deleted_bytes_so_far,
+        );
+    }
+
+    // ── 3. Encode new entries + rebuilt CDR to temp ────────────
+    //
+    // The CDR carries shifted `lfh_offset`s for kept entries. New
+    // entries' LFHs start at logical offset `total_kept_bytes` in
+    // the composed object, so `ZipWriter::new_at(temp,
+    // total_kept_bytes)` treats temp position 0 as that logical
+    // offset.
+    let mut temp = tempfile::NamedTempFile::new()
+        .context("allocate temp file for s3 delete tail")?;
+    let tail_len = encode_delete_tail(
+        opts,
+        temp.as_file_mut(),
+        &kept_spans,
+        total_kept_bytes,
+        new_items,
+        columnar_schema,
+    )?;
+    temp.as_file_mut()
+        .sync_all()
+        .context("fsync temp delete tail")?;
+
+    // ── 4. Multipart upload: UploadPartCopy over big keep-ranges, ─
+    // ─    UploadPart for small keep-ranges and the tail ────────
+    multipart_rebuild_with_deletes(
+        target,
+        object_url,
+        source_etag,
+        spec,
+        orig_file_size,
+        &keep_ranges,
+        temp.as_file_mut(),
+        tail_len,
+        opts.quiet,
+    )
+}
+
+/// Encode the new tail for the delete path: a CDR listing kept
+/// entries at their shifted `new_lfh_offset`s, followed by any
+/// new entries (bodies + fresh CDR records), finished off with a
+/// proper EOCD.
+///
+/// Mirrors `encode_new_tail`, but
+/// (a) starts `ZipWriter::new_at` at `total_kept_bytes` (so new
+///     entries' LFH offsets in the composed object are correct)
+/// (b) records kept entries with `span.new_lfh_offset` rather
+///     than `entry.lfh_offset` (so the CDR entries point to the
+///     right place after the shift).
+fn encode_delete_tail(
+    opts: &Options,
+    temp: &mut File,
+    kept_spans: &[KeptSpan],
+    total_kept_bytes: u64,
+    new_items: Vec<WorkItem>,
+    columnar_schema: Option<crate::columnar::ColumnarSchema>,
+) -> Result<u64> {
+    use std::io::BufWriter;
+    temp.seek(SeekFrom::Start(0))?;
+    let writer = BufWriter::with_capacity(1024 * 1024, temp.try_clone()?);
+    let mut zw = ZipWriter::new_at(writer, total_kept_bytes);
+
+    // Record kept entries in the new CDR with their SHIFTED offsets.
+    for span in kept_spans {
+        zw.record_existing(&span.entry, span.new_lfh_offset);
+    }
+
+    let total_new_bytes: u64 = new_items.iter().map(|i| i.size).sum();
+    let total_new_files = new_items.len() as u64;
+    let progress = Arc::new(Progress::new(
+        total_new_bytes,
+        total_new_files,
+        opts.quiet || opts.tui,
+    ));
+
+    let base_idx = kept_spans.len() as u32;
+    let want_any_segment = opts.index_names
+        || !opts.index_terms.is_empty()
+        || !opts.facet.is_empty()
+        || columnar_schema.is_some();
+    let mut seg = if want_any_segment {
+        Some(crate::update::IndexSegment::new(opts, base_idx, columnar_schema)?)
+    } else {
+        None
+    };
+    crate::update::encode_items_into_writer(
+        opts,
+        new_items,
+        &mut zw,
+        &progress,
+        seg.as_mut(),
+    )?;
+
+    // `.segN` sentinel numbering needs the kept entries' existing
+    // segment numbers. Build a `ReadEntry` slice from kept_spans.
+    if let Some(mut s) = seg.take() {
+        let existing_for_seg: Vec<crate::zipreader::ReadEntry> =
+            kept_spans.iter().map(|k| k.entry.clone()).collect();
+        let (name_seg_n, term_seg_n, facet_seg_ns, columnar_seg_n) =
+            crate::update::next_segment_numbers(&existing_for_seg, &opts.facet);
+        crate::update::write_index_segment_entries(
+            &mut zw,
+            &mut s,
+            opts,
+            name_seg_n,
+            term_seg_n,
+            &facet_seg_ns,
+            columnar_seg_n,
+        )?;
+    }
+
+    let mut inner = zw.finish()?;
+    inner.flush()?;
+    let tail_len = inner.get_mut().stream_position()?;
+    drop(inner);
+    progress.finish("tail encoded");
+    Ok(tail_len)
+}
+
+/// Multipart upload over `keep_ranges` (server-side copied when
+/// big enough) + the locally-encoded tail (streamed via
+/// `UploadPart`). Produces one composed object atomically via
+/// `CompleteMultipartUpload`.
+///
+/// Part-sizing rules (v1):
+///   * A keep-range ≥ `COPY_THRESHOLD` AND client-buffer empty
+///     → direct `UploadPartCopy`. Zero bytes cross the client.
+///   * Otherwise GET the range client-side, accumulate in
+///     `client_buffer`. When the buffer exceeds
+///     `2 × UPLOAD_PART_SIZE`, emit a 16 MiB `UploadPart` and
+///     keep the remainder for the next flush. The reserve keeps
+///     the next-emitted chunk ≥ `MIN_PART_SIZE`.
+///   * After all keep-ranges, splice in the temp bytes (new
+///     entries + CDR). Same accumulator discipline.
+///   * Final flush drains whatever's left into the last part
+///     (exempt from `MIN_PART_SIZE`).
+///
+/// Edge case not handled: `client_buffer` has 0 < len <
+/// `MIN_PART_SIZE` when the next source is a big-enough
+/// keep-range. A future optimization could "steal" bytes from
+/// the front of that keep-range to pad `client_buffer` up to
+/// `MIN_PART_SIZE`, flush, then `UploadPartCopy` the remainder.
+/// For v1 we take the simple fallback: GET the whole range and
+/// keep accumulating.
+#[allow(clippy::too_many_arguments)]
+fn multipart_rebuild_with_deletes(
+    target: &S3Target,
+    object_url: &str,
+    source_etag: &str,
+    spec: &str,
+    orig_file_size: u64,
+    keep_ranges: &[(u64, u64)],
+    temp: &mut File,
+    tail_len: u64,
+    quiet: bool,
+) -> Result<()> {
+    let upload_id = target.create_multipart_upload()?;
+    if !quiet {
+        eprintln!("tzip: multipart upload {} started", upload_id);
+    }
+
+    let result = (|| -> Result<Vec<CompletedPart>> {
+        let mut parts: Vec<CompletedPart> = Vec::new();
+        let mut part_number: u32 = 1;
+        let mut client_buffer: Vec<u8> = Vec::new();
+
+        // S3Source for client-side GETs of small keep-ranges.
+        // Open eagerly — `open_with_len` takes a precomputed length
+        // so it doesn't do a HEAD; just initializes the HTTP client.
+        // In pure-UploadPartCopy flows the first read_exact never
+        // fires, so this costs essentially nothing.
+        let mut client_src = S3Source::open_with_len(spec, orig_file_size)
+            .with_context(|| {
+                format!("re-open s3 source for keep-range fetch of {}", object_url)
+            })?;
+
+        // Helper closure to emit a part from the client buffer,
+        // draining bytes we send. Returns part_number++.
+        let flush_chunk = |parts: &mut Vec<CompletedPart>,
+                           part_number: &mut u32,
+                           client_buffer: &mut Vec<u8>,
+                           n: usize,
+                           label: &str|
+         -> Result<()> {
+            if !quiet {
+                eprintln!(
+                    "tzip: upload-part     #{}  {} MiB ({})",
+                    *part_number,
+                    (n as u64 + 1024 * 1024 - 1) / (1024 * 1024),
+                    label,
+                );
+            }
+            let slice = &client_buffer[..n];
+            let etag = target.upload_part(&upload_id, *part_number, slice)?;
+            parts.push(CompletedPart {
+                part_number: *part_number,
+                etag,
+            });
+            *part_number += 1;
+            client_buffer.drain(..n);
+            Ok(())
+        };
+
+        // ── Phase A: keep-ranges in source order ──
+        for &(start, end) in keep_ranges {
+            let size = end - start;
+            if client_buffer.is_empty() && size >= COPY_THRESHOLD {
+                // Direct UploadPartCopy. Split into MAX_COPY_PART_SIZE
+                // chunks if the range is larger, keeping each chunk
+                // ≥ MIN_PART_SIZE.
+                let mut cursor = start;
+                while cursor < end {
+                    let remaining = end - cursor;
+                    let this_part = if remaining > MAX_COPY_PART_SIZE + MIN_PART_SIZE {
+                        MAX_COPY_PART_SIZE
+                    } else if remaining > MAX_COPY_PART_SIZE {
+                        remaining / 2
+                    } else {
+                        remaining
+                    };
+                    let end_inclusive = cursor + this_part - 1;
+                    if !quiet {
+                        eprintln!(
+                            "tzip: upload-part-copy #{}  bytes {}-{} ({} MiB)",
+                            part_number,
+                            cursor,
+                            end_inclusive,
+                            this_part / (1024 * 1024)
+                        );
+                    }
+                    let etag = target.upload_part_copy(
+                        &upload_id,
+                        part_number,
+                        cursor,
+                        end_inclusive,
+                        source_etag,
+                    )?;
+                    parts.push(CompletedPart { part_number, etag });
+                    part_number += 1;
+                    cursor += this_part;
+                }
+            } else {
+                // Client-side GET for small keep-ranges, or when
+                // client_buffer is non-empty (we can't skip the
+                // flush without violating MIN_PART_SIZE).
+                let before = client_buffer.len();
+                client_buffer.resize(before + size as usize, 0);
+                client_src
+                    .seek(SeekFrom::Start(start))
+                    .context("seek s3 source to keep-range start")?;
+                client_src
+                    .read_exact(&mut client_buffer[before..])
+                    .context("read keep-range bytes from s3 source")?;
+
+                // Flush in 16 MiB chunks, keeping ≥ MIN_PART_SIZE
+                // reserve so the eventual last emit is still valid.
+                while client_buffer.len() >= (UPLOAD_PART_SIZE + MIN_PART_SIZE) as usize {
+                    flush_chunk(
+                        &mut parts,
+                        &mut part_number,
+                        &mut client_buffer,
+                        UPLOAD_PART_SIZE as usize,
+                        "kept bytes",
+                    )?;
+                }
+            }
+        }
+
+        // ── Phase B: splice in the temp tail (new entries + CDR) ──
+        if tail_len > 0 {
+            temp.seek(SeekFrom::Start(0))?;
+            // Stream temp bytes in 16 MiB blocks into client_buffer;
+            // emit parts as we go.
+            let mut block = vec![0u8; UPLOAD_PART_SIZE as usize];
+            let mut read_so_far: u64 = 0;
+            while read_so_far < tail_len {
+                let want = std::cmp::min(
+                    UPLOAD_PART_SIZE,
+                    tail_len - read_so_far,
+                ) as usize;
+                block.resize(want, 0);
+                temp.read_exact(&mut block)
+                    .context("read temp tail block")?;
+                client_buffer.extend_from_slice(&block);
+                read_so_far += want as u64;
+
+                while client_buffer.len() >= (UPLOAD_PART_SIZE + MIN_PART_SIZE) as usize {
+                    flush_chunk(
+                        &mut parts,
+                        &mut part_number,
+                        &mut client_buffer,
+                        UPLOAD_PART_SIZE as usize,
+                        "tail",
+                    )?;
+                }
+            }
+        }
+
+        // ── Final flush: whatever's left is the last part ──
+        if !client_buffer.is_empty() {
+            let n = client_buffer.len();
+            flush_chunk(
+                &mut parts,
+                &mut part_number,
+                &mut client_buffer,
+                n,
+                "final",
+            )?;
+        }
+
+        if parts.is_empty() {
+            bail!("s3 delete upload produced no parts — refusing to Complete");
+        }
+
+        Ok(parts)
+    })();
+
+    let parts = match result {
+        Ok(p) => p,
+        Err(e) => {
+            if !quiet {
+                eprintln!("tzip: upload failed, aborting multipart upload");
+            }
+            target.abort_multipart_upload(&upload_id);
+            return Err(e.context("s3 multipart upload (delete)"));
+        }
+    };
+
+    let if_match = if target.uses_custom_endpoint() {
+        None
+    } else {
+        Some(source_etag)
+    };
+    let new_etag = target
+        .complete_multipart_upload(&upload_id, &parts, if_match)
+        .map_err(|e| e.context("CompleteMultipartUpload"))?;
+
+    if !quiet {
+        eprintln!(
+            "tzip: s3 delete+add complete — new etag {} for {}",
+            new_etag, object_url
         );
     }
     Ok(())

@@ -14,6 +14,12 @@
 // FSKit adapter (behind the `fskit` feature) call into it.
 pub mod vfs;
 
+// Persistent write-journal for `--write` mounts (issue #128 Phase 1.B).
+// Cross-platform — both FUSE3 and FSKit will consume it when the hook
+// integration lands (follow-up PR; this PR scopes only the journal
+// module + wiring into `VirtualFs::write`).
+pub mod journal;
+
 #[cfg(target_os = "linux")]
 pub mod fuse3;
 

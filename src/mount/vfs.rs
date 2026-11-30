@@ -129,6 +129,12 @@ pub struct VirtualFs {
     /// Absolute path to the backing archive on disk. Used by `commit`
     /// to drive `pipeline::run` in `update` mode.
     archive_path: PathBuf,
+    /// Persistent write-journal — Phase 1.B of #128. `None` means
+    /// no journal (legacy RAM-only behaviour, default until the CLI
+    /// flag lands). Only `write()` is wired in this PR; the other
+    /// mutation hooks will light up in a follow-up.
+    #[allow(dead_code)]
+    journal: Option<std::sync::Arc<crate::mount::journal::Journal>>,
 }
 
 struct MutableState {
@@ -220,7 +226,24 @@ impl VirtualFs {
             verbose,
             writable,
             archive_path,
+            journal: None,
         })
+    }
+
+    /// Attach a persistent write-journal to this VFS. Subsequent
+    /// `write()` calls will record each write op to the journal
+    /// (and persist body bytes as sidecar files). On a clean
+    /// `commit()`, the journal's session dir is GC'd; on process
+    /// death before commit, it stays on disk for the Phase-2
+    /// replay path to pick up.
+    ///
+    /// Pass `None` to clear a previously-attached journal (not
+    /// expected in production, useful in tests).
+    pub fn attach_journal(
+        &mut self,
+        journal: Option<std::sync::Arc<crate::mount::journal::Journal>>,
+    ) {
+        self.journal = journal;
     }
 
     pub fn getattr(&self, ino: Inode) -> Option<Attr> {
@@ -416,6 +439,19 @@ impl VirtualFs {
         if let Some(Node::File { size: s, mtime_unix, .. }) = st.nodes.get_mut((ino - 1) as usize) {
             *s = size;
             *mtime_unix = unix_now();
+        }
+        // Drop the write lock before touching the journal — the
+        // journal I/O can be slow (fsync per record) and we don't
+        // want to serialise all FUSE writes behind it.
+        drop(st);
+        // Persist to the journal. v1 wires only `write`; other
+        // mutations will get their own hooks in the follow-up.
+        // Journal failures surface to the caller — a silent drop
+        // would defeat the whole point of persistence.
+        if let Some(journal) = &self.journal {
+            journal.record_write(ino, offset, data).with_context(|| {
+                format!("journal write ino={} offset={}", ino, offset)
+            })?;
         }
         Ok(size)
     }
@@ -916,6 +952,25 @@ impl VirtualFs {
                 n_tombstones,
                 archive_path.display()
             );
+        }
+        // Commit succeeded — tell the journal (if any) that it's
+        // safe to GC its session dir on drop. A failed commit
+        // short-circuits this via `?` above and leaves the journal
+        // on disk for Phase-2 recovery.
+        if let Some(journal) = &self.journal {
+            if let Err(e) = journal.mark_committed() {
+                // Don't fail the commit for this — the archive is
+                // already written. Log loudly so an operator can
+                // clean up the session dir by hand.
+                eprintln!(
+                    "tzip mount: WARNING — committed to archive but failed to \
+                     mark journal session dir as committed ({}); session dir \
+                     left at {} — safe to delete manually once you've \
+                     confirmed the archive is intact.",
+                    e,
+                    journal.session_dir().display()
+                );
+            }
         }
         Ok(CommitSummary {
             dirty: n_written,

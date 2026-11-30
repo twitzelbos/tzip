@@ -3,3 +3,6 @@
 
 # Swift package build output (macOS FSKit extension).
 /macos-fskit/.build
+
+# Local notes and manuals — not part of shipped docs.
+/notes/

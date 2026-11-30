@@ -658,7 +658,7 @@ fn excludes_str(min: Option<&str>, max: Option<&str>, op: Op, v: &str) -> bool {
 /// peak live memory is one row group's worth of columns, not the
 /// whole table.
 pub fn compose_pruned<P: AsRef<Path>>(src: &[u8], keep: &[usize], out: P) -> Result<()> {
-    use parquet::arrow::arrow_reader::{ArrowReaderBuilder, ParquetRecordBatchReaderBuilder};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use parquet::arrow::ArrowWriter;
     use parquet::basic::Compression;
     use parquet::file::properties::WriterProperties;

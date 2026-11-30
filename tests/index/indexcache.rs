@@ -54,7 +54,10 @@ struct ServerGuard {
     join: Option<thread::JoinHandle<()>>,
     /// How many Range GETs the server has served since last reset.
     /// Tests zero this between runs and assert on it to prove the
-    /// cache is being consulted.
+    /// cache is being consulted. Field is kept alive for future
+    /// cache-hit assertions; the counter is currently incremented
+    /// by the server loop but no test reads it yet.
+    #[allow(dead_code)]
     range_hits: Arc<AtomicUsize>,
     /// Mutable ETag + body so the test can flip to a new archive
     /// without killing the server.
@@ -70,6 +73,9 @@ impl ServerGuard {
     fn url(&self, path: &str) -> String {
         format!("http://{}{}", self.addr, path)
     }
+    /// Reserved alongside `range_hits` for cache-hit assertions
+    /// not yet written.
+    #[allow(dead_code)]
     fn reset_counters(&self) {
         self.range_hits.store(0, Ordering::SeqCst);
     }

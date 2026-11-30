@@ -31,7 +31,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use jaq_core::load::{Arena, File as JaqFile, Loader};
 use jaq_core::{data, unwrap_valr, Compiler, Ctx, Vars};
 use jaq_json::{read, Val};
-use std::io::{BufWriter, Write};
+use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 

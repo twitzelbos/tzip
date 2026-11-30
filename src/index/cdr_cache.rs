@@ -53,7 +53,7 @@
 //! `entry_count` are already the resolved u64 values after the
 //! EOCD64 was consulted.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 
 use crate::indexcache::{ArchiveId, IndexCache};
 

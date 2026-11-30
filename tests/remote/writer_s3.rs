@@ -1122,7 +1122,10 @@ fn s3_append_leaves_no_in_progress_mpu_after_success() {
 }
 
 #[test]
-fn s3_append_rejects_delete_sort_atomic_and_name_collision() {
+fn s3_append_rejects_sort_atomic_and_name_collision_with_kept() {
+    // `--delete` moved from "always rejected" to "supported"; see
+    // `s3_delete_*` tests below. `--sort`, `--atomic`, and
+    // name-collision with a KEPT entry stay rejected.
     let tmp = tempfile::tempdir().unwrap();
     fs::write(tmp.path().join("a.txt"), b"a\n").unwrap();
     run_tzip_create(tmp.path(), &["create", "out.zip", "a.txt", "-q"]);
@@ -1132,21 +1135,8 @@ fn s3_append_rejects_delete_sort_atomic_and_name_collision() {
     let env = env_s3(&server);
     let env_ref = env_s3_refs(&env);
 
-    // --delete: unsupported in v1.
-    fs::write(tmp.path().join("new.txt"), b"new\n").unwrap();
-    let (ok, _stdout, stderr) = run_tzip(
-        tmp.path(),
-        &["u", "--delete", "a.txt", "s3://mybucket/out.zip", "new.txt"],
-        &env_ref,
-    );
-    assert!(!ok);
-    assert!(
-        stderr.contains("--delete") && stderr.contains("not supported"),
-        "expected --delete rejection: {}",
-        stderr
-    );
-
     // --sort: unsupported.
+    fs::write(tmp.path().join("new.txt"), b"new\n").unwrap();
     let (ok, _stdout, stderr) = run_tzip(
         tmp.path(),
         &["u", "--sort", "s3://mybucket/out.zip", "new.txt"],
@@ -1159,7 +1149,22 @@ fn s3_append_rejects_delete_sort_atomic_and_name_collision() {
         stderr
     );
 
-    // Collision with existing entry name.
+    // --atomic: unsupported (implicit via Complete).
+    let (ok, _stdout, stderr) = run_tzip(
+        tmp.path(),
+        &["u", "--atomic", "s3://mybucket/out.zip", "new.txt"],
+        &env_ref,
+    );
+    assert!(!ok);
+    assert!(
+        stderr.contains("--atomic") && stderr.contains("implicit"),
+        "expected --atomic rejection: {}",
+        stderr
+    );
+
+    // Collision with existing KEPT entry — still rejected (no
+    // in-place replace). Collision with a DELETED entry's name,
+    // however, is fine — see `s3_delete_plus_add_can_reuse_name`.
     fs::write(tmp.path().join("a.txt"), b"replacement\n").unwrap();
     let (ok, _stdout, stderr) = run_tzip(
         tmp.path(),
@@ -1231,4 +1236,292 @@ fn s3_append_does_not_probe_lfh_per_kept_entry() {
 #[allow(dead_code)]
 fn _touch() -> usize {
     std::io::empty().read(&mut [0u8; 1]).unwrap_or(0)
+}
+
+// ── Delete-path tests ──────────────────────────────────────────────────────
+
+#[test]
+fn s3_delete_single_entry_small_archive() {
+    // Simplest delete case: tiny archive, delete one entry, no
+    // new entries, archive still has 2+ entries left. Verifies
+    // the end-to-end delete roundtrip against the mock.
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("keep1.txt"), b"first\n").unwrap();
+    fs::write(tmp.path().join("gone.txt"), b"delete me\n").unwrap();
+    fs::write(tmp.path().join("keep2.txt"), b"last\n").unwrap();
+    run_tzip_create(
+        tmp.path(),
+        &["create", "out.zip", "keep1.txt", "gone.txt", "keep2.txt", "-q"],
+    );
+    let initial_body = fs::read(tmp.path().join("out.zip")).unwrap();
+    let server = serve_mock_s3_mpu("mybucket", "out.zip", initial_body);
+    let initial_etag = server.current_etag();
+
+    let env = env_s3(&server);
+    let env_ref = env_s3_refs(&env);
+    let (ok, _stdout, stderr) = run_tzip(
+        tmp.path(),
+        &["u", "--delete", "gone.txt", "s3://mybucket/out.zip"],
+        &env_ref,
+    );
+    assert!(ok, "delete-only s3 u failed: {}", stderr);
+    assert!(
+        stderr.contains("delete+add") || stderr.contains("delete 1"),
+        "stderr should surface the delete path: {}",
+        stderr
+    );
+    assert_ne!(
+        server.current_etag(),
+        initial_etag,
+        "ETag must change after a successful delete"
+    );
+
+    // Archive must still list keep1 + keep2, NOT gone.
+    let (ok, stdout, _) = run_tzip(
+        tmp.path(),
+        &["ls", "s3://mybucket/out.zip"],
+        &env_ref,
+    );
+    assert!(ok);
+    let out = String::from_utf8(stdout).unwrap();
+    assert!(out.contains("keep1.txt"), "keep1 missing after delete: {}", out);
+    assert!(out.contains("keep2.txt"), "keep2 missing after delete: {}", out);
+    assert!(!out.contains("gone.txt"), "gone.txt should have been deleted: {}", out);
+
+    // `tzip cat` on kept entries must return the original bytes
+    // — the shifted `lfh_offset` in the rebuilt CDR has to
+    // actually point at the correct LFH.
+    let (ok, body, _) = run_tzip(
+        tmp.path(),
+        &["cat", "s3://mybucket/out.zip", "keep1.txt"],
+        &env_ref,
+    );
+    assert!(ok);
+    assert_eq!(body, b"first\n", "keep1 body corrupted after delete");
+
+    let (ok, body, _) = run_tzip(
+        tmp.path(),
+        &["cat", "s3://mybucket/out.zip", "keep2.txt"],
+        &env_ref,
+    );
+    assert!(ok);
+    assert_eq!(body, b"last\n", "keep2 body corrupted after delete");
+}
+
+#[test]
+fn s3_delete_plus_add_in_one_call() {
+    // Combined delete + add: remove one entry, add another, same
+    // tzip u invocation. Composed object should contain only the
+    // kept entry and the new one.
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("keep.txt"), b"keep me\n").unwrap();
+    fs::write(tmp.path().join("gone.txt"), b"will be gone\n").unwrap();
+    run_tzip_create(
+        tmp.path(),
+        &["create", "out.zip", "keep.txt", "gone.txt", "-q"],
+    );
+    let initial_body = fs::read(tmp.path().join("out.zip")).unwrap();
+    let server = serve_mock_s3_mpu("mybucket", "out.zip", initial_body);
+
+    fs::write(tmp.path().join("fresh.txt"), b"brand new\n").unwrap();
+    let env = env_s3(&server);
+    let env_ref = env_s3_refs(&env);
+    let (ok, _stdout, stderr) = run_tzip(
+        tmp.path(),
+        &[
+            "u",
+            "--delete",
+            "gone.txt",
+            "s3://mybucket/out.zip",
+            "fresh.txt",
+        ],
+        &env_ref,
+    );
+    assert!(ok, "delete+add s3 u failed: {}", stderr);
+
+    let (ok, stdout, _) = run_tzip(
+        tmp.path(),
+        &["ls", "s3://mybucket/out.zip"],
+        &env_ref,
+    );
+    assert!(ok);
+    let out = String::from_utf8(stdout).unwrap();
+    assert!(out.contains("keep.txt"), "keep missing: {}", out);
+    assert!(out.contains("fresh.txt"), "fresh missing: {}", out);
+    assert!(!out.contains("gone.txt"), "gone should be deleted: {}", out);
+
+    let (ok, body, _) = run_tzip(
+        tmp.path(),
+        &["cat", "s3://mybucket/out.zip", "fresh.txt"],
+        &env_ref,
+    );
+    assert!(ok);
+    assert_eq!(body, b"brand new\n");
+}
+
+#[test]
+fn s3_delete_plus_add_can_reuse_name() {
+    // Delete `x.txt` and add a new `x.txt` in the same call —
+    // the collision check runs against KEPT names only, so this
+    // is legal.
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("x.txt"), b"old version\n").unwrap();
+    run_tzip_create(
+        tmp.path(),
+        &["create", "out.zip", "x.txt", "-m", "store", "-q"],
+    );
+    // Add a filler entry so the archive isn't empty after delete.
+    fs::write(tmp.path().join("filler.txt"), b"filler\n").unwrap();
+    run_tzip_create(tmp.path(), &["u", "out.zip", "filler.txt", "-q"]);
+    let initial_body = fs::read(tmp.path().join("out.zip")).unwrap();
+
+    let server = serve_mock_s3_mpu("mybucket", "out.zip", initial_body);
+
+    // Overwrite the local x.txt before the delete+add.
+    fs::write(tmp.path().join("x.txt"), b"new version\n").unwrap();
+    let env = env_s3(&server);
+    let env_ref = env_s3_refs(&env);
+    let (ok, _stdout, stderr) = run_tzip(
+        tmp.path(),
+        &[
+            "u",
+            "--delete",
+            "x.txt",
+            "s3://mybucket/out.zip",
+            "x.txt",
+        ],
+        &env_ref,
+    );
+    assert!(ok, "delete+rename-collision s3 u failed: {}", stderr);
+
+    // The archive should now have the NEW x.txt bytes.
+    let (ok, body, _) = run_tzip(
+        tmp.path(),
+        &["cat", "s3://mybucket/out.zip", "x.txt"],
+        &env_ref,
+    );
+    assert!(ok);
+    assert_eq!(
+        body, b"new version\n",
+        "x.txt body should be the fresh one"
+    );
+}
+
+#[test]
+fn s3_delete_no_matches_is_nothing_to_do() {
+    // `--delete nonexistent.txt` with no new entries should be a
+    // no-op, not an error. The archive stays byte-identical.
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("a.txt"), b"a\n").unwrap();
+    run_tzip_create(tmp.path(), &["create", "out.zip", "a.txt", "-q"]);
+    let initial_body = fs::read(tmp.path().join("out.zip")).unwrap();
+    let server = serve_mock_s3_mpu("mybucket", "out.zip", initial_body.clone());
+    let initial_etag = server.current_etag();
+
+    let env = env_s3(&server);
+    let env_ref = env_s3_refs(&env);
+    let (ok, _stdout, stderr) = run_tzip(
+        tmp.path(),
+        &["u", "--delete", "nothing-matches.txt", "s3://mybucket/out.zip"],
+        &env_ref,
+    );
+    assert!(ok, "glob-with-no-matches should be a no-op: {}", stderr);
+    assert!(
+        stderr.contains("nothing to do"),
+        "stderr should say nothing to do: {}",
+        stderr
+    );
+    // Live object + ETag untouched — Complete never ran.
+    assert_eq!(server.current_body(), initial_body);
+    assert_eq!(server.current_etag(), initial_etag);
+}
+
+#[test]
+fn s3_delete_rejects_deleting_every_entry() {
+    // Safety rail: `--delete '*'` on an archive would leave zero
+    // entries. We refuse up front rather than produce an
+    // EOCD-only archive.
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("a.txt"), b"a\n").unwrap();
+    fs::write(tmp.path().join("b.txt"), b"b\n").unwrap();
+    run_tzip_create(tmp.path(), &["create", "out.zip", "a.txt", "b.txt", "-q"]);
+    let initial_body = fs::read(tmp.path().join("out.zip")).unwrap();
+    let server = serve_mock_s3_mpu("mybucket", "out.zip", initial_body);
+
+    let env = env_s3(&server);
+    let env_ref = env_s3_refs(&env);
+    let (ok, _stdout, stderr) = run_tzip(
+        tmp.path(),
+        &["u", "--delete", "*.txt", "s3://mybucket/out.zip"],
+        &env_ref,
+    );
+    assert!(!ok, "deleting every entry must be refused");
+    assert!(
+        stderr.contains("every entry") || stderr.contains("aws s3 rm"),
+        "stderr should surface the safety rail: {}",
+        stderr
+    );
+}
+
+#[test]
+fn s3_delete_large_keep_range_uses_upload_part_copy() {
+    // When the surviving bytes form a large contiguous range,
+    // the delete path uses server-side `UploadPartCopy` for that
+    // range (zero bytes cross the client) rather than GET-ing it
+    // and uploading it back. Assert this by checking that the
+    // mock didn't serve any Range GETs (get_count stays at the
+    // initial-open baseline).
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    make_big_corpus(&corpus);
+    // Add a trailing small entry we'll delete.
+    fs::write(tmp.path().join("delete-me.txt"), b"bye\n").unwrap();
+    run_tzip_create(
+        tmp.path(),
+        &[
+            "create",
+            "out.zip",
+            "corpus",
+            "delete-me.txt",
+            "-m",
+            "store",
+            "-q",
+        ],
+    );
+    let initial_body = fs::read(tmp.path().join("out.zip")).unwrap();
+    let server = serve_mock_s3_mpu("mybucket", "out.zip", initial_body);
+    let gets_before = server.get_count();
+
+    let env = env_s3(&server);
+    let env_ref = env_s3_refs(&env);
+    let (ok, _stdout, stderr) = run_tzip(
+        tmp.path(),
+        &[
+            "u",
+            "--delete",
+            "delete-me.txt",
+            "s3://mybucket/out.zip",
+        ],
+        &env_ref,
+    );
+    assert!(ok, "big-archive delete failed: {}", stderr);
+    assert!(
+        stderr.contains("upload-part-copy"),
+        "stderr should mention upload-part-copy for a large keep-range: {}",
+        stderr
+    );
+
+    // The initial `tzip u` open of the archive still does a
+    // Range GET for CDR scan. What we want to assert: that
+    // additional Range GETs (for keep-range client-side fetch)
+    // did NOT happen. A small bounded delta (CDR + EOCD scan)
+    // is fine; a per-keep-range fetch would push this well
+    // into the double digits.
+    let gets_after = server.get_count();
+    assert!(
+        gets_after.saturating_sub(gets_before) <= 4,
+        "large keep-range should use UploadPartCopy, not client-side GET \
+         (got {} extra Range GETs)",
+        gets_after - gets_before
+    );
 }

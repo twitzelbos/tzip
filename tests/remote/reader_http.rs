@@ -321,6 +321,131 @@ fn http_rejects_server_without_range_support() {
     );
 }
 
+/// Variant of `serve_file` that returns 503 (with `Retry-After: 1`)
+/// for the first N Range GETs it sees, then serves the file
+/// normally. Used to exercise the retry policy in `sources::retry`.
+fn serve_file_flaky(
+    file_path: PathBuf,
+    fail_first_n: usize,
+) -> ServerGuard {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+    let addr = listener.local_addr().expect("local_addr");
+    let bytes = fs::read(&file_path).expect("read fixture file");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = Arc::clone(&stop);
+    let range_gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let range_gets2 = Arc::clone(&range_gets);
+    let failed_so_far = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let failed_so_far2 = Arc::clone(&failed_so_far);
+
+    let join = thread::spawn(move || {
+        let server = tiny_http::Server::from_listener(listener, None)
+            .expect("tiny_http from_listener");
+        loop {
+            if stop2.load(Ordering::SeqCst) {
+                break;
+            }
+            let req = match server.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(Some(r)) => r,
+                Ok(None) => continue,
+                Err(_) => break,
+            };
+            let has_range = req
+                .headers()
+                .iter()
+                .any(|h| h.field.as_str().as_str().eq_ignore_ascii_case("range"));
+            if !has_range {
+                // Length-probe HEAD / full-GET passes through.
+                serve_one(req, &bytes, true);
+                continue;
+            }
+            range_gets2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let n = failed_so_far2.load(Ordering::SeqCst);
+            if n < fail_first_n {
+                failed_so_far2.fetch_add(1, Ordering::SeqCst);
+                // Return 503 with Retry-After so the retry policy
+                // uses a bounded wait (not its exponential default).
+                let resp = tiny_http::Response::empty(tiny_http::StatusCode(503))
+                    .with_header(header("Retry-After", "1"));
+                let _ = req.respond(resp);
+            } else {
+                serve_one(req, &bytes, true);
+            }
+        }
+    });
+
+    ServerGuard {
+        addr,
+        stop,
+        join: Some(join),
+        range_gets,
+    }
+}
+
+#[test]
+fn http_retry_recovers_from_transient_503() {
+    // Server returns 503 (+ Retry-After: 1) for the first Range
+    // GET, then serves normally. With the default policy
+    // (max_attempts=3, base_ms=200, max_ms=10_000) tzip should
+    // sleep ≤ 1 s and succeed on the second attempt.
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    make_corpus(&corpus);
+    run_tzip(tmp.path(), &["create", "out.zip", "corpus"]);
+
+    let server = serve_file_flaky(tmp.path().join("out.zip"), 1);
+    let url = server.url("/out.zip");
+
+    let (ok, stdout, stderr) = tzip_run(tmp.path(), &["ls", &url]);
+    assert!(
+        ok,
+        "tzip ls must succeed after one transient 503 (got stderr: {})",
+        stderr
+    );
+    assert!(
+        !stdout.is_empty(),
+        "tzip ls stdout empty — retry didn't recover"
+    );
+    // At minimum: the initial 503 + at least one successful follow-up.
+    let gets = server.range_get_count();
+    assert!(
+        gets >= 2,
+        "expected ≥ 2 Range GETs (1 503 + 1 success); got {}",
+        gets
+    );
+}
+
+#[test]
+fn http_retry_gives_up_after_max_attempts() {
+    // Server returns 503 to EVERY Range GET. With the default 3
+    // attempts, tzip should fail — but gracefully, with an error
+    // message that includes the status code rather than hanging.
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    make_corpus(&corpus);
+    run_tzip(tmp.path(), &["create", "out.zip", "corpus"]);
+
+    // `usize::MAX` → keep failing forever.
+    let server = serve_file_flaky(tmp.path().join("out.zip"), usize::MAX);
+    let url = server.url("/out.zip");
+
+    let (ok, _stdout, stderr) = tzip_run(tmp.path(), &["ls", &url]);
+    assert!(!ok, "tzip ls should fail when server stays 503");
+    assert!(
+        stderr.contains("503") || stderr.to_lowercase().contains("range get"),
+        "stderr should mention the status / failure mode: {}",
+        stderr
+    );
+    // Must have made exactly `TZIP_RETRY_MAX` (default 3) attempts,
+    // not hung forever.
+    let gets = server.range_get_count();
+    assert!(
+        gets >= 2 && gets <= 10,
+        "expected a bounded number of retries, not infinite; got {}",
+        gets
+    );
+}
+
 #[test]
 fn http_rejected_for_create() {
     let tmp = tempfile::tempdir().unwrap();

@@ -23,6 +23,7 @@ use std::time::Duration;
 
 pub mod http;
 pub mod multidisk;
+pub(crate) mod retry;
 pub mod s3;
 pub mod s3_list;
 pub mod s3_write;

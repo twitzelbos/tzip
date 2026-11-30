@@ -70,12 +70,18 @@ const BODIES_DIR: &str = "bodies";
 /// Header record written as line 1 of every fresh journal file.
 /// Opening a journal file asserts `version == JOURNAL_VERSION`.
 #[derive(Debug, Serialize, Deserialize)]
-struct JournalHeader {
-    version: u32,
+pub(crate) struct JournalHeader {
+    pub(crate) version: u32,
     /// Opening-timestamp in Unix ms. Diagnostic — the journal's
     /// mtime tells the same story but this field survives any
     /// filesystem mtime weirdness.
-    opened_ms: u64,
+    pub(crate) opened_ms: u64,
+    /// Absolute path to the backing archive this session was
+    /// mutating. Replay uses this to find + verify the right
+    /// archive. Optional for forward-compat: older session dirs
+    /// lacked it and will fail replay with a clearer error.
+    #[serde(default)]
+    pub(crate) archive_path: Option<String>,
 }
 
 /// Tagged enum of every mutation kind the mount can produce.
@@ -152,7 +158,15 @@ impl Journal {
     /// overwriting an in-flight sibling mount's journal). Caller
     /// should pick a unique path per mount session; typical shape:
     /// `~/.cache/tzip/mounts/<pid>-<timestamp>/`.
-    pub fn open(session_dir: impl Into<PathBuf>) -> Result<Self> {
+    ///
+    /// `archive_path` is optional for back-compat but strongly
+    /// encouraged — Phase-2 replay needs it to find the right
+    /// archive. Callers that know the backing archive (nearly
+    /// all of them in production) should pass it in.
+    pub fn open(
+        session_dir: impl Into<PathBuf>,
+        archive_path: Option<&Path>,
+    ) -> Result<Self> {
         let session_dir = session_dir.into();
         fs::create_dir_all(session_dir.parent().unwrap_or(Path::new("/")))
             .with_context(|| format!("create parent of {}", session_dir.display()))?;
@@ -184,6 +198,7 @@ impl Journal {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0),
+            archive_path: archive_path.map(|p| p.to_string_lossy().into_owned()),
         };
         let mut hdr_line =
             serde_json::to_string(&header).context("serialise journal header")?;
@@ -322,6 +337,107 @@ impl Journal {
     }
 }
 
+/// Read-only view of a previously-persisted journal, used by the
+/// Phase-2 replay path (`tzip mount --replay-journal`).
+///
+/// Separate struct from `Journal` so the semantics are obvious at
+/// the call site: a `Journal` writes new ops to disk; a
+/// `JournalReader` only reads ops back. No `mark_committed` here —
+/// commit sentinel-writing + Drop-based GC are the replay driver's
+/// responsibility, not this reader's.
+pub struct JournalReader {
+    pub session_dir: PathBuf,
+    pub header: JournalHeader,
+    pub ops: Vec<JournalOp>,
+}
+
+impl JournalReader {
+    /// Open the journal log at `<session_dir>/journal.v1.jsonl`,
+    /// parse the header, and collect every op record in order.
+    ///
+    /// Fails if:
+    /// - the session dir / log is missing or unreadable
+    /// - the header version doesn't match `JOURNAL_VERSION`
+    /// - any record is malformed (we don't try to recover —
+    ///   a partial last-line from a mid-flush crash is a case
+    ///   the writer's per-op `flush()` already avoids)
+    pub fn open(session_dir: impl Into<PathBuf>) -> Result<Self> {
+        let session_dir = session_dir.into();
+        let log_path = session_dir.join(JOURNAL_LOG);
+        let file = File::open(&log_path).with_context(|| {
+            format!(
+                "open journal log for replay at {} — is this a tzip mount session dir?",
+                log_path.display()
+            )
+        })?;
+        use std::io::{BufRead, BufReader};
+        let mut lines = BufReader::new(file).lines();
+        let header_line = lines
+            .next()
+            .ok_or_else(|| anyhow::anyhow!(
+                "journal log at {} is empty — no header record",
+                log_path.display()
+            ))?
+            .context("read journal header line")?;
+        let header: JournalHeader = serde_json::from_str(&header_line).with_context(|| {
+            format!("parse journal header at {}", log_path.display())
+        })?;
+        if header.version != JOURNAL_VERSION {
+            anyhow::bail!(
+                "journal version mismatch: file is v{}, this tzip is v{}. \
+                 Replay across versions is not supported in v1.",
+                header.version,
+                JOURNAL_VERSION
+            );
+        }
+        let mut ops: Vec<JournalOp> = Vec::new();
+        for (idx, line) in lines.enumerate() {
+            let line = line.with_context(|| {
+                format!("read journal op line {}", idx + 2)
+            })?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let op: JournalOp = serde_json::from_str(&line).with_context(|| {
+                format!(
+                    "parse journal op at line {} of {}",
+                    idx + 2,
+                    log_path.display()
+                )
+            })?;
+            ops.push(op);
+        }
+        Ok(Self {
+            session_dir,
+            header,
+            ops,
+        })
+    }
+
+    /// Does this session dir have a `.committed` sentinel? Replay
+    /// should refuse to run against a committed session — that
+    /// means the archive already got the mutations, and replaying
+    /// would double-apply.
+    pub fn already_committed(&self) -> bool {
+        self.session_dir.join(COMMITTED_SENTINEL).exists()
+    }
+
+    /// Delete the session dir after a successful replay commit.
+    /// Called by the replay driver; the writer-side `Journal` does
+    /// the equivalent in its `Drop` after `mark_committed`.
+    pub fn gc_session_dir(&self) -> Result<()> {
+        fs::remove_dir_all(&self.session_dir).with_context(|| {
+            format!("gc session dir {}", self.session_dir.display())
+        })
+    }
+
+    /// Resolve a body-sidecar reference (e.g. `"bodies/42"`) to
+    /// its absolute path for the replay driver to read from.
+    pub fn body_path(&self, body_ref: &str) -> PathBuf {
+        self.session_dir.join(body_ref)
+    }
+}
+
 impl Drop for Journal {
     fn drop(&mut self) {
         // Best-effort flush before GC — we may have buffered ops
@@ -357,7 +473,7 @@ mod tests {
     fn open_creates_session_dir_with_header() {
         let tmp = tempfile::tempdir().unwrap();
         let session = tmp.path().join("session-A");
-        let j = Journal::open(&session).unwrap();
+        let j = Journal::open(&session, None).unwrap();
         assert!(session.join("bodies").is_dir(), "bodies/ missing");
         assert!(session.join("journal.v1.jsonl").is_file(), "log missing");
         let lines = read_log_lines(j.session_dir());
@@ -373,7 +489,7 @@ mod tests {
         fs::create_dir(&session).unwrap();
         // Can't `unwrap_err()` because Journal doesn't impl Debug
         // (contains a `Mutex<BufWriter<File>>` — no useful Debug).
-        match Journal::open(&session) {
+        match Journal::open(&session, None) {
             Ok(_) => panic!("open should fail when session dir already exists"),
             Err(e) => assert!(
                 e.to_string().contains("session dir"),
@@ -387,7 +503,7 @@ mod tests {
     fn record_write_appends_log_line_and_body_sidecar() {
         let tmp = tempfile::tempdir().unwrap();
         let session = tmp.path().join("session-C");
-        let j = Journal::open(&session).unwrap();
+        let j = Journal::open(&session, None).unwrap();
         j.record_write(42, 1024, b"hello world").unwrap();
 
         // Log should now have header + 1 record.
@@ -411,7 +527,7 @@ mod tests {
     #[test]
     fn multiple_record_ops_roundtrip_through_jsonl() {
         let tmp = tempfile::tempdir().unwrap();
-        let j = Journal::open(tmp.path().join("session-D")).unwrap();
+        let j = Journal::open(tmp.path().join("session-D"), None).unwrap();
         j.record_create(1, b"new.txt", Some(0o644)).unwrap();
         j.record_write(2, 0, b"first chunk").unwrap();
         j.record_truncate(2, 5).unwrap();
@@ -441,7 +557,7 @@ mod tests {
     #[test]
     fn body_sidecars_use_monotonic_filenames() {
         let tmp = tempfile::tempdir().unwrap();
-        let j = Journal::open(tmp.path().join("session-E")).unwrap();
+        let j = Journal::open(tmp.path().join("session-E"), None).unwrap();
         j.record_write(1, 0, b"a").unwrap();
         j.record_write(1, 10, b"b").unwrap();
         j.record_write(1, 20, b"c").unwrap();
@@ -456,7 +572,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let session = tmp.path().join("session-F");
         {
-            let j = Journal::open(&session).unwrap();
+            let j = Journal::open(&session, None).unwrap();
             j.record_write(1, 0, b"data").unwrap();
             j.mark_committed().unwrap();
             assert!(session.join(".committed").exists());
@@ -469,7 +585,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let session = tmp.path().join("session-G");
         {
-            let j = Journal::open(&session).unwrap();
+            let j = Journal::open(&session, None).unwrap();
             j.record_write(1, 0, b"data").unwrap();
             // Drop WITHOUT mark_committed.
         }
@@ -486,7 +602,7 @@ mod tests {
     fn mark_committed_is_idempotent() {
         let tmp = tempfile::tempdir().unwrap();
         let session = tmp.path().join("session-H");
-        let j = Journal::open(&session).unwrap();
+        let j = Journal::open(&session, None).unwrap();
         j.mark_committed().unwrap();
         j.mark_committed().unwrap();
         // Second call must not error; sentinel still there.

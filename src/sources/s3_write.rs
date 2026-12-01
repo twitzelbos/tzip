@@ -106,6 +106,55 @@ impl S3Target {
         }
     }
 
+    /// `GET /<key>?uploadId=U` → the list of parts S3 has
+    /// successfully stored for this in-progress multipart upload,
+    /// keyed by part number with their ETags.
+    ///
+    /// Used by the `--resume-upload-id` path (append mode) to
+    /// pick up where a prior interrupted upload left off: we
+    /// treat whatever S3 has as the "already uploaded" baseline,
+    /// compute `next_part_number = max(existing.part_number) + 1`,
+    /// and continue the upload from there.
+    ///
+    /// v1 limit: single-page result (up to 1000 parts). A 1000-
+    /// part upload at the default 16 MiB per non-copy part is
+    /// already ~16 GiB — anyone needing more is a candidate for
+    /// a future `part-number-marker` pagination follow-up.
+    pub fn list_parts(&self, upload_id: &str) -> Result<Vec<CompletedPart>> {
+        let query = format!("uploadId={}", urlencode(upload_id));
+        let creds = self.sigv4();
+        let signed = sign_request(
+            "GET",
+            &creds,
+            &self.scheme,
+            &self.host,
+            &self.uri_path,
+            &query,
+            &[],
+            "UNSIGNED-PAYLOAD",
+            utc_now_pub(),
+        )?;
+        let mut req = self.agent.get(&signed.url);
+        for (k, v) in &signed.headers {
+            req = req.set(k, v);
+        }
+        let resp = req
+            .call()
+            .map_err(|e| anyhow!("ListParts {}: {}", upload_id, e))?;
+        if resp.status() != 200 {
+            bail!(
+                "ListParts {} returned status {}",
+                upload_id,
+                resp.status()
+            );
+        }
+        let mut body = String::new();
+        resp.into_reader()
+            .read_to_string(&mut body)
+            .context("read ListParts body")?;
+        parse_list_parts_response(&body)
+    }
+
     /// `POST /<key>?uploads` → returns the opaque `UploadId`.
     pub fn create_multipart_upload(&self) -> Result<String> {
         let query = "uploads=";
@@ -547,6 +596,107 @@ fn extract_xml_text(xml: &str, tag: &str) -> Option<String> {
         }
         buf.clear();
     }
+}
+
+/// Parse an S3 `ListParts` response body into `CompletedPart`s.
+/// Expected structure:
+///
+///     <ListPartsResult>
+///       <Part>
+///         <PartNumber>1</PartNumber>
+///         <ETag>"abc"</ETag>
+///         <Size>16777216</Size>
+///         <LastModified>...</LastModified>
+///       </Part>
+///       <Part>...</Part>
+///       ...
+///       <IsTruncated>false</IsTruncated>
+///     </ListPartsResult>
+///
+/// We only care about `PartNumber` + `ETag`. Returns parts in
+/// the order S3 reports them (should already be ascending by
+/// PartNumber, but we don't sort or dedupe — S3's response is
+/// the ground truth).
+///
+/// `IsTruncated=true` is treated as an error for now — a truncated
+/// response would mean we're missing parts and resume would
+/// compose a corrupt archive. See v1 limit comment on `list_parts`.
+fn parse_list_parts_response(xml: &str) -> Result<Vec<CompletedPart>> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+    let mut parts: Vec<CompletedPart> = Vec::new();
+
+    // Lightweight state machine: track the innermost tag so we
+    // can pick up text for PartNumber / ETag / IsTruncated.
+    let mut cur_tag: Option<Vec<u8>> = None;
+    let mut cur_part_number: Option<u32> = None;
+    let mut cur_etag: Option<String> = None;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let name = e.name().as_ref().to_vec();
+                if name == b"Part" {
+                    cur_part_number = None;
+                    cur_etag = None;
+                }
+                cur_tag = Some(name);
+            }
+            Ok(Event::End(e)) => {
+                if e.name().as_ref() == b"Part" {
+                    match (cur_part_number.take(), cur_etag.take()) {
+                        (Some(n), Some(etag)) => {
+                            parts.push(CompletedPart {
+                                part_number: n,
+                                etag: normalize_etag(&etag),
+                            });
+                        }
+                        _ => bail!(
+                            "ListParts: <Part> missing PartNumber or ETag in: {}",
+                            xml
+                        ),
+                    }
+                }
+                cur_tag = None;
+            }
+            Ok(Event::Text(e)) => {
+                let Some(tag) = &cur_tag else {
+                    buf.clear();
+                    continue;
+                };
+                let text = match e.unescape() {
+                    Ok(t) => t.into_owned(),
+                    Err(_) => {
+                        buf.clear();
+                        continue;
+                    }
+                };
+                match tag.as_slice() {
+                    b"PartNumber" => {
+                        cur_part_number = text.trim().parse().ok();
+                    }
+                    b"ETag" => {
+                        cur_etag = Some(text);
+                    }
+                    b"IsTruncated" => {
+                        if text.trim().eq_ignore_ascii_case("true") {
+                            bail!(
+                                "ListParts: response is truncated (>1000 parts). \
+                                 Resuming truncated uploads is not supported in v1."
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => bail!("ListParts: XML parse error: {}", e),
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok(parts)
 }
 
 fn split_bucket_key(spec: &str) -> Result<(String, String)> {

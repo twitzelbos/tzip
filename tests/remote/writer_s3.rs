@@ -93,6 +93,12 @@ struct ServerState {
     /// unchanged) on the single-PUT fallback branch, which has
     /// its own If-Match code path.
     force_put_412: bool,
+    /// When non-zero, cause `UploadPart` / `UploadPartCopy` to
+    /// return 500 once the mock has already accepted this many
+    /// parts in the current upload — simulates a mid-upload
+    /// connection failure so a test can verify that
+    /// `--resume-upload-id` picks up where tzip left off.
+    fail_after_part_n: u32,
     /// When `true`, `AbortMultipartUpload` returns 500 instead
     /// of 204. Lets a test assert that tzip surfaces the
     /// orphaned upload id so operators can clean up manually
@@ -141,6 +147,12 @@ impl ServerGuard {
     fn force_put_412(&self) {
         self.state.lock().unwrap().force_put_412 = true;
     }
+    /// Make `UploadPart` / `UploadPartCopy` return 500 after the
+    /// mock has accepted `n` parts in the current upload. Lets a
+    /// resume test force a mid-upload failure deterministically.
+    fn fail_after_part_n(&self, n: u32) {
+        self.state.lock().unwrap().fail_after_part_n = n;
+    }
     /// Arm the mock so `AbortMultipartUpload` returns 500. The
     /// upload stays in the uploads map so a test can also assert
     /// that the orphan is detectable (mirroring S3's behaviour
@@ -180,6 +192,7 @@ fn serve_mock_s3_mpu(bucket: &str, key: &str, fixture: Vec<u8>) -> ServerGuard {
         etag_counter: 0,
         force_complete_412: false,
         force_put_412: false,
+        fail_after_part_n: 0,
         force_abort_500: false,
         get_count: 0,
     }));
@@ -243,6 +256,10 @@ fn handle(
     }
 
     match (method.as_str(), query.as_str()) {
+        ("GET", q) if q.starts_with("uploadId=") => {
+            let q = q.to_string();
+            handle_list_parts(req, state, &q)
+        }
         ("GET", _) => handle_get(req, state),
         ("POST", q) if q == "uploads" || q == "uploads=" => {
             handle_create_mpu(req, state, upload_id_counter)
@@ -380,6 +397,17 @@ fn handle_upload_part_body(
     }
     let etag = {
         let mut s = state.lock().unwrap();
+        // Forced-fail hook for the resume test. Check BEFORE
+        // inserting so the "already uploaded parts" count on
+        // the next ListParts matches what we told tzip.
+        let threshold = s.fail_after_part_n;
+        let already_in_upload =
+            s.uploads.get(upload_id).map(|u| u.parts.len() as u32).unwrap_or(0);
+        if threshold > 0 && already_in_upload >= threshold {
+            drop(s);
+            let _ = req.respond(tiny_http::Response::empty(tiny_http::StatusCode(500)));
+            return;
+        }
         let part_etag = s.fresh_etag();
         match s.uploads.get_mut(upload_id) {
             Some(u) => {
@@ -420,6 +448,15 @@ fn handle_upload_part_copy(
 
     let (slice, new_part_etag) = {
         let mut s = state.lock().unwrap();
+        // Forced-fail hook — same as UploadPart.
+        let threshold = s.fail_after_part_n;
+        let already_in_upload =
+            s.uploads.get(upload_id).map(|u| u.parts.len() as u32).unwrap_or(0);
+        if threshold > 0 && already_in_upload >= threshold {
+            drop(s);
+            let _ = req.respond(tiny_http::Response::empty(tiny_http::StatusCode(500)));
+            return;
+        }
         if let Some(wanted) = if_match {
             if wanted != s.etag {
                 drop(s);
@@ -542,11 +579,66 @@ fn handle_complete_mpu(
     let _ = req.respond(resp);
 }
 
+fn handle_list_parts(
+    req: tiny_http::Request,
+    state: &Arc<Mutex<ServerState>>,
+    query: &str,
+) {
+    let params = query_params(query);
+    let upload_id = match params.get("uploadId") {
+        Some(id) => id.clone(),
+        None => {
+            let _ = req.respond(tiny_http::Response::empty(tiny_http::StatusCode(400)));
+            return;
+        }
+    };
+    let xml = {
+        let s = state.lock().unwrap();
+        let Some(upload) = s.uploads.get(&upload_id) else {
+            drop(s);
+            let _ = req.respond(tiny_http::Response::empty(tiny_http::StatusCode(404)));
+            return;
+        };
+        let mut parts_xml = String::new();
+        // BTreeMap iterates ascending by key — good; S3 emits
+        // Parts in ascending PartNumber order.
+        for (pn, body) in upload.parts.iter() {
+            parts_xml.push_str(&format!(
+                "<Part><PartNumber>{}</PartNumber>\
+                <ETag>\"mock-part-etag-{}\"</ETag>\
+                <Size>{}</Size>\
+                <LastModified>2026-11-29T00:00:00Z</LastModified>\
+                </Part>",
+                pn,
+                pn,
+                body.len()
+            ));
+        }
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <ListPartsResult>\
+             <Bucket>{}</Bucket><Key>{}</Key>\
+             <UploadId>{}</UploadId>\
+             <IsTruncated>false</IsTruncated>\
+             {}\
+             </ListPartsResult>",
+            s.bucket, s.key, upload_id, parts_xml
+        )
+    };
+    let _ = req.respond(
+        tiny_http::Response::from_string(xml)
+            .with_header(header("Content-Type", "application/xml")),
+    );
+}
+
 fn handle_abort_mpu(req: tiny_http::Request, state: &Arc<Mutex<ServerState>>, query: &str) {
     let params = query_params(query);
     // Forced-500 hook: leave the MPU in the uploads map (mirrors
     // real S3's behaviour when Abort fails — the parts stay
-    // billable until manually cleaned up).
+    // billable until manually cleaned up). Shared across tests
+    // that want to see an orphaned upload after a failed abort —
+    // both the `--resume-upload-id` resume path and the compound-
+    // failure surface test for operator visibility.
     let force_500 = state.lock().unwrap().force_abort_500;
     if force_500 {
         let _ = req.respond(tiny_http::Response::empty(tiny_http::StatusCode(500)));
@@ -1610,4 +1702,141 @@ fn s3_append_warns_about_orphan_when_abort_also_fails() {
         server.upload_count() > 0,
         "forced-500 Abort should leave the MPU record in the mock (it's billable on real S3)"
     );
+}
+
+#[test]
+fn s3_append_resume_picks_up_after_mid_upload_failure() {
+    // Simulate the real-world failure mode `--resume-upload-id`
+    // is designed for:
+    //   1. Run `tzip u s3://... new.txt` — mock is armed to fail
+    //      after the FIRST two parts land on the "server".
+    //   2. Observe tzip exits non-zero, having created an MPU
+    //      with 2 of N parts uploaded.
+    //   3. Extract the UploadId from the mock (operator would
+    //      pull it from tzip's error output per #119).
+    //   4. Clear the fail-after hook.
+    //   5. Re-run tzip with `--resume-upload-id <UPLOAD_ID>` —
+    //      tzip queries ListParts, skips parts 1 and 2 (reuses
+    //      the server-recorded ETags), uploads only the
+    //      remaining parts, completes.
+    //   6. Verify archive contents match what a one-shot run
+    //      would have produced.
+    let tmp = tempfile::tempdir().unwrap();
+    // Corpus big enough to force several Phase-A UploadPartCopy
+    // chunks + a Phase-B tail — needs cd_offset ≥ 5 MiB and
+    // combined size > SINGLE_PUT_MAX_TOTAL (32 MiB).
+    let corpus = tmp.path().join("corpus");
+    make_big_corpus(&corpus);
+    run_tzip_create(
+        tmp.path(),
+        &["create", "out.zip", "corpus", "-m", "store", "-q"],
+    );
+    let initial_body = fs::read(tmp.path().join("out.zip")).unwrap();
+    let server = serve_mock_s3_mpu("mybucket", "out.zip", initial_body);
+
+    // Arm the fail-after hook: let the first UploadPartCopy
+    // land (part 1), then fail. We'll resume from part 2.
+    //
+    // Also arm `force_abort_500` so tzip's auto-abort on
+    // upload failure ALSO fails — mirroring the real-world
+    // scenario where the MPU is left orphaned on S3 (that's
+    // the scenario --resume-upload-id was built for).
+    server.fail_after_part_n(1);
+    server.force_abort_500();
+
+    // Compressible-ish new content so the resulting tail is
+    // meaningful; `-m store` keeps it transparent.
+    fs::write(tmp.path().join("new.txt"), b"resume-test payload\n").unwrap();
+
+    let env = env_s3(&server);
+    let env_ref = env_s3_refs(&env);
+    let (ok1, _stdout1, stderr1) = run_tzip(
+        tmp.path(),
+        &["u", "s3://mybucket/out.zip", "new.txt", "-m", "store"],
+        &env_ref,
+    );
+    assert!(!ok1, "first run should fail after part N: {}", stderr1);
+    // tzip's error output should surface a multipart upload id —
+    // this is what an operator would copy into --resume-upload-id.
+    let upload_id = extract_upload_id(&stderr1)
+        .unwrap_or_else(|| panic!("no multipart upload id in stderr: {}", stderr1));
+
+    // Mock-side: at least 1 part landed before the failure.
+    assert!(
+        server.upload_count() >= 1,
+        "mock should have at least 1 MPU recorded after failure"
+    );
+
+    // Clear both failure hooks. Resume should now go through.
+    server.fail_after_part_n(0);
+    // force_abort_500 stays on — doesn't matter; resume path
+    // won't call Abort on a successful run.
+
+    let (ok2, _stdout2, stderr2) = run_tzip(
+        tmp.path(),
+        &[
+            "u",
+            "s3://mybucket/out.zip",
+            "new.txt",
+            "-m",
+            "store",
+            "--resume-upload-id",
+            &upload_id,
+        ],
+        &env_ref,
+    );
+    assert!(ok2, "resume run should succeed: {}", stderr2);
+    assert!(
+        stderr2.contains("resuming multipart upload"),
+        "stderr should surface the resume path: {}",
+        stderr2
+    );
+    assert!(
+        stderr2.contains("already uploaded (resume) — skipping"),
+        "stderr should show parts being skipped: {}",
+        stderr2
+    );
+
+    // Archive must now contain the new entry.
+    let (ok, stdout, _) = run_tzip(
+        tmp.path(),
+        &["ls", "s3://mybucket/out.zip"],
+        &env_ref,
+    );
+    assert!(ok);
+    let out = String::from_utf8(stdout).unwrap();
+    assert!(out.contains("new.txt"), "new.txt missing after resume: {}", out);
+
+    // Byte-level: tzip cat on new.txt returns the resume-test payload.
+    let (ok, body, _) = run_tzip(
+        tmp.path(),
+        &["cat", "s3://mybucket/out.zip", "new.txt"],
+        &env_ref,
+    );
+    assert!(ok);
+    assert_eq!(body, b"resume-test payload\n");
+}
+
+/// Pull a multipart upload id out of tzip's stderr. Formats
+/// tzip emits:
+///
+/// - `multipart upload mockupload-00000000 started`
+/// - `aborting multipart upload (upload_id=mockupload-00000000)`
+/// - `Caused by: ...uploadId=mockupload-00000000...` (in error chains)
+///
+/// The mock stamps ids like `mockupload-00000000`; we match that
+/// shape and return the first one we see.
+fn extract_upload_id(stderr: &str) -> Option<String> {
+    for line in stderr.lines() {
+        for token in line.split(|c: char| c.is_whitespace() || c == '=' || c == ')') {
+            if token.starts_with("mockupload-") {
+                return Some(
+                    token
+                        .trim_end_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                        .to_string(),
+                );
+            }
+        }
+    }
+    None
 }

@@ -961,6 +961,7 @@ impl VirtualFs {
             user_flags: UserSetFlags::default(),
             update: true,
             delete,
+            resume_upload_id: None,
             atomic: true,
             write_md5: false,
             write_sha256: false,

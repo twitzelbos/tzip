@@ -1298,7 +1298,7 @@ fn multipart_rebuild_with_deletes(
         // invoking — this writes parts whose numbers must land
         // in strict order between whatever flush preceded and
         // whatever follows.
-        let mut emit_upload_part_copy =
+        let emit_upload_part_copy =
             |parts: &mut Vec<CompletedPart>,
              part_number: &mut u32,
              start: u64,

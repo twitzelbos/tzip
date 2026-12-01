@@ -85,6 +85,9 @@ pub struct MountOptions {
     /// Open the mount read-write. Linux FUSE3 only in this release;
     /// Local archives only — HTTP/S3 mounts ignore this and stay RO.
     pub write: bool,
+    /// Skip the on-disk journal that `--write` auto-enables (giving
+    /// up Phase-2 replay recovery). Ignored when `write` is false.
+    pub no_journal: bool,
 }
 
 /// Dispatch for the MountAction variants.

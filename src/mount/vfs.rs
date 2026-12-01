@@ -242,6 +242,21 @@ impl VirtualFs {
         self.journal = journal;
     }
 
+    /// High-level persistence enabler for the FUSE3 mount path.
+    /// Opens a fresh `Journal` at `session_dir` (header recording
+    /// `archive_path` for Phase-2 replay) and attaches it. Fuse3
+    /// never has to name the `Journal` type itself — keeps that
+    /// internal to this module.
+    pub fn enable_persistence(
+        &mut self,
+        session_dir: &std::path::Path,
+        archive_path: &std::path::Path,
+    ) -> anyhow::Result<()> {
+        let j = crate::mount::journal::Journal::open(session_dir, Some(archive_path))?;
+        self.journal = Some(std::sync::Arc::new(j));
+        Ok(())
+    }
+
     pub fn getattr(&self, ino: Inode) -> Option<Attr> {
         let st = self.state.read().unwrap();
         st.nodes.get((ino - 1) as usize).map(|n| node_attr(ino, n))

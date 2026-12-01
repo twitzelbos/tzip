@@ -433,6 +433,61 @@ fn resolve_columnar_schema_for_s3(
     crate::update::resolve_columnar_schema_for_update(opts, arch)
 }
 
+/// Common error-reporting path for a failed multipart upload.
+/// Attempts `AbortMultipartUpload` and — regardless of whether
+/// that call itself succeeds — prints the upload id + object url
+/// so an operator can clean up by hand if we left anything behind.
+///
+/// Without this, a failed `AbortMultipartUpload` silently left an
+/// orphaned in-progress upload in S3, billable until the bucket's
+/// `AbortIncompleteMultipartUpload` lifecycle rule GCs it (if one
+/// is configured at all).
+fn report_failed_multipart(
+    target: &S3Target,
+    object_url: &str,
+    upload_id: &str,
+    quiet: bool,
+) {
+    if !quiet {
+        eprintln!(
+            "tzip: upload failed, aborting multipart upload (upload_id={})",
+            upload_id
+        );
+    }
+    match target.abort_multipart_upload(upload_id) {
+        Ok(()) => {
+            if !quiet {
+                eprintln!(
+                    "tzip: AbortMultipartUpload succeeded — no orphan left on {}",
+                    object_url
+                );
+            }
+        }
+        Err(abort_err) => {
+            // Always surface this — even in --quiet — because
+            // silent orphan storage is exactly the thing we're
+            // trying to avoid.
+            eprintln!(
+                "tzip: WARNING — AbortMultipartUpload ALSO failed: {}",
+                abort_err
+            );
+            eprintln!(
+                "tzip: orphaned multipart upload on {} (upload_id={})",
+                object_url, upload_id
+            );
+            eprintln!(
+                "tzip: S3 will bill for the orphan's part storage until you \
+                 manually abort it; e.g.\n\
+                 tzip:   aws s3api abort-multipart-upload \\\n\
+                 tzip:     --bucket <BUCKET> --key <KEY> --upload-id {}\n\
+                 tzip: (or let the bucket's AbortIncompleteMultipartUpload \
+                 lifecycle rule GC it)",
+                upload_id
+            );
+        }
+    }
+}
+
 /// Multipart append: server-side copy for `[0, cd_offset)` + new
 /// upload for the tail + atomic Complete.
 fn multipart_append(
@@ -554,10 +609,7 @@ fn multipart_append(
     let parts = match result {
         Ok(p) => p,
         Err(e) => {
-            if !quiet {
-                eprintln!("tzip: upload failed, aborting multipart upload");
-            }
-            target.abort_multipart_upload(&upload_id);
+            report_failed_multipart(target, object_url, &upload_id, quiet);
             return Err(e.context("s3 multipart upload"));
         }
     };
@@ -575,15 +627,22 @@ fn multipart_append(
     } else {
         Some(source_etag)
     };
-    let new_etag = target
+    let new_etag = match target
         .complete_multipart_upload(&upload_id, &parts, if_match)
-        .map_err(|e| {
-            // Complete itself failed. S3 tells us the state is
-            // unchanged — the live object is still the original.
-            // No abort needed; the MPU's parts stay orphaned
-            // and the bucket's lifecycle rule GCs them.
-            e.context("CompleteMultipartUpload")
-        })?;
+    {
+        Ok(etag) => etag,
+        Err(e) => {
+            // Complete itself failed. The live object is unchanged
+            // (CAS held), but S3 keeps the staged parts billable
+            // until either an Abort succeeds or the bucket's
+            // `AbortIncompleteMultipartUpload` lifecycle rule GCs
+            // them — not every bucket has one. Try the Abort now
+            // and surface the UploadId either way so an operator
+            // can clean up by hand if needed.
+            report_failed_multipart(target, object_url, &upload_id, quiet);
+            return Err(e.context("CompleteMultipartUpload"));
+        }
+    };
 
     if !quiet {
         eprintln!(
@@ -720,10 +779,7 @@ fn multipart_append_small_prefix(
     let parts = match result {
         Ok(p) => p,
         Err(e) => {
-            if !quiet {
-                eprintln!("tzip: upload failed, aborting multipart upload");
-            }
-            target.abort_multipart_upload(&upload_id);
+            report_failed_multipart(target, object_url, &upload_id, quiet);
             return Err(e.context("s3 multipart upload (small prefix)"));
         }
     };
@@ -734,9 +790,15 @@ fn multipart_append_small_prefix(
     } else {
         Some(source_etag)
     };
-    let new_etag = target
+    let new_etag = match target
         .complete_multipart_upload(&upload_id, &parts, if_match)
-        .map_err(|e| e.context("CompleteMultipartUpload"))?;
+    {
+        Ok(etag) => etag,
+        Err(e) => {
+            report_failed_multipart(target, object_url, &upload_id, quiet);
+            return Err(e.context("CompleteMultipartUpload"));
+        }
+    };
 
     if !quiet {
         eprintln!(

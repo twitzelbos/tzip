@@ -331,14 +331,18 @@ impl S3Target {
         }
     }
 
-    /// `DELETE /<key>?uploadId=U`. Best-effort; a failure here is
-    /// logged but not propagated (the bucket's
-    /// `AbortIncompleteMultipartUpload` lifecycle rule will
-    /// garbage-collect eventually).
-    pub fn abort_multipart_upload(&self, upload_id: &str) {
+    /// `DELETE /<key>?uploadId=U`. Returns `Ok(())` if S3 confirmed
+    /// the abort (HTTP 204), `Err(_)` otherwise. Callers should
+    /// surface the error message alongside the upload id so an
+    /// operator can retry the abort by hand with `aws s3api
+    /// abort-multipart-upload` — storage for in-progress multipart
+    /// uploads is billed by S3 until either the abort completes or
+    /// the bucket's `AbortIncompleteMultipartUpload` lifecycle
+    /// rule garbage-collects it.
+    pub fn abort_multipart_upload(&self, upload_id: &str) -> Result<()> {
         let query = format!("uploadId={}", urlencode(upload_id));
         let creds = self.sigv4();
-        let Ok(signed) = sign_request(
+        let signed = sign_request(
             "DELETE",
             &creds,
             &self.scheme,
@@ -348,14 +352,23 @@ impl S3Target {
             &[],
             "UNSIGNED-PAYLOAD",
             utc_now_pub(),
-        ) else {
-            return;
-        };
+        )
+        .map_err(|e| anyhow!("AbortMultipartUpload sign: {}", e))?;
         let mut req = self.agent.delete(&signed.url);
         for (k, v) in &signed.headers {
             req = req.set(k, v);
         }
-        let _ = req.call();
+        let resp = req
+            .call()
+            .map_err(|e| anyhow!("AbortMultipartUpload {}: {}", upload_id, e))?;
+        if resp.status() != 204 {
+            bail!(
+                "AbortMultipartUpload {} returned status {}",
+                upload_id,
+                resp.status()
+            );
+        }
+        Ok(())
     }
 
     /// `PUT /<key>` with the full body and an `If-Match` header.

@@ -59,6 +59,40 @@ pub const JOURNAL_VERSION: u32 = 1;
 /// session dir".
 const COMMITTED_SENTINEL: &str = ".committed";
 
+/// Pick a per-mount session dir under the user's cache root. Shape:
+/// `<cache_root>/tzip/mounts/<archive_name>-<pid>-<ms_since_epoch>/`.
+///
+/// Resolution order for the cache root:
+///   1. `TZIP_JOURNAL_CACHE_DIR` env var (operator escape hatch).
+///   2. `XDG_CACHE_HOME` env var (freedesktop spec).
+///   3. `$HOME/.cache` (Linux + macOS fallback).
+///   4. `std::env::temp_dir()` (last-resort — survives most crashes
+///      but may be reaped by the OS, warn at call site).
+///
+/// The archive name is included so an operator looking at the cache
+/// dir can tell at a glance which journals belong to which archive.
+/// pid + millisecond timestamp make the suffix unique even for
+/// back-to-back mounts of the same archive.
+pub fn default_session_dir(archive_path: &Path) -> PathBuf {
+    let root = std::env::var_os("TZIP_JOURNAL_CACHE_DIR")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from))
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
+        .unwrap_or_else(std::env::temp_dir);
+    let archive_name = archive_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive".to_string());
+    let pid = std::process::id();
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    root.join("tzip")
+        .join("mounts")
+        .join(format!("{}-{}-{}", archive_name, pid, ms))
+}
+
 /// Name of the JSONL log file inside the session dir.
 const JOURNAL_LOG: &str = "journal.v1.jsonl";
 
@@ -484,6 +518,34 @@ mod tests {
             .lines()
             .map(|l| l.expect("read line"))
             .collect()
+    }
+
+    #[test]
+    fn default_session_dir_honours_cache_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The override wins over XDG_CACHE_HOME / HOME.
+        std::env::set_var("TZIP_JOURNAL_CACHE_DIR", tmp.path());
+        let archive = PathBuf::from("/some/where/myarchive.zip");
+        let dir = default_session_dir(&archive);
+        std::env::remove_var("TZIP_JOURNAL_CACHE_DIR");
+
+        // Shape: <override>/tzip/mounts/<archive>-<pid>-<ms>
+        assert!(
+            dir.starts_with(tmp.path().join("tzip").join("mounts")),
+            "session dir not under override root: {}",
+            dir.display()
+        );
+        let leaf = dir.file_name().unwrap().to_string_lossy();
+        assert!(
+            leaf.starts_with("myarchive.zip-"),
+            "leaf should start with the archive filename: {}",
+            leaf
+        );
+        // leaf has at least two `-`-separated trailing segments (pid, ms).
+        let parts: Vec<&str> = leaf.rsplitn(3, '-').collect();
+        assert_eq!(parts.len(), 3, "leaf shape unexpected: {}", leaf);
+        assert!(parts[0].parse::<u128>().is_ok(), "ms segment not numeric");
+        assert!(parts[1].parse::<u32>().is_ok(), "pid segment not numeric");
     }
 
     #[test]

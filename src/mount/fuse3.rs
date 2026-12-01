@@ -70,14 +70,40 @@ pub fn mount(opts: MountOptions) -> Result<()> {
         // exposes via `into_archive()`.
         archive.into_archive()
     };
-    let vfs = Arc::new(VirtualFs::new_full(
+    let mut vfs = VirtualFs::new_full(
         archive,
         opts.password.clone(),
         opts.cache_mb,
         opts.verbose,
         writable,
-        archive_path,
-    )?);
+        archive_path.clone(),
+    )?;
+
+    // Writable, local archive, and operator hasn't opted out →
+    // attach an on-disk journal so `tzip mount --replay-journal`
+    // can recover pending edits after a crash. The session dir
+    // lives under the user's cache root and is GC'd on a clean
+    // commit; after a crash it stays on disk for the replay path.
+    if writable && !opts.no_journal {
+        let session_dir = super::journal::default_session_dir(&archive_path);
+        let journal = super::journal::Journal::open(&session_dir, Some(&archive_path))
+            .with_context(|| {
+                format!(
+                    "open write-journal at {} — pass --no-journal to mount without one",
+                    session_dir.display()
+                )
+            })?;
+        vfs.attach_journal(Some(Arc::new(journal)));
+        if !opts.quiet {
+            eprintln!(
+                "tzip mount: write-journal session {} (recover via `tzip mount --replay-journal {}`)",
+                session_dir.display(),
+                session_dir.display()
+            );
+        }
+    }
+
+    let vfs = Arc::new(vfs);
     let fs = TzipFs { vfs: Arc::clone(&vfs) };
 
     let mut mount_opts = vec![

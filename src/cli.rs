@@ -808,6 +808,14 @@ pub struct MountArgs {
     #[arg(long)]
     pub write: bool,
 
+    /// Disable the on-disk write-journal that `--write` enables by
+    /// default. The journal lets `tzip mount --replay-journal` recover
+    /// pending edits if the mount process dies before unmount; `--no-
+    /// journal` turns that off at the cost of losing recoverability.
+    /// Only meaningful with `--write`.
+    #[arg(long, requires = "write")]
+    pub no_journal: bool,
+
     /// macOS + `--features fskit` only: register the tzip FSKit system
     /// extension. One-time per install; user has to approve in System
     /// Settings. No-op on Linux.
@@ -1387,6 +1395,7 @@ impl MountArgs {
             cache_mb: self.cache_mb,
             allow_other: self.allow_other,
             write: self.write,
+            no_journal: self.no_journal,
             password,
             quiet: self.quiet,
             verbose: self.verbose,

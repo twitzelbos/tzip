@@ -20,7 +20,10 @@ jobs:
   # doubling this across OSes just doubled the CI cost.
   deslop:
     name: deslop-please
-    runs-on: ubuntu-latest
+    # On-prem: this machine's self-hosted runners (registered to this
+    # repo). Fork PRs wait for approval -- the repo requires it for every
+    # outside contributor -- before anything runs here.
+    runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -41,12 +44,17 @@ jobs:
       - name: Install rust-analyzer (standalone)
         run: |
           set -euo pipefail
-          curl -sSL -o /tmp/ra.gz \
+          # Into the job's own temp directory, not /usr/local/bin: the
+          # self-hosted runner has no sudo, and two runners share /tmp.
+          BIN="$RUNNER_TEMP/bin"
+          mkdir -p "$BIN"
+          curl -sSL -o "$BIN/ra.gz" \
               https://github.com/rust-lang/rust-analyzer/releases/download/nightly/rust-analyzer-x86_64-unknown-linux-gnu.gz
-          gunzip /tmp/ra.gz
-          chmod +x /tmp/ra
-          sudo mv /tmp/ra /usr/local/bin/rust-analyzer
-          rust-analyzer --version
+          gunzip -f "$BIN/ra.gz"
+          chmod +x "$BIN/ra"
+          mv "$BIN/ra" "$BIN/rust-analyzer"
+          echo "$BIN" >> "$GITHUB_PATH"
+          "$BIN/rust-analyzer" --version
       - name: Install deslop-please
         run: cargo install --locked deslop-please@0.1.4
       - name: Run deslop-please
@@ -55,11 +63,19 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     needs: deslop
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # `os` stays as it was because it names the required checks
+        # (`test (ubuntu-latest)`, `test (macos-latest)`) and the steps'
+        # conditions; `runner` says where each runs. Linux is on-prem;
+        # macOS cannot be, so it stays on GitHub.
+        include:
+          - os: ubuntu-latest
+            runner: [self-hosted, linux, x64]
+          - os: macos-latest
+            runner: macos-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -88,8 +104,9 @@ jobs:
       # The roundtrip tests shell out to `7z` to verify bzip2 / lzma / xz /
       # zstd / .7z extraction. They skip gracefully if it isn't installed,
       # but we want to actually exercise those paths in CI.
+      # On-prem the host has these installed once (no sudo for the runner).
       - name: Install p7zip + FUSE3 (Ubuntu)
-        if: matrix.os == 'ubuntu-latest'
+        if: matrix.os == 'ubuntu-latest' && runner.environment == 'github-hosted'
         run: sudo apt-get update && sudo apt-get install -y p7zip-full fuse3 libfuse3-dev
 
       - name: Install p7zip (macOS)

@@ -1,0 +1,144 @@
+name: s3-large-append smoke
+
+# Real-cloud regression test for `tzip u s3://` against a dedicated
+# scratch bucket. Catches failure modes the mock can't:
+#
+#   * Single-PUT broken-pipe at hundreds of MB (issue #112)
+#   * Multipart retries under transient S3 5xx
+#   * Signature / clock-skew edge cases
+#
+# Gated behind workflow_dispatch + weekly cron rather than running
+# on every PR — it uploads ~40 MiB of random bytes per run, burns
+# an S3 operation budget, and takes ~2 min on Linux runners.
+#
+# ## One-time setup (repo admin)
+#
+# Preferred: GitHub OIDC → AWS role assumption (no long-lived keys).
+#   1. Create an AWS IAM role (e.g. `tzip-ci-smoke`) with trust
+#      policy allowing `token.actions.githubusercontent.com`
+#      with `sub: repo:twitzelbos/tzip:*`
+#   2. Attach an IAM policy granting the role the subset of S3
+#      actions the demo script needs on the scratch bucket:
+#         s3:PutObject, s3:GetObject, s3:AbortMultipartUpload,
+#         s3:ListMultipartUploadParts, s3:ListBucket (on the
+#         bucket), s3:CreateMultipartUpload, s3:UploadPart,
+#         s3:CompleteMultipartUpload, s3:UploadPartCopy,
+#         s3:DeleteObject
+#   3. Add a repo secret `S3_CI_ROLE_ARN` with the role's ARN.
+#   4. Add a repo variable `S3_CI_BUCKET` with the scratch
+#      bucket's name (e.g. `tzip-ci-scratch`).
+#   5. Add a repo variable `S3_CI_REGION` (e.g. `us-east-1`).
+#   6. Set an `AbortIncompleteMultipartUpload` lifecycle rule on
+#      the bucket (1-day expiry) so test failures don't leak
+#      billable storage.
+#
+# Fallback: if OIDC isn't practical, swap to long-lived keys —
+# add secrets `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` and
+# replace the `aws-actions/configure-aws-credentials@v4` step
+# below with a `env:`-based setup. (Not recommended; OIDC is
+# auditable per-run.)
+#
+# Workflow steps gracefully no-op if secrets/vars aren't
+# configured — no error, just a log line and a green check.
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Sundays 06:00 UTC — late enough on weekends that any
+    # failure gets attention Monday morning without sending
+    # pages mid-weekend.
+    - cron: '0 6 * * 0'
+
+concurrency:
+  group: s3-large-append-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  # Required for the OIDC token exchange with AWS.
+  id-token: write
+  contents: read
+
+jobs:
+  smoke:
+    name: tzip u s3:// large-append against real S3
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check gating secrets
+        id: gate
+        env:
+          BUCKET: ${{ vars.S3_CI_BUCKET }}
+          ROLE_ARN: ${{ secrets.S3_CI_ROLE_ARN }}
+        run: |
+          if [[ -z "$BUCKET" || -z "$ROLE_ARN" ]]; then
+            echo "S3_CI_BUCKET / S3_CI_ROLE_ARN not configured — skipping." >&2
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout
+        if: steps.gate.outputs.configured == 'true'
+        uses: actions/checkout@v4
+
+      - name: Set up Rust (stable)
+        if: steps.gate.outputs.configured == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo targets
+        if: steps.gate.outputs.configured == 'true'
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build tzip (release)
+        if: steps.gate.outputs.configured == 'true'
+        run: cargo build --release
+
+      - name: Configure AWS credentials via OIDC
+        if: steps.gate.outputs.configured == 'true'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.S3_CI_ROLE_ARN }}
+          aws-region: ${{ vars.S3_CI_REGION || 'us-east-1' }}
+          # Each workflow run gets a fresh, short-lived STS
+          # session — no secrets persist across runs.
+          role-session-name: tzip-ci-smoke-${{ github.run_id }}
+
+      - name: Run large-append smoke test
+        if: steps.gate.outputs.configured == 'true'
+        env:
+          BUCKET: ${{ vars.S3_CI_BUCKET }}
+          # Key is unique per run so parallel / overlapping runs
+          # don't stomp on each other.
+          KEY: ci/large-append-${{ github.run_id }}-${{ github.run_attempt }}.zip
+          # AWS creds are already in the env from the OIDC
+          # action; the script will pick them up without
+          # reading a CSV. Skip the CSV-parse code path by
+          # pointing at /dev/null and populating the vars
+          # ourselves.
+          AWS_KEYS_CSV: /dev/null
+          AWS_REGION: ${{ vars.S3_CI_REGION || 'us-east-1' }}
+          TZIP: ${{ github.workspace }}/target/release/tzip
+        run: |
+          set -euo pipefail
+          # The script's awk-parse of AWS_KEYS_CSV would normally
+          # populate ACCESS_KEY_ID / SECRET_ACCESS_KEY. We've
+          # already got them in the env from OIDC — short-circuit
+          # the CSV-read with a stub that preserves what's there.
+          mkdir -p /tmp/stub-keys
+          printf 'Access key ID,Secret access key\n%s,%s\n' \
+              "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" \
+              > /tmp/stub-keys/keys.csv
+          AWS_KEYS_CSV=/tmp/stub-keys/keys.csv \
+            scripts/s3-large-append-demo.sh
+          rm -rf /tmp/stub-keys
+
+      - name: Clean up test object (always, even on failure)
+        if: always() && steps.gate.outputs.configured == 'true'
+        env:
+          BUCKET: ${{ vars.S3_CI_BUCKET }}
+          KEY: ci/large-append-${{ github.run_id }}-${{ github.run_attempt }}.zip
+        run: |
+          # Best-effort delete. Orphaned MPUs are cleaned up by the
+          # bucket's AbortIncompleteMultipartUpload lifecycle rule
+          # (required setup — see this file's header).
+          aws s3 rm "s3://${BUCKET}/${KEY}" || true

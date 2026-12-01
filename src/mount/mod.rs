@@ -12,6 +12,7 @@
 
 // VFS is cross-platform now — both the Linux FUSE3 adapter and the macOS
 // FSKit adapter (behind the `fskit` feature) call into it.
+pub mod read_cache;
 pub mod vfs;
 
 // Persistent write-journal for `--write` mounts (issue #128 Phase 1.B).
@@ -93,6 +94,11 @@ pub struct MountOptions {
     /// behaviour). Non-zero values below 10 are clamped up to 10 by
     /// the adapter to avoid thrashing.
     pub checkpoint_every_secs: u64,
+    /// Phase-3.3b disk-backed read-cache size budget in MiB. `0`
+    /// disables (RAM-only reads). Only engaged on a writable mount
+    /// that also has a journal attached — `--no-journal` skips it
+    /// regardless.
+    pub read_cache_mb: u64,
 }
 
 /// Dispatch for the MountAction variants.

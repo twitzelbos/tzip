@@ -86,14 +86,13 @@ pub fn mount(opts: MountOptions) -> Result<()> {
     // commit; after a crash it stays on disk for the replay path.
     if writable && !opts.no_journal {
         let session_dir = super::journal::default_session_dir(&archive_path);
-        let journal = super::journal::Journal::open(&session_dir, Some(&archive_path))
+        vfs.enable_persistence(&session_dir, &archive_path)
             .with_context(|| {
                 format!(
                     "open write-journal at {} — pass --no-journal to mount without one",
                     session_dir.display()
                 )
             })?;
-        vfs.attach_journal(Some(Arc::new(journal)));
         if !opts.quiet {
             eprintln!(
                 "tzip mount: write-journal session {} (recover via `tzip mount --replay-journal {}`)",

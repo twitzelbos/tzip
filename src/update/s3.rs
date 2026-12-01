@@ -350,6 +350,7 @@ pub fn run_update_s3(opts: Options) -> Result<()> {
             tail_len,
             opts.quiet,
             opts.resume_upload_id.as_deref(),
+            opts.verify_resume,
         )
     }
 }
@@ -525,6 +526,7 @@ fn multipart_append(
     tail_len: u64,
     quiet: bool,
     resume_upload_id: Option<&str>,
+    verify_resume: bool,
 ) -> Result<()> {
     // Resume: adopt the caller's UploadId + the parts S3 already
     // has for it. Fresh run: create a new MPU.
@@ -652,7 +654,22 @@ fn multipart_append(
                 remaining
             };
             if let Some(etag) = existing.get(&part_number) {
-                if !quiet {
+                if verify_resume {
+                    verify_tail_part_md5(temp, uploaded, this_part, part_number, etag)
+                        .with_context(|| {
+                            format!(
+                                "verify-resume: tail part #{} (upload_id={}, object={})",
+                                part_number, upload_id, object_url
+                            )
+                        })?;
+                    if !quiet {
+                        eprintln!(
+                            "tzip: part #{} already uploaded (resume) — verified {} MiB tail",
+                            part_number,
+                            (this_part + 1024 * 1024 - 1) / (1024 * 1024)
+                        );
+                    }
+                } else if !quiet {
                     eprintln!(
                         "tzip: part #{} already uploaded (resume) — skipping {} MiB tail",
                         part_number,
@@ -745,6 +762,61 @@ fn multipart_append(
         eprintln!(
             "tzip: s3 append complete — new etag {} for {}",
             new_etag, object_url
+        );
+    }
+    Ok(())
+}
+
+/// `--verify-resume` spot-check for a Phase-B tail part.
+///
+/// Re-reads `len` bytes from `temp` at `offset`, computes MD5, and
+/// compares to the server-reported ETag. S3's ETag for an individual
+/// UploadPart (simple-body, no SSE-C / no SSE-KMS) is quoted MD5
+/// hex, so a mismatch means the resume's tail bytes don't match
+/// what the original run uploaded — nearly always because the
+/// new-entry inputs or compression flags changed between runs.
+///
+/// Returns Ok on match; Err with the regenerated + server-reported
+/// MD5 on mismatch so the operator can see both.
+///
+/// Caveats (documented in the CLI help):
+///   * SSE-C / SSE-KMS encryption changes ETag semantics — MD5
+///     doesn't apply. v1 of `--verify-resume` doesn't detect that
+///     and may report a spurious mismatch. Future work: use the
+///     Nov-2026 `GetPart` API to compare raw bytes instead.
+///   * Phase-A UploadPartCopy parts are already covered by the
+///     source-ETag If-Match guard that runs before this helper.
+fn verify_tail_part_md5(
+    temp: &mut File,
+    offset: u64,
+    len: u64,
+    part_number: u32,
+    server_etag: &str,
+) -> Result<()> {
+    use md5::{Digest, Md5};
+    temp.seek(SeekFrom::Start(offset))
+        .with_context(|| format!("seek temp to {} for verify", offset))?;
+    let mut hasher = Md5::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut remaining = len;
+    while remaining > 0 {
+        let want = std::cmp::min(buf.len() as u64, remaining) as usize;
+        temp.read_exact(&mut buf[..want])
+            .with_context(|| format!("read {} bytes from temp for verify", want))?;
+        hasher.update(&buf[..want]);
+        remaining -= want as u64;
+    }
+    let local_hex = format!("{:x}", hasher.finalize());
+    let server_hex = server_etag.trim_matches('"').to_ascii_lowercase();
+    if local_hex != server_hex {
+        bail!(
+            "verify-resume: part #{} MD5 mismatch — server {} vs regenerated {}. \
+             The resume inputs don't match the original run; refusing to Complete \
+             (would produce a corrupt object). If the object uses SSE-C / SSE-KMS, \
+             ETag isn't MD5 and --verify-resume can't check content in v1.",
+            part_number,
+            server_hex,
+            local_hex,
         );
     }
     Ok(())
@@ -1516,4 +1588,57 @@ fn multipart_rebuild_with_deletes(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod verify_tail_part_md5_tests {
+    use super::*;
+    use std::io::Write;
+
+    fn temp_with(content: &[u8]) -> File {
+        let mut f = tempfile::tempfile().expect("tempfile");
+        f.write_all(content).unwrap();
+        f
+    }
+
+    #[test]
+    fn matches_when_md5_agrees_with_quoted_etag() {
+        // "hello world" -> MD5 = 5eb63bbbe01eeed093cb22bb8f5acdc3
+        let mut f = temp_with(b"hello world");
+        let etag = "\"5eb63bbbe01eeed093cb22bb8f5acdc3\"";
+        verify_tail_part_md5(&mut f, 0, 11, 1, etag).expect("matching MD5 should pass");
+    }
+
+    #[test]
+    fn matches_when_etag_is_unquoted_and_mixed_case() {
+        let mut f = temp_with(b"hello world");
+        let etag = "5EB63BBBE01EEED093CB22BB8F5ACDC3";
+        verify_tail_part_md5(&mut f, 0, 11, 1, etag)
+            .expect("unquoted mixed-case MD5 should pass");
+    }
+
+    #[test]
+    fn verifies_slice_at_offset_not_whole_file() {
+        // temp contains [prefix][payload]. Verify only payload.
+        let mut f = temp_with(b"AAAAAAAAAAhello world");
+        // MD5 of "hello world"
+        let etag = "\"5eb63bbbe01eeed093cb22bb8f5acdc3\"";
+        verify_tail_part_md5(&mut f, 10, 11, 7, etag)
+            .expect("slice starting at offset should hash just that slice");
+    }
+
+    #[test]
+    fn rejects_drifted_bytes_with_informative_error() {
+        let mut f = temp_with(b"DIFFERENT CONTENT");
+        let etag = "\"5eb63bbbe01eeed093cb22bb8f5acdc3\"";
+        let err = verify_tail_part_md5(&mut f, 0, 17, 3, etag)
+            .expect_err("mismatch should surface as Err");
+        let msg = format!("{}", err);
+        assert!(
+            msg.contains("MD5 mismatch"),
+            "error should name MD5 mismatch: {}",
+            msg
+        );
+        assert!(msg.contains("part #3"), "error should surface part number: {}", msg);
+    }
 }

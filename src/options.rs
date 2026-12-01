@@ -67,6 +67,12 @@ pub struct Options {
     /// append from a specific UploadId. Only honoured in the
     /// s3:// update path; ignored for local archives.
     pub resume_upload_id: Option<String>,
+    /// When set alongside `resume_upload_id`, spot-check each
+    /// resumed Phase-B tail part by MD5-regenerating it locally
+    /// and comparing against the server-reported ETag. Any
+    /// mismatch aborts before `Complete`, protecting against a
+    /// resume against drifted inputs. See #123.
+    pub verify_resume: bool,
     pub atomic: bool,
     /// When set, encode_one computes MD5 of the plaintext alongside
     /// CRC-32 and the writer stashes it in a tzip-native extra field.

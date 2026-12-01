@@ -337,6 +337,18 @@ pub struct UpdateArgs {
     #[arg(long, value_name = "UPLOAD_ID")]
     pub resume_upload_id: Option<String>,
 
+    /// Spot-check every part being resumed by regenerating its
+    /// bytes locally and comparing MD5 against the ETag `ListParts`
+    /// returned. Any mismatch aborts before `Complete`, so a resume
+    /// against drifted inputs (edited new-entry file, different
+    /// compression flags) fails loudly instead of writing a corrupt
+    /// composed object. Costs one re-hash per resumed tail part;
+    /// Phase-A UploadPartCopy parts are already covered by the
+    /// source-ETag If-Match guard that runs first. Requires
+    /// `--resume-upload-id`.
+    #[arg(long, requires = "resume_upload_id")]
+    pub verify_resume: bool,
+
     /// Force rebuild-to-temp + atomic rename (default: in-place append when safe).
     #[arg(long)]
     pub atomic: bool,
@@ -1068,6 +1080,7 @@ impl CreateArgs {
             update: false,
             delete: Vec::new(),
             resume_upload_id: None,
+            verify_resume: false,
             atomic: false,
             write_md5: self.write_md5,
             write_sha256: self.write_sha256,
@@ -1148,6 +1161,7 @@ impl UpdateArgs {
             update: true,
             delete: self.delete,
             resume_upload_id: self.resume_upload_id,
+            verify_resume: self.verify_resume,
             atomic: self.atomic,
             // Explicit `--write-md5` / `--write-sha256` on `tzip u`.
             // `run_update` may additionally set these to `true` after

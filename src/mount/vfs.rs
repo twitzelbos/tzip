@@ -130,7 +130,14 @@ pub struct VirtualFs {
     /// `truncate`, `unlink`, `mkdir`, `rmdir`, `rename`, `chmod` —
     /// append their op to the journal here when attached, so the
     /// Phase-2 replay path has a complete record to work from.
-    journal: Option<std::sync::Arc<crate::mount::journal::Journal>>,
+    ///
+    /// Wrapped in a Mutex so Phase-3 periodic checkpointing can
+    /// rotate the journal (mark the current one committed, open a
+    /// fresh one) without holding a mutable borrow of the whole VFS.
+    /// All readers go through [`VirtualFs::journal`], which locks +
+    /// clones the inner Arc so the mutex is never held across any
+    /// journal I/O.
+    journal: std::sync::Mutex<Option<std::sync::Arc<crate::mount::journal::Journal>>>,
 }
 
 struct MutableState {
@@ -222,8 +229,16 @@ impl VirtualFs {
             verbose,
             writable,
             archive_path,
-            journal: None,
+            journal: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Read-side accessor that locks + clones the current journal
+    /// Arc. Returns a snapshot of whatever journal was attached at
+    /// call time; subsequent rotations won't affect it. Lock is
+    /// held only across the clone — never across record_* I/O.
+    fn journal(&self) -> Option<std::sync::Arc<crate::mount::journal::Journal>> {
+        self.journal.lock().unwrap().clone()
     }
 
     /// Attach a persistent write-journal to this VFS. Subsequent
@@ -239,7 +254,7 @@ impl VirtualFs {
         &mut self,
         journal: Option<std::sync::Arc<crate::mount::journal::Journal>>,
     ) {
-        self.journal = journal;
+        *self.journal.lock().unwrap() = journal;
     }
 
     /// High-level persistence enabler for the FUSE3 mount path.
@@ -253,7 +268,7 @@ impl VirtualFs {
         archive_path: &std::path::Path,
     ) -> anyhow::Result<()> {
         let j = crate::mount::journal::Journal::open(session_dir, Some(archive_path))?;
-        self.journal = Some(std::sync::Arc::new(j));
+        *self.journal.lock().unwrap() = Some(std::sync::Arc::new(j));
         Ok(())
     }
 
@@ -384,7 +399,7 @@ impl VirtualFs {
             let mut st = self.state.write().unwrap();
             self.create_locked(&mut st, parent, name)?
         };
-        if let Some(journal) = &self.journal {
+        if let Some(journal) = self.journal() {
             journal
                 .record_create(parent, name, None)
                 .with_context(|| format!("journal create parent={}", parent))?;
@@ -467,7 +482,7 @@ impl VirtualFs {
         // mutations will get their own hooks in the follow-up.
         // Journal failures surface to the caller — a silent drop
         // would defeat the whole point of persistence.
-        if let Some(journal) = &self.journal {
+        if let Some(journal) = self.journal() {
             journal.record_write(ino, offset, data).with_context(|| {
                 format!("journal write ino={} offset={}", ino, offset)
             })?;
@@ -494,7 +509,7 @@ impl VirtualFs {
                 *mtime_unix = unix_now();
             }
         }
-        if let Some(journal) = &self.journal {
+        if let Some(journal) = self.journal() {
             journal
                 .record_truncate(ino, new_size)
                 .with_context(|| format!("journal truncate ino={}", ino))?;
@@ -541,7 +556,7 @@ impl VirtualFs {
             cache.invalidate(ino);
         }
         drop(st);
-        if let Some(journal) = &self.journal {
+        if let Some(journal) = self.journal() {
             journal
                 .record_unlink(parent, name)
                 .with_context(|| format!("journal unlink parent={}", parent))?;
@@ -578,7 +593,7 @@ impl VirtualFs {
             .or_default()
             .push((name.to_vec(), ino, NodeKind::Dir));
         drop(st);
-        if let Some(journal) = &self.journal {
+        if let Some(journal) = self.journal() {
             journal
                 .record_mkdir(parent, name, None)
                 .with_context(|| format!("journal mkdir parent={}", parent))?;
@@ -616,7 +631,7 @@ impl VirtualFs {
         // optional; the rewritten archive will omit the dir if no
         // children live under it.
         drop(st);
-        if let Some(journal) = &self.journal {
+        if let Some(journal) = self.journal() {
             journal
                 .record_rmdir(parent, name)
                 .with_context(|| format!("journal rmdir parent={}", parent))?;
@@ -648,7 +663,7 @@ impl VirtualFs {
         if is_archive_file {
             self.cow_to_dirty(ino)?;
         }
-        if let Some(journal) = &self.journal {
+        if let Some(journal) = self.journal() {
             journal
                 .record_chmod(ino, mode & 0o7777)
                 .with_context(|| format!("journal chmod ino={}", ino))?;
@@ -799,7 +814,7 @@ impl VirtualFs {
         }
 
         drop(st);
-        if let Some(journal) = &self.journal {
+        if let Some(journal) = self.journal() {
             journal
                 .record_rename(src_parent, src_name, dst_parent, dst_name)
                 .with_context(|| {
@@ -904,41 +919,106 @@ impl VirtualFs {
     /// with `update + atomic` semantics. Returns a summary. Safe to call
     /// on a read-only mount (no-op) or a writable mount with no changes
     /// (no-op).
+    ///
+    /// Does NOT clear the in-memory dirty/tombstone sets — a subsequent
+    /// write would still see the "just-committed" state. That's the
+    /// traditional single-commit-at-unmount contract this method keeps.
+    /// Use [`checkpoint`](Self::checkpoint) when you want commit +
+    /// clear + journal rotation (Phase-3 periodic flushes).
     pub fn commit(&self) -> Result<CommitSummary> {
         if !self.writable {
             return Ok(CommitSummary::default());
         }
-        let (dirty_specs, tombstones, archive_path) = {
+        let (specs, tombstones) = {
             let st = self.state.read().unwrap();
-            let dirty: Vec<DirtyCommitSpec> = st
-                .dirty
-                .iter()
-                .filter_map(|(ino, body)| {
-                    let node = st.nodes.get((*ino - 1) as usize)?;
-                    if let Node::File {
-                        path,
-                        mtime_unix,
-                        mode,
-                        ..
-                    } = node
-                    {
-                        Some(DirtyCommitSpec {
-                            path: path.clone(),
-                            body: body.clone(),
-                            mtime_unix: *mtime_unix,
-                            mode: *mode,
-                        })
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            let tombstones: Vec<String> = st.tombstones.iter().cloned().collect();
-            (dirty, tombstones, self.archive_path.clone())
+            (build_dirty_specs(&st), st.tombstones.iter().cloned().collect())
         };
+        self.commit_internal(specs, tombstones, self.journal())
+    }
+
+    /// Phase-3 periodic checkpoint: flush pending edits to the archive
+    /// and rotate the attached journal so a crash between checkpoints
+    /// only has to replay the ops that landed AFTER the last one.
+    ///
+    /// Holds the VFS write lock for the entire commit duration — all
+    /// other mutations block while the archive is being rewritten
+    /// (typically a few seconds). Phase 3.2 will refine this to a
+    /// snapshot-then-release pattern; v1 just stalls.
+    ///
+    /// Intentionally does NOT clear the in-memory dirty set: a
+    /// write-promoted node has `source == FileSource::Dirty` and the
+    /// body lives in `state.dirty`; clearing it would strand that
+    /// node (no `cow_to_dirty` re-fetch path on a post-checkpoint
+    /// write would then find any body to mutate). Instead we keep
+    /// dirty bodies as the in-RAM authoritative copy and let the
+    /// next checkpoint re-emit them idempotently. Tombstones are
+    /// safe to clear because the archive update processed them —
+    /// a subsequent re-tombstone would just try to delete a
+    /// nonexistent path, which the update pipeline tolerates but
+    /// doesn't need to repeat. Phase 3.2 will add a
+    /// "dirty-since-last-commit" subset to avoid re-flushing
+    /// unchanged bodies.
+    ///
+    /// No-op on a read-only mount, on a writable mount with no
+    /// pending changes, or when no journal was attached (nothing to
+    /// rotate — that's the `--no-journal` or in-process-test case).
+    pub fn checkpoint(&self) -> Result<CommitSummary> {
+        if !self.writable {
+            return Ok(CommitSummary::default());
+        }
+        let mut st = self.state.write().unwrap();
+        let specs = build_dirty_specs(&st);
+        let tombstones: Vec<String> = st.tombstones.iter().cloned().collect();
+        if specs.is_empty() && tombstones.is_empty() {
+            return Ok(CommitSummary::default());
+        }
+        let old_journal = self.journal();
+
+        let summary =
+            self.commit_internal(specs, tombstones, old_journal.clone())?;
+
+        // Clear tombstones (archive update processed them). Keep
+        // dirty bodies in RAM — they stay authoritative for reads
+        // and get re-emitted idempotently at the next checkpoint.
+        st.tombstones.clear();
+        // Rotate journal BEFORE releasing state lock so any waiting
+        // writes land in the new journal, not the just-committed one.
+        if old_journal.is_some() {
+            let session_dir =
+                crate::mount::journal::default_session_dir(&self.archive_path);
+            let new_journal = crate::mount::journal::Journal::open(
+                &session_dir,
+                Some(&self.archive_path),
+            )
+            .context("open fresh journal after checkpoint")?;
+            *self.journal.lock().unwrap() =
+                Some(std::sync::Arc::new(new_journal));
+            // old_journal Arc goes out of scope at return. Its
+            // `.committed` sentinel was set by commit_internal, so
+            // Drop GCs the session dir.
+        }
+        drop(st);
+        Ok(summary)
+    }
+
+    /// Core commit path shared by [`commit`](Self::commit) and
+    /// [`checkpoint`](Self::checkpoint). Materialises `specs` to a
+    /// staging tempdir and runs the update pipeline against the
+    /// VFS's archive path. On success, calls `mark_committed` on
+    /// `journal` so its session dir will GC on Drop.
+    ///
+    /// Takes no VFS state locks — callers are expected to have
+    /// already snapshotted the state they're committing.
+    fn commit_internal(
+        &self,
+        dirty_specs: Vec<DirtyCommitSpec>,
+        tombstones: Vec<String>,
+        journal: Option<std::sync::Arc<crate::mount::journal::Journal>>,
+    ) -> Result<CommitSummary> {
         if dirty_specs.is_empty() && tombstones.is_empty() {
             return Ok(CommitSummary::default());
         }
+        let archive_path = self.archive_path.clone();
 
         // Materialise dirty bodies to a staging tempdir so the update
         // engine can consume them via its normal filesystem path. Set
@@ -956,8 +1036,6 @@ impl VirtualFs {
             std::fs::write(&dest, &spec.body)
                 .with_context(|| format!("write staging body for {}", spec.path))?;
 
-            // Apply user-set permission bits (chmod from mount) if any.
-            // Masked to 0o7777 so we only touch the permission portion.
             #[cfg(unix)]
             if let Some(m) = spec.mode {
                 use std::os::unix::fs::PermissionsExt;
@@ -966,12 +1044,9 @@ impl VirtualFs {
                     std::fs::Permissions::from_mode(m & 0o7777),
                 );
             }
-            // Apply the entry's mtime so the walker's DOS mtime computation
-            // picks it up. We don't bother with atime.
             if spec.mtime_unix > 0 {
                 let _ = set_mtime_seconds(&dest, spec.mtime_unix);
             }
-            // Keep the compiler quiet about `spec.mode` on non-Unix.
             let _ = spec.mode;
         }
 
@@ -979,31 +1054,17 @@ impl VirtualFs {
 
         // Trick to get the walker's archive-entry naming right: cd into
         // staging and pass `.` as the input path with basename_only=true.
-        // `archive_prefix_for_root(Path::new("."), true)` returns ""
-        // (file_name of "." is None), and `archive_name` then yields the
-        // relative path verbatim — which is exactly our archive entry
-        // name. Without this, walker prepends the staging dir's
-        // absolute path (sans leading /), so e.g. "corpus/new_file.txt"
-        // would land as "tmp/.tmpXXX/corpus/new_file.txt" in the archive.
         let original_cwd =
             std::env::current_dir().context("record cwd for commit chdir")?;
         std::env::set_current_dir(staging.path()).with_context(|| {
             format!("chdir into commit staging {}", staging.path().display())
         })?;
         let opts = self.commit_options(&archive_path, std::path::Path::new("."), tombstones)?;
-        // `tzip u` dispatch at this layer: `opts.update == true` and
-        // the archive exists (otherwise we'd be creating from a FUSE
-        // mount, which is nonsensical). Call `update::run_update`
-        // directly rather than going through `pipeline::run` so the
-        // create-mode pipeline doesn't have to know about the update
-        // path (previously was `pipeline → update`, which fed the
-        // module cycle the deslop-please lint fixed).
         let run_result = if opts.update && opts.archive.exists() {
             crate::update::run_update(opts)
         } else {
             crate::pipeline::run(opts)
         };
-        // Always restore cwd, even on error.
         let _ = std::env::set_current_dir(&original_cwd);
         run_result.context("commit writeback")?;
 
@@ -1015,15 +1076,8 @@ impl VirtualFs {
                 archive_path.display()
             );
         }
-        // Commit succeeded — tell the journal (if any) that it's
-        // safe to GC its session dir on drop. A failed commit
-        // short-circuits this via `?` above and leaves the journal
-        // on disk for Phase-2 recovery.
-        if let Some(journal) = &self.journal {
+        if let Some(journal) = journal {
             if let Err(e) = journal.mark_committed() {
-                // Don't fail the commit for this — the archive is
-                // already written. Log loudly so an operator can
-                // clean up the session dir by hand.
                 eprintln!(
                     "tzip mount: WARNING — committed to archive but failed to \
                      mark journal session dir as committed ({}); session dir \
@@ -1245,6 +1299,34 @@ struct DirtyCommitSpec {
     body: Vec<u8>,
     mtime_unix: i64,
     mode: Option<u32>,
+}
+
+/// Build a snapshot of the current dirty-body set. Walks `state.dirty`
+/// once, pairing each inode with its node metadata. Caller holds the
+/// relevant state lock.
+fn build_dirty_specs(st: &MutableState) -> Vec<DirtyCommitSpec> {
+    st.dirty
+        .iter()
+        .filter_map(|(ino, body)| {
+            let node = st.nodes.get((*ino - 1) as usize)?;
+            if let Node::File {
+                path,
+                mtime_unix,
+                mode,
+                ..
+            } = node
+            {
+                Some(DirtyCommitSpec {
+                    path: path.clone(),
+                    body: body.clone(),
+                    mtime_unix: *mtime_unix,
+                    mode: *mode,
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// Set a file's mtime to `ts` Unix seconds via `File::set_modified`.

@@ -778,14 +778,15 @@ pub struct GrepArgs {
 #[derive(Args, Debug)]
 pub struct MountArgs {
     /// Archive. Accepts a local path, `http(s)://` URL, or
-    /// `s3://bucket/key` URL. Not required when `--install` or
-    /// `--uninstall` is used.
-    #[arg(required_unless_present_any = ["install", "uninstall"])]
+    /// `s3://bucket/key` URL. Not required for `--install`,
+    /// `--uninstall`, or `--replay-journal` (which reads the
+    /// archive path from the journal header).
+    #[arg(required_unless_present_any = ["install", "uninstall", "replay_journal"])]
     pub archive: Option<String>,
     /// Mount point (must exist, be empty, and be writable to the
-    /// current user — standard FUSE requirements). Not required when
-    /// `--install` or `--uninstall` is used.
-    #[arg(required_unless_present_any = ["install", "uninstall"])]
+    /// current user — standard FUSE requirements). Not required for
+    /// `--install`, `--uninstall`, or `--replay-journal`.
+    #[arg(required_unless_present_any = ["install", "uninstall", "replay_journal"])]
     pub mountpoint: Option<PathBuf>,
 
     /// Memory budget for the per-entry decompressed-body LRU cache (MiB).
@@ -817,6 +818,16 @@ pub struct MountArgs {
     /// system extension. No-op on Linux.
     #[arg(long)]
     pub uninstall: bool,
+
+    /// Replay a previously-interrupted writable-mount session from
+    /// its on-disk journal (issue #128 Phase 2). Doesn't mount —
+    /// re-applies the recorded mutations against a fresh `VirtualFs`
+    /// over the archive and commits via `tzip u --atomic`. The
+    /// archive path is read from the journal header; override with
+    /// `--archive` on the positional slot if you've moved the file.
+    /// On successful commit, the session dir is deleted.
+    #[arg(long, value_name = "SESSION_DIR", conflicts_with_all = ["install", "uninstall", "write"])]
+    pub replay_journal: Option<PathBuf>,
 
     #[arg(short = 'p', long)]
     pub password: Option<String>,
@@ -1347,6 +1358,23 @@ impl MountArgs {
             }
         }
         let password = resolve_password(self.password.as_deref(), self.password_file.as_deref())?;
+
+        // --replay-journal short-circuits the mount path — we're
+        // just driving a replay, not mounting.
+        if let Some(session_dir) = self.replay_journal {
+            let archive_override = self.archive.map(PathBuf::from);
+            return Ok(crate::mount::MountAction::Replay(
+                crate::mount::ReplayOptions {
+                    session_dir,
+                    archive_override,
+                    password,
+                    cache_mb: self.cache_mb,
+                    quiet: self.quiet,
+                    verbose: self.verbose,
+                },
+            ));
+        }
+
         let archive_spec = self
             .archive
             .ok_or_else(|| anyhow::anyhow!("archive is required"))?;

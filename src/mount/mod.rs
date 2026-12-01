@@ -15,10 +15,11 @@
 pub mod vfs;
 
 // Persistent write-journal for `--write` mounts (issue #128 Phase 1.B).
-// Cross-platform — both FUSE3 and FSKit will consume it when the hook
-// integration lands (follow-up PR; this PR scopes only the journal
-// module + wiring into `VirtualFs::write`).
 pub mod journal;
+
+// Replay driver for interrupted mount sessions (issue #128 Phase 2).
+// Walks a persisted journal and re-applies it against a fresh VFS.
+pub mod replay;
 
 #[cfg(target_os = "linux")]
 pub mod fuse3;
@@ -43,10 +44,27 @@ use std::path::PathBuf;
 /// aren't applicable.
 pub enum MountAction {
     Mount(MountOptions),
+    /// Replay a previously-interrupted writable-mount session from
+    /// its on-disk journal. Doesn't mount — runs the replay driver
+    /// and exits. Platform-agnostic.
+    Replay(ReplayOptions),
     #[cfg(all(target_os = "macos", feature = "fskit"))]
     Install,
     #[cfg(all(target_os = "macos", feature = "fskit"))]
     Uninstall,
+}
+
+/// Options for the `--replay-journal` path. The journal header
+/// carries the archive path; `archive_override` wins when set,
+/// useful for the case where the archive has moved since the
+/// session.
+pub struct ReplayOptions {
+    pub session_dir: PathBuf,
+    pub archive_override: Option<PathBuf>,
+    pub password: Option<String>,
+    pub cache_mb: usize,
+    pub quiet: bool,
+    pub verbose: bool,
 }
 
 /// Options forwarded to the platform mount implementation. On stub
@@ -69,15 +87,41 @@ pub struct MountOptions {
     pub write: bool,
 }
 
-/// Dispatch for the three MountAction variants.
+/// Dispatch for the MountAction variants.
 pub fn dispatch(action: MountAction) -> Result<()> {
     match action {
         MountAction::Mount(opts) => mount(opts),
+        MountAction::Replay(opts) => run_replay(opts),
         #[cfg(all(target_os = "macos", feature = "fskit"))]
         MountAction::Install => fskit::install(),
         #[cfg(all(target_os = "macos", feature = "fskit"))]
         MountAction::Uninstall => fskit::uninstall(),
     }
+}
+
+/// Driver for `tzip mount --replay-journal <SESSION_DIR>`. Walks
+/// the on-disk journal and re-applies it against a fresh VFS over
+/// the archive, then commits. See `src/mount/replay.rs` for the
+/// detailed algorithm + the deterministic-ino argument that makes
+/// the replay sound without an explicit mapping table.
+fn run_replay(opts: ReplayOptions) -> Result<()> {
+    let summary = replay::replay_session(
+        &opts.session_dir,
+        opts.archive_override.as_deref(),
+        opts.password,
+        opts.cache_mb,
+        opts.verbose,
+    )?;
+    if !opts.quiet {
+        eprintln!(
+            "tzip replay: committed {} ops ({} dirty, {} tombstoned) from {} and cleaned the session dir",
+            summary.ops_replayed,
+            summary.dirty_committed,
+            summary.tombstoned,
+            summary.session_dir.display()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

@@ -240,6 +240,9 @@ path = "tests/zip/hash.rs"
 name = "mount"
 path = "tests/zip/mount.rs"
 [[test]]
+name = "mount_replay"
+path = "tests/zip/mount_replay.rs"
+[[test]]
 name = "multidisk"
 path = "tests/zip/multidisk.rs"
 [[test]]

@@ -1,0 +1,209 @@
+//! End-to-end integration test for `tzip mount --replay-journal`
+//! (issue #128 Phase 2).
+//!
+//! Exercises the full attach -> mutate -> simulated-crash -> replay
+//! cycle in-process:
+//!
+//!   1. Shell out to `tzip create` to build a tiny ZIP fixture.
+//!   2. Open it as a writable `VirtualFs`, attach a `Journal`.
+//!   3. Run a mutation (overwrite an entry's body).
+//!   4. DROP the VFS *without* calling `commit()` — simulates a
+//!      process death before the mount cleanly unmounted.
+//!   5. Verify the session dir still exists on disk (no
+//!      `.committed` sentinel; everything's recoverable).
+//!   6. Call `replay::replay_session(...)` to pick up the journal.
+//!   7. Shell to `tzip cat` and verify the mutations landed.
+//!   8. Verify the session dir is gone (clean replay -> GC).
+//!
+//! Platform-agnostic: no FUSE kernel module needed, no `--features
+//! fskit` build. Just `tzip create` / `tzip cat` + the pure-Rust
+//! replay path.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
+use tzip::mount::journal::Journal;
+use tzip::mount::replay;
+use tzip::mount::vfs::VirtualFs;
+use tzip::zipreader::Archive;
+
+fn tzip_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_tzip"))
+}
+
+fn run_tzip_cmd(cwd: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(tzip_bin())
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .expect("run tzip")
+}
+
+fn run_tzip_create(cwd: &Path, args: &[&str]) {
+    let out = run_tzip_cmd(cwd, args);
+    assert!(
+        out.status.success(),
+        "tzip create failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn open_archive(path: &Path) -> Archive {
+    Archive::open(path).expect("open archive")
+}
+
+fn cat_body(archive_path: &Path, name: &str) -> Vec<u8> {
+    let out = Command::new(tzip_bin())
+        .args(&["cat", archive_path.to_str().unwrap(), name])
+        .output()
+        .expect("tzip cat");
+    assert!(
+        out.status.success(),
+        "tzip cat failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+#[test]
+fn replay_recovers_pending_write_from_simulated_crash() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // Step 1 - fixture archive.
+    fs::write(tmp.path().join("original.txt"), b"before replay\n").unwrap();
+    run_tzip_create(
+        tmp.path(),
+        &["create", "out.zip", "original.txt", "-m", "store", "-q"],
+    );
+    let archive_path = tmp.path().join("out.zip");
+    let session_dir = tmp.path().join("sessions").join("s1");
+
+    // Step 2 - writable VFS + attached journal.
+    let archive = open_archive(&archive_path);
+    let mut vfs = VirtualFs::new_full(
+        archive,
+        None,
+        8,
+        false,
+        true,
+        archive_path.clone(),
+    )
+    .unwrap();
+    let journal = Arc::new(Journal::open(&session_dir, Some(&archive_path)).unwrap());
+    vfs.attach_journal(Some(journal.clone()));
+
+    // Find the archive-backed inode for original.txt via readdir.
+    // `readdir` returns Vec<(Inode, NodeKind, Vec<u8>)>.
+    let children = vfs.readdir(1).expect("readdir root");
+    let orig_ino = children
+        .iter()
+        .find(|(_, _, name)| name.as_slice() == b"original.txt")
+        .map(|(ino, _, _)| *ino)
+        .expect("original.txt missing from VFS");
+
+    // Step 3 - overwrite the body.
+    let new_body = b"AFTER REPLAY: commit via journal\n";
+    vfs.write(orig_ino, 0, new_body).unwrap();
+    vfs.truncate(orig_ino, new_body.len() as u64).unwrap();
+
+    // Step 4 - SIMULATED CRASH: drop VFS + journal without commit().
+    drop(vfs);
+    drop(journal);
+
+    // Step 5 - session dir still on disk.
+    assert!(session_dir.is_dir(), "session dir vanished on crash");
+    assert!(
+        !session_dir.join(".committed").exists(),
+        ".committed should NOT exist after an unclean drop"
+    );
+    assert!(
+        session_dir.join("journal.v1.jsonl").is_file(),
+        "journal log missing"
+    );
+    assert!(
+        session_dir.join("bodies").read_dir().unwrap().count() > 0,
+        "no body sidecars on disk"
+    );
+    // Archive still has the ORIGINAL body - commit never ran.
+    assert_eq!(cat_body(&archive_path, "original.txt"), b"before replay\n");
+
+    // Step 6 - replay drives the recovery.
+    let summary = replay::replay_session(
+        &session_dir,
+        None, // archive path comes from the journal header
+        None,
+        8,
+        false,
+    )
+    .expect("replay");
+    assert!(
+        summary.ops_replayed >= 2,
+        "should have replayed write + truncate, got {}",
+        summary.ops_replayed
+    );
+
+    // Step 7 - archive now has the MUTATED body.
+    assert_eq!(cat_body(&archive_path, "original.txt"), new_body);
+
+    // Step 8 - session dir GC'd after successful replay commit.
+    assert!(
+        !session_dir.exists(),
+        "session dir should be GC'd after successful replay commit"
+    );
+}
+
+#[test]
+fn replay_refuses_when_committed_sentinel_present() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("original.txt"), b"x\n").unwrap();
+    run_tzip_create(
+        tmp.path(),
+        &["create", "out.zip", "original.txt", "-m", "store", "-q"],
+    );
+    let archive_path = tmp.path().join("out.zip");
+    let session_dir = tmp.path().join("sessions").join("s-committed");
+
+    // Build a session dir by hand with a valid header + sentinel.
+    fs::create_dir_all(session_dir.join("bodies")).unwrap();
+    let header = format!(
+        r#"{{"version":1,"opened_ms":0,"archive_path":"{}"}}"#,
+        archive_path.to_string_lossy().replace('\\', "\\\\")
+    );
+    fs::write(session_dir.join("journal.v1.jsonl"), header + "\n").unwrap();
+    fs::write(session_dir.join(".committed"), b"ok").unwrap();
+
+    let err = replay::replay_session(&session_dir, None, None, 8, false)
+        .expect_err("should refuse committed session");
+    let full_msg =
+        err.to_string() + " " + &err.chain().skip(1).map(|c| c.to_string()).collect::<Vec<_>>().join(" ");
+    assert!(
+        full_msg.contains("already committed"),
+        "error should mention the sentinel: {}",
+        full_msg
+    );
+}
+
+#[test]
+fn replay_fails_when_archive_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let session_dir = tmp.path().join("session");
+    fs::create_dir_all(session_dir.join("bodies")).unwrap();
+    fs::write(
+        session_dir.join("journal.v1.jsonl"),
+        r#"{"version":1,"opened_ms":0,"archive_path":"/tmp/does-not-exist-xyzzy.zip"}
+"#,
+    )
+    .unwrap();
+    let err = replay::replay_session(&session_dir, None, None, 8, false)
+        .expect_err("should fail on missing archive");
+    let full_msg =
+        err.to_string() + " " + &err.chain().skip(1).map(|c| c.to_string()).collect::<Vec<_>>().join(" ");
+    assert!(
+        full_msg.to_lowercase().contains("archive")
+            || full_msg.to_lowercase().contains("does not exist"),
+        "error should mention the missing archive: {}",
+        full_msg
+    );
+}

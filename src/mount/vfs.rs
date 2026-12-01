@@ -124,11 +124,12 @@ pub struct VirtualFs {
     /// Absolute path to the backing archive on disk. Used by `commit`
     /// to drive `pipeline::run` in `update` mode.
     archive_path: PathBuf,
-    /// Persistent write-journal — Phase 1.B of #128. `None` means
-    /// no journal (legacy RAM-only behaviour, default until the CLI
-    /// flag lands). Only `write()` is wired in this PR; the other
-    /// mutation hooks will light up in a follow-up.
-    #[allow(dead_code)]
+    /// Persistent write-journal — Phase 1.B/C of #128. `None` means
+    /// no journal (legacy RAM-only behaviour, default until the
+    /// CLI flag lands). All 8 mutation methods — `create`, `write`,
+    /// `truncate`, `unlink`, `mkdir`, `rmdir`, `rename`, `chmod` —
+    /// append their op to the journal here when attached, so the
+    /// Phase-2 replay path has a complete record to work from.
     journal: Option<std::sync::Arc<crate::mount::journal::Journal>>,
 }
 
@@ -364,8 +365,16 @@ impl VirtualFs {
     /// `EEXIST` if a sibling with that name already exists.
     pub fn create(&self, parent: Inode, name: &[u8]) -> Result<Attr> {
         self.require_writable()?;
-        let mut st = self.state.write().unwrap();
-        self.create_locked(&mut st, parent, name)
+        let attr = {
+            let mut st = self.state.write().unwrap();
+            self.create_locked(&mut st, parent, name)?
+        };
+        if let Some(journal) = &self.journal {
+            journal
+                .record_create(parent, name, None)
+                .with_context(|| format!("journal create parent={}", parent))?;
+        }
+        Ok(attr)
     }
 
     fn create_locked(
@@ -456,15 +465,24 @@ impl VirtualFs {
     pub fn truncate(&self, ino: Inode, new_size: u64) -> Result<()> {
         self.require_writable()?;
         self.cow_to_dirty(ino)?;
-        let mut st = self.state.write().unwrap();
-        let body = st
-            .dirty
-            .get_mut(&ino)
-            .ok_or_else(|| anyhow::anyhow!("dirty body missing for ino {}", ino))?;
-        body.resize(new_size as usize, 0);
-        if let Some(Node::File { size, mtime_unix, .. }) = st.nodes.get_mut((ino - 1) as usize) {
-            *size = new_size;
-            *mtime_unix = unix_now();
+        {
+            let mut st = self.state.write().unwrap();
+            let body = st
+                .dirty
+                .get_mut(&ino)
+                .ok_or_else(|| anyhow::anyhow!("dirty body missing for ino {}", ino))?;
+            body.resize(new_size as usize, 0);
+            if let Some(Node::File { size, mtime_unix, .. }) =
+                st.nodes.get_mut((ino - 1) as usize)
+            {
+                *size = new_size;
+                *mtime_unix = unix_now();
+            }
+        }
+        if let Some(journal) = &self.journal {
+            journal
+                .record_truncate(ino, new_size)
+                .with_context(|| format!("journal truncate ino={}", ino))?;
         }
         Ok(())
     }
@@ -507,6 +525,12 @@ impl VirtualFs {
             let mut cache = self.cache.lock().unwrap();
             cache.invalidate(ino);
         }
+        drop(st);
+        if let Some(journal) = &self.journal {
+            journal
+                .record_unlink(parent, name)
+                .with_context(|| format!("journal unlink parent={}", parent))?;
+        }
         Ok(())
     }
 
@@ -538,6 +562,12 @@ impl VirtualFs {
             .entry(parent)
             .or_default()
             .push((name.to_vec(), ino, NodeKind::Dir));
+        drop(st);
+        if let Some(journal) = &self.journal {
+            journal
+                .record_mkdir(parent, name, None)
+                .with_context(|| format!("journal mkdir parent={}", parent))?;
+        }
         Ok(Attr {
             ino,
             size: 0,
@@ -570,6 +600,12 @@ impl VirtualFs {
         // We don't tombstone directories — ZIP directory markers are
         // optional; the rewritten archive will omit the dir if no
         // children live under it.
+        drop(st);
+        if let Some(journal) = &self.journal {
+            journal
+                .record_rmdir(parent, name)
+                .with_context(|| format!("journal rmdir parent={}", parent))?;
+        }
         Ok(())
     }
 
@@ -596,6 +632,11 @@ impl VirtualFs {
         drop(st);
         if is_archive_file {
             self.cow_to_dirty(ino)?;
+        }
+        if let Some(journal) = &self.journal {
+            journal
+                .record_chmod(ino, mode & 0o7777)
+                .with_context(|| format!("journal chmod ino={}", ino))?;
         }
         Ok(())
     }
@@ -742,6 +783,17 @@ impl VirtualFs {
             }
         }
 
+        drop(st);
+        if let Some(journal) = &self.journal {
+            journal
+                .record_rename(src_parent, src_name, dst_parent, dst_name)
+                .with_context(|| {
+                    format!(
+                        "journal rename src_parent={} dst_parent={}",
+                        src_parent, dst_parent
+                    )
+                })?;
+        }
         Ok(())
     }
 

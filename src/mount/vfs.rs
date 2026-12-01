@@ -1084,6 +1084,7 @@ impl VirtualFs {
             update: true,
             delete,
             resume_upload_id: None,
+            verify_resume: false,
             atomic: true,
             write_md5: false,
             write_sha256: false,

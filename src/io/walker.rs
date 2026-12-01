@@ -60,7 +60,15 @@ pub struct WalkOpts<'a> {
 /// paths, trim trailing `/`, otherwise use the path as-is. The
 /// `basename_only` variant keeps the legacy tzip behavior of using just
 /// the last path component.
+///
+/// `tzip mount`'s commit path overrides this to return `""` regardless
+/// of the root shape via [`with_empty_archive_prefix`]; that lets it
+/// pass an absolute staging directory as the walker root while still
+/// getting archive-entry names relative to that directory.
 pub(crate) fn archive_prefix_for_root(cli_root: &Path, basename_only: bool) -> String {
+    if EMPTY_ARCHIVE_PREFIX.with(|f| f.get()) {
+        return String::new();
+    }
     if basename_only {
         cli_root
             .file_name()
@@ -70,6 +78,33 @@ pub(crate) fn archive_prefix_for_root(cli_root: &Path, basename_only: bool) -> S
         let s = cli_root.to_string_lossy();
         s.trim_start_matches('/').trim_end_matches('/').to_string()
     }
+}
+
+std::thread_local! {
+    static EMPTY_ARCHIVE_PREFIX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with [`archive_prefix_for_root`] forced to return `""`.
+///
+/// Thread-local — only the calling thread sees the override. Workers
+/// spawned by jwalk / Rayon inherit nothing from here, so the override
+/// MUST wrap the `walk_stream` call site completely (the walker's own
+/// call to `archive_prefix_for_root` on `cli_root` happens on the
+/// calling thread before jwalk spawns workers, which is exactly the
+/// site that needs the override). Call `tzip mount`'s commit path
+/// (`VirtualFs::commit_internal`) uses this to pass an absolute
+/// staging path as the walker root without the usual basename or
+/// stripped-leading-slash prefix leaking into archive entry names.
+pub fn with_empty_archive_prefix<R>(f: impl FnOnce() -> R) -> R {
+    EMPTY_ARCHIVE_PREFIX.with(|f_flag| f_flag.set(true));
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            EMPTY_ARCHIVE_PREFIX.with(|f_flag| f_flag.set(false));
+        }
+    }
+    let _g = Guard;
+    f()
 }
 
 /// Batch walk: collects the whole tree before returning. Used only for
@@ -253,3 +288,52 @@ fn dos_time_from_meta(meta: &std::fs::Metadata) -> (u16, u16) {
 }
 
 pub(crate) use crate::dos_time::unix_to_dos;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefix_default_basename_matches_file_name() {
+        assert_eq!(
+            archive_prefix_for_root(Path::new("/tmp/xyz/corpus"), true),
+            "corpus"
+        );
+    }
+
+    #[test]
+    fn prefix_default_fullpath_strips_leading_slash() {
+        assert_eq!(
+            archive_prefix_for_root(Path::new("/tmp/xyz/corpus"), false),
+            "tmp/xyz/corpus"
+        );
+    }
+
+    #[test]
+    fn with_empty_archive_prefix_overrides_both_modes() {
+        with_empty_archive_prefix(|| {
+            assert_eq!(archive_prefix_for_root(Path::new("/tmp/xyz/corpus"), true), "");
+            assert_eq!(archive_prefix_for_root(Path::new("/tmp/xyz/corpus"), false), "");
+            assert_eq!(archive_prefix_for_root(Path::new("corpus"), true), "");
+        });
+        // After the closure returns the guard drops and the override lifts.
+        assert_eq!(
+            archive_prefix_for_root(Path::new("/tmp/xyz/corpus"), true),
+            "corpus"
+        );
+    }
+
+    #[test]
+    fn empty_prefix_override_restored_on_panic() {
+        let _ = std::panic::catch_unwind(|| {
+            with_empty_archive_prefix(|| {
+                panic!("bail");
+            });
+        });
+        // Guard's Drop should have cleared the flag even through unwind.
+        assert_eq!(
+            archive_prefix_for_root(Path::new("/tmp/xyz/corpus"), true),
+            "corpus"
+        );
+    }
+}

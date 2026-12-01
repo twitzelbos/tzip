@@ -93,6 +93,11 @@ struct ServerState {
     /// unchanged) on the single-PUT fallback branch, which has
     /// its own If-Match code path.
     force_put_412: bool,
+    /// When `true`, `AbortMultipartUpload` returns 500 instead
+    /// of 204. Lets a test assert that tzip surfaces the
+    /// orphaned upload id so operators can clean up manually
+    /// when auto-abort itself fails.
+    force_abort_500: bool,
     /// Per-verb request counts. `get_count` lets the probe-trim
     /// regression test assert that `tzip u` doesn't fan out
     /// into one LFH probe per kept entry.
@@ -136,6 +141,13 @@ impl ServerGuard {
     fn force_put_412(&self) {
         self.state.lock().unwrap().force_put_412 = true;
     }
+    /// Arm the mock so `AbortMultipartUpload` returns 500. The
+    /// upload stays in the uploads map so a test can also assert
+    /// that the orphan is detectable (mirroring S3's behaviour
+    /// where a failed Abort leaves the MPU intact).
+    fn force_abort_500(&self) {
+        self.state.lock().unwrap().force_abort_500 = true;
+    }
     fn upload_count(&self) -> usize {
         self.state.lock().unwrap().uploads.len()
     }
@@ -168,6 +180,7 @@ fn serve_mock_s3_mpu(bucket: &str, key: &str, fixture: Vec<u8>) -> ServerGuard {
         etag_counter: 0,
         force_complete_412: false,
         force_put_412: false,
+        force_abort_500: false,
         get_count: 0,
     }));
     let state_srv = Arc::clone(&state);
@@ -531,6 +544,14 @@ fn handle_complete_mpu(
 
 fn handle_abort_mpu(req: tiny_http::Request, state: &Arc<Mutex<ServerState>>, query: &str) {
     let params = query_params(query);
+    // Forced-500 hook: leave the MPU in the uploads map (mirrors
+    // real S3's behaviour when Abort fails — the parts stay
+    // billable until manually cleaned up).
+    let force_500 = state.lock().unwrap().force_abort_500;
+    if force_500 {
+        let _ = req.respond(tiny_http::Response::empty(tiny_http::StatusCode(500)));
+        return;
+    }
     if let Some(upload_id) = params.get("uploadId") {
         state.lock().unwrap().uploads.remove(upload_id);
     }
@@ -1523,5 +1544,69 @@ fn s3_delete_large_keep_range_uses_upload_part_copy() {
         "large keep-range should use UploadPartCopy, not client-side GET \
          (got {} extra Range GETs)",
         gets_after - gets_before
+    );
+}
+
+#[test]
+fn s3_append_warns_about_orphan_when_abort_also_fails() {
+    // Compound failure: `CompleteMultipartUpload` returns 412
+    // (concurrent writer / stale If-Match), tzip tries to clean
+    // up via `AbortMultipartUpload` — and that call ALSO fails
+    // (e.g. transient S3 500, network cutout, IAM strip). The
+    // resulting multipart upload is orphaned in S3 and billable
+    // until an operator or lifecycle rule cleans it up.
+    //
+    // Before this change, abort_multipart_upload swallowed the
+    // Result and tzip said nothing. After, both outcomes are
+    // visible:
+    //   * Abort OK → "no orphan left" (quietable)
+    //   * Abort failed → WARNING with the UploadId + the exact
+    //     `aws s3api abort-multipart-upload` command to run.
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    make_big_corpus(&corpus);
+    run_tzip_create(
+        tmp.path(),
+        &["create", "out.zip", "corpus", "-m", "store", "-q"],
+    );
+    let initial_body = fs::read(tmp.path().join("out.zip")).unwrap();
+    let server = serve_mock_s3_mpu("mybucket", "out.zip", initial_body);
+
+    // Arm BOTH failure hooks so the Complete fails and Abort
+    // also fails.
+    server.force_complete_412();
+    server.force_abort_500();
+
+    fs::write(tmp.path().join("new.txt"), b"orphan-test\n").unwrap();
+    let env = env_s3(&server);
+    let env_ref = env_s3_refs(&env);
+    let (ok, _stdout, stderr) = run_tzip(
+        tmp.path(),
+        &["u", "s3://mybucket/out.zip", "new.txt"],
+        &env_ref,
+    );
+    assert!(!ok, "upload must fail on forced 412");
+    // The orphan warning must be visible in stderr.
+    assert!(
+        stderr.contains("AbortMultipartUpload ALSO failed")
+            || stderr.contains("orphan"),
+        "stderr must warn about the orphaned upload: {}",
+        stderr
+    );
+    assert!(
+        stderr.contains("upload_id="),
+        "stderr must surface the UploadId so operator can act on it: {}",
+        stderr
+    );
+    assert!(
+        stderr.contains("aws s3api abort-multipart-upload"),
+        "stderr must give the aws CLI cleanup recipe: {}",
+        stderr
+    );
+
+    // Mock-side: the forced-500 Abort left the MPU in place.
+    assert!(
+        server.upload_count() > 0,
+        "forced-500 Abort should leave the MPU record in the mock (it's billable on real S3)"
     );
 }

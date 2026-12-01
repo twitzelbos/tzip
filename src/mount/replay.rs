@@ -89,9 +89,9 @@ pub fn replay_session(
     }
 
     // Resolve the archive path: caller override > header > error.
-    let archive_path = match (archive_path_override, reader.header.archive_path.as_ref()) {
+    let archive_path = match (archive_path_override, reader.archive_path_hint()) {
         (Some(p), Some(h)) => {
-            if p.to_string_lossy() != *h {
+            if p.to_string_lossy() != h {
                 eprintln!(
                     "tzip replay: WARNING — --archive {} differs from journal \
                      header's recorded path {}. Proceeding with the override, \
@@ -138,21 +138,22 @@ pub fn replay_session(
     // replayer's own mutations aren't a new session, they're the
     // materialisation of an old one.
 
+    let total_ops = reader.len();
     if verbose {
         eprintln!(
             "tzip replay: {} ops to apply from {} against archive {}",
-            reader.ops.len(),
+            total_ops,
             session_dir.display(),
             archive_path.display()
         );
     }
 
-    for (idx, op) in reader.ops.iter().enumerate() {
+    for (idx, op) in reader.iter().enumerate() {
         apply_op(&vfs, op, &reader).with_context(|| {
             format!(
                 "apply op {}/{} from journal at {}",
                 idx + 1,
-                reader.ops.len(),
+                total_ops,
                 session_dir.display()
             )
         })?;
@@ -178,7 +179,7 @@ pub fn replay_session(
 
     Ok(ReplaySummary {
         session_dir,
-        ops_replayed: reader.ops.len(),
+        ops_replayed: total_ops,
         dirty_committed: summary.dirty,
         tombstoned: summary.tombstoned,
     })

@@ -347,8 +347,8 @@ impl Journal {
 /// responsibility, not this reader's.
 pub struct JournalReader {
     pub session_dir: PathBuf,
-    pub header: JournalHeader,
-    pub ops: Vec<JournalOp>,
+    header: JournalHeader,
+    ops: Vec<JournalOp>,
 }
 
 impl JournalReader {
@@ -412,6 +412,23 @@ impl JournalReader {
             header,
             ops,
         })
+    }
+
+    /// Archive path recorded in the journal header, if present.
+    /// Pre-Phase-2 sessions don't carry it, so this returns
+    /// `None` and the caller falls back to an explicit override.
+    pub fn archive_path_hint(&self) -> Option<&str> {
+        self.header.archive_path.as_deref()
+    }
+
+    /// How many ops were recorded on this journal.
+    pub fn len(&self) -> usize {
+        self.ops.len()
+    }
+
+    /// Iterate ops in log (replay) order.
+    pub fn iter(&self) -> std::slice::Iter<'_, JournalOp> {
+        self.ops.iter()
     }
 
     /// Does this session dir have a `.committed` sentinel? Replay

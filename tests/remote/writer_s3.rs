@@ -815,19 +815,28 @@ fn s3_delete_small_then_big_keep_range_uses_steal_pad() {
     let corpus = tmp.path().join("corpus");
     make_big_corpus(&corpus);
     fs::write(tmp.path().join("deleted-tail.txt"), vec![0x43u8; 4096]).unwrap();
+    // Build the archive in sequential steps so the archive entry
+    // order is deterministic across OS walker-ordering differences.
+    // A single `tzip create` with multiple roots fans out walker
+    // work in parallel, which under CI CPU contention can land
+    // entries in a different sequence on ubuntu vs macos (the
+    // [small][deleted-mid][corpus][deleted-tail] layout this test
+    // asserts depends on strict order).
     run_tzip_create(
         tmp.path(),
-        &[
-            "create",
-            "out.zip",
-            "small.txt",
-            "deleted-mid.txt",
-            "corpus",
-            "deleted-tail.txt",
-            "-m",
-            "store",
-            "-q",
-        ],
+        &["create", "out.zip", "small.txt", "-m", "store", "-q"],
+    );
+    run_tzip_create(
+        tmp.path(),
+        &["u", "out.zip", "deleted-mid.txt", "-m", "store", "-q"],
+    );
+    run_tzip_create(
+        tmp.path(),
+        &["u", "out.zip", "corpus", "-m", "store", "-q"],
+    );
+    run_tzip_create(
+        tmp.path(),
+        &["u", "out.zip", "deleted-tail.txt", "-m", "store", "-q"],
     );
     let initial_body = fs::read(tmp.path().join("out.zip")).unwrap();
     let server = serve_mock_s3_mpu("mybucket", "out.zip", initial_body);

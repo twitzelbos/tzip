@@ -280,12 +280,91 @@ fn checkpoint_commits_dirty_state_and_rotates_journal() {
     let body_now2 = cat_body(&archive_path, "original.txt");
     assert_eq!(&body_now2, second_body);
 
-    // An "idle" checkpoint (no writes since last) is NOT a no-op in
-    // v1 — dirty bodies stay in RAM and get re-emitted idempotently.
-    // Assert the behaviour instead: archive content doesn't change,
-    // and tombstones stay at 0.
+    // Phase-3.2: an idle checkpoint (no writes since the last one)
+    // is a true no-op — dirty_since_last_commit is drained after each
+    // successful checkpoint so build_dirty_specs filters out all
+    // still-resident bodies. `summary.dirty == 0` and the archive
+    // content unchanged.
     let summary3 = vfs.checkpoint().expect("idle checkpoint should be ok");
+    assert_eq!(summary3.dirty, 0, "Phase-3.2: idle checkpoint should be a true no-op");
     assert_eq!(summary3.tombstoned, 0);
     let body_now3 = cat_body(&archive_path, "original.txt");
     assert_eq!(&body_now3, second_body, "idle checkpoint shouldn't change archive content");
+}
+
+#[test]
+fn idle_checkpoint_is_a_true_noop_after_dirty_tracking() {
+    // Phase-3.2 regression: without the `dirty_since_last_commit`
+    // subset, this test would see summary.dirty == 1 on the idle
+    // checkpoint because all dirty bodies stay in RAM after a
+    // checkpoint. With the subset, writes insert into the tracking
+    // set and each successful checkpoint drains it, so a checkpoint
+    // without intervening writes is a hard no-op.
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("a.txt"), b"body a\n").unwrap();
+    fs::write(tmp.path().join("b.txt"), b"body b\n").unwrap();
+    run_tzip_create(
+        tmp.path(),
+        &[
+            "create", "out.zip", "a.txt", "b.txt", "-m", "store", "-q",
+        ],
+    );
+    let archive_path = tmp.path().join("out.zip");
+    let archive = open_archive(&archive_path);
+    let mut vfs = VirtualFs::new_full(
+        archive,
+        None,
+        8,
+        false,
+        true,
+        archive_path.clone(),
+    )
+    .unwrap();
+    let journal = Arc::new(
+        Journal::open(tmp.path().join("sess"), Some(&archive_path)).unwrap(),
+    );
+    vfs.attach_journal(Some(journal.clone()));
+
+    // Mutate both files, checkpoint once. This flushes two dirty
+    // entries and drains the tracking set.
+    let a_ino = vfs
+        .readdir(1)
+        .unwrap()
+        .iter()
+        .find(|(_, _, n)| n.as_slice() == b"a.txt")
+        .map(|(i, _, _)| *i)
+        .unwrap();
+    let b_ino = vfs
+        .readdir(1)
+        .unwrap()
+        .iter()
+        .find(|(_, _, n)| n.as_slice() == b"b.txt")
+        .map(|(i, _, _)| *i)
+        .unwrap();
+    vfs.write(a_ino, 0, b"edited a\n").unwrap();
+    vfs.truncate(a_ino, 9).unwrap();
+    vfs.write(b_ino, 0, b"edited b\n").unwrap();
+    vfs.truncate(b_ino, 9).unwrap();
+    let first = vfs.checkpoint().unwrap();
+    assert_eq!(first.dirty, 2, "first checkpoint should flush both edits");
+
+    // Three idle checkpoints in a row — each is a no-op despite
+    // both bodies still being resident in `state.dirty`.
+    for round in 1..=3 {
+        let s = vfs.checkpoint().unwrap();
+        assert_eq!(
+            s.dirty, 0,
+            "idle checkpoint round {} should be a no-op, got {} flushed",
+            round, s.dirty
+        );
+        assert_eq!(s.tombstoned, 0);
+    }
+
+    // One more edit, one more checkpoint — one flush.
+    vfs.write(a_ino, 0, b"re-edited a\n").unwrap();
+    vfs.truncate(a_ino, 12).unwrap();
+    let after = vfs.checkpoint().unwrap();
+    assert_eq!(after.dirty, 1, "only the just-edited entry re-flushes");
+    assert_eq!(cat_body(&archive_path, "a.txt"), b"re-edited a\n");
+    assert_eq!(cat_body(&archive_path, "b.txt"), b"edited b\n");
 }

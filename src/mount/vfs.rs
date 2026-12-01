@@ -22,6 +22,13 @@ use crate::method::Method;
 use crate::options::{Options, UserSetFlags};
 use crate::zipreader::Archive;
 
+/// Serialises the `set_current_dir` + pipeline-run window in
+/// `commit_internal` so two concurrent commits can't scribble over
+/// each other's process cwd. See the usage site for why. Lives at
+/// file scope so a `Drop`-guarded lock keeps the critical section
+/// short and obvious.
+static COMMIT_CWD_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// FUSE / FSKit inode. Inode 1 is the root directory by convention.
 pub type Inode = u64;
 
@@ -151,6 +158,18 @@ struct MutableState {
     /// Original archive entry names to delete on commit. Only populated
     /// for archive-backed entries that were unlinked or replaced.
     tombstones: HashSet<String>,
+    /// Phase-3.2 Inodes whose dirty body or tombstone state actually
+    /// changed since the LAST successful checkpoint. Writes insert
+    /// into this set; [`checkpoint`](VirtualFs::checkpoint) drains
+    /// it on success. Lets an idle checkpoint (nothing written since
+    /// last) be a true no-op even though `dirty` still holds every
+    /// body as the in-RAM authoritative view.
+    ///
+    /// Note: `commit()` (used at unmount) ignores this set and
+    /// flushes every dirty entry unconditionally — that's the
+    /// safe behaviour when you may be coming out of a partial-
+    /// checkpoint failure and want a hard sync regardless.
+    dirty_since_last_commit: HashSet<Inode>,
 }
 
 struct EntryCache {
@@ -223,6 +242,7 @@ impl VirtualFs {
                 children,
                 dirty: HashMap::new(),
                 tombstones: HashSet::new(),
+                dirty_since_last_commit: HashSet::new(),
             }),
             password,
             cache: Mutex::new(EntryCache::new(cache_mb * 1024 * 1024)),
@@ -439,6 +459,7 @@ impl VirtualFs {
             mode: None,
         });
         st.dirty.insert(ino, Vec::new());
+        st.dirty_since_last_commit.insert(ino);
         st.children
             .entry(parent)
             .or_default()
@@ -474,6 +495,7 @@ impl VirtualFs {
             *s = size;
             *mtime_unix = unix_now();
         }
+        st.dirty_since_last_commit.insert(ino);
         // Drop the write lock before touching the journal — the
         // journal I/O can be slow (fsync per record) and we don't
         // want to serialise all FUSE writes behind it.
@@ -508,6 +530,7 @@ impl VirtualFs {
                 *size = new_size;
                 *mtime_unix = unix_now();
             }
+            st.dirty_since_last_commit.insert(ino);
         }
         if let Some(journal) = self.journal() {
             journal
@@ -550,6 +573,10 @@ impl VirtualFs {
         } else {
             st.dirty.remove(&ino);
         }
+        // Either path counts as a change since the last checkpoint —
+        // either we added a tombstone or we dropped an in-memory
+        // dirty-only body. Both demand a re-flush on next checkpoint.
+        st.dirty_since_last_commit.insert(ino);
         // Invalidate the LRU for this inode.
         {
             let mut cache = self.cache.lock().unwrap();
@@ -903,6 +930,7 @@ impl VirtualFs {
         let mut st = self.state.write().unwrap();
         st.dirty.insert(ino, body);
         st.tombstones.insert(original_path);
+        st.dirty_since_last_commit.insert(ino);
         if let Some(Node::File { source, .. }) = st.nodes.get_mut((ino - 1) as usize) {
             *source = FileSource::Dirty;
         }
@@ -931,7 +959,10 @@ impl VirtualFs {
         }
         let (specs, tombstones) = {
             let st = self.state.read().unwrap();
-            (build_dirty_specs(&st), st.tombstones.iter().cloned().collect())
+            (
+                build_dirty_specs(&st, None),
+                st.tombstones.iter().cloned().collect(),
+            )
         };
         self.commit_internal(specs, tombstones, self.journal())
     }
@@ -942,22 +973,22 @@ impl VirtualFs {
     ///
     /// Holds the VFS write lock for the entire commit duration — all
     /// other mutations block while the archive is being rewritten
-    /// (typically a few seconds). Phase 3.2 will refine this to a
+    /// (typically a few seconds). Phase 3.3 will refine this to a
     /// snapshot-then-release pattern; v1 just stalls.
     ///
-    /// Intentionally does NOT clear the in-memory dirty set: a
-    /// write-promoted node has `source == FileSource::Dirty` and the
-    /// body lives in `state.dirty`; clearing it would strand that
-    /// node (no `cow_to_dirty` re-fetch path on a post-checkpoint
-    /// write would then find any body to mutate). Instead we keep
-    /// dirty bodies as the in-RAM authoritative copy and let the
-    /// next checkpoint re-emit them idempotently. Tombstones are
-    /// safe to clear because the archive update processed them —
-    /// a subsequent re-tombstone would just try to delete a
-    /// nonexistent path, which the update pipeline tolerates but
-    /// doesn't need to repeat. Phase 3.2 will add a
-    /// "dirty-since-last-commit" subset to avoid re-flushing
-    /// unchanged bodies.
+    /// Phase-3.2: only re-emits inodes present in
+    /// `state.dirty_since_last_commit`. An idle checkpoint (no
+    /// writes since the last one) is a true no-op even though
+    /// `state.dirty` still holds every body as the in-RAM
+    /// authoritative view. Writes insert into the tracking set;
+    /// this method drains it on commit success.
+    ///
+    /// Does NOT clear `state.dirty`: a write-promoted node has
+    /// `source == FileSource::Dirty` and the body lives in
+    /// `state.dirty`; clearing would strand that node (no
+    /// `cow_to_dirty` re-fetch path on a post-checkpoint write
+    /// would find any body to mutate). Tombstones ARE cleared —
+    /// the archive update processed them.
     ///
     /// No-op on a read-only mount, on a writable mount with no
     /// pending changes, or when no journal was attached (nothing to
@@ -967,7 +998,9 @@ impl VirtualFs {
             return Ok(CommitSummary::default());
         }
         let mut st = self.state.write().unwrap();
-        let specs = build_dirty_specs(&st);
+        // Phase 3.2: filter by dirty_since_last_commit so an idle
+        // checkpoint is a true no-op.
+        let specs = build_dirty_specs(&st, Some(&st.dirty_since_last_commit));
         let tombstones: Vec<String> = st.tombstones.iter().cloned().collect();
         if specs.is_empty() && tombstones.is_empty() {
             return Ok(CommitSummary::default());
@@ -977,10 +1010,12 @@ impl VirtualFs {
         let summary =
             self.commit_internal(specs, tombstones, old_journal.clone())?;
 
-        // Clear tombstones (archive update processed them). Keep
+        // Clear tombstones (archive update processed them) and
+        // drain the "dirty since last commit" tracking set. Keep
         // dirty bodies in RAM — they stay authoritative for reads
-        // and get re-emitted idempotently at the next checkpoint.
+        // and feed the next checkpoint's build_dirty_specs filter.
         st.tombstones.clear();
+        st.dirty_since_last_commit.clear();
         // Rotate journal BEFORE releasing state lock so any waiting
         // writes land in the new journal, not the just-committed one.
         if old_journal.is_some() {
@@ -1054,6 +1089,16 @@ impl VirtualFs {
 
         // Trick to get the walker's archive-entry naming right: cd into
         // staging and pass `.` as the input path with basename_only=true.
+        //
+        // Serialise the chdir + run_update window across the whole
+        // process: `set_current_dir` touches global state, so two
+        // concurrent checkpoints (or a checkpoint racing an unmount
+        // commit from the same test binary, where cargo runs tests
+        // in parallel) would read each other's staging cwd. The
+        // mutex is held only across this short window; it doesn't
+        // affect normal single-mount production use. See #128 Phase
+        // 3.3 for a path-based refactor that'd let us drop this.
+        let _chdir_guard = COMMIT_CWD_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let original_cwd =
             std::env::current_dir().context("record cwd for commit chdir")?;
         std::env::set_current_dir(staging.path()).with_context(|| {
@@ -1066,6 +1111,7 @@ impl VirtualFs {
             crate::pipeline::run(opts)
         };
         let _ = std::env::set_current_dir(&original_cwd);
+        drop(_chdir_guard);
         run_result.context("commit writeback")?;
 
         if self.verbose {
@@ -1301,13 +1347,27 @@ struct DirtyCommitSpec {
     mode: Option<u32>,
 }
 
-/// Build a snapshot of the current dirty-body set. Walks `state.dirty`
-/// once, pairing each inode with its node metadata. Caller holds the
+/// Build a snapshot of the dirty-body set. Walks `state.dirty` once,
+/// pairing each inode with its node metadata. Caller holds the
 /// relevant state lock.
-fn build_dirty_specs(st: &MutableState) -> Vec<DirtyCommitSpec> {
+///
+/// If `filter` is `Some(set)`, only inodes present in `set` are
+/// included — the Phase-3.2 "dirty-since-last-commit" subset that
+/// lets an idle checkpoint be a true no-op. Passing `None` emits
+/// every dirty entry (the pre-3.2 semantics, still used by
+/// `commit()` at unmount).
+fn build_dirty_specs(
+    st: &MutableState,
+    filter: Option<&HashSet<Inode>>,
+) -> Vec<DirtyCommitSpec> {
     st.dirty
         .iter()
         .filter_map(|(ino, body)| {
+            if let Some(set) = filter {
+                if !set.contains(ino) {
+                    return None;
+                }
+            }
             let node = st.nodes.get((*ino - 1) as usize)?;
             if let Node::File {
                 path,

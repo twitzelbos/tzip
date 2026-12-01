@@ -12,6 +12,8 @@
 use anyhow::{anyhow, bail, Context, Result};
 use std::io::{self, Read, Seek, SeekFrom};
 
+use super::retry::{classify_status, parse_retry_after_seconds, RetryDecision, RetryPolicy};
+
 /// Floor on per-fetch window size. The actual window is
 /// adaptive: sequential access doubles it up to `PREFETCH_MAX`
 /// (see `fetch`), and a non-sequential jump resets it. Mirrors
@@ -46,6 +48,10 @@ pub struct HttpSource {
     /// `src/sources/s3.rs`.
     prefetch_window: u64,
     last_fetch_end: Option<u64>,
+    /// Per-request retry policy (shared helper; see
+    /// `sources::retry`). Honours `TZIP_RETRY_*` env vars at
+    /// open time plus `Retry-After` on 429/503 responses.
+    retry: RetryPolicy,
 }
 
 #[derive(Clone, Debug)]
@@ -104,6 +110,7 @@ impl HttpSource {
             precondition,
             prefetch_window: PREFETCH_MIN,
             last_fetch_end: None,
+            retry: RetryPolicy::from_env(),
         })
     }
 
@@ -142,6 +149,7 @@ impl HttpSource {
             precondition,
             prefetch_window: PREFETCH_MIN,
             last_fetch_end: None,
+            retry: RetryPolicy::from_env(),
         })
     }
 
@@ -176,17 +184,14 @@ impl HttpSource {
         let end = (start + want).min(self.len);
         self.last_fetch_end = Some(end);
         let range = format!("bytes={}-{}", start, end - 1);
-        // Same transient-failure retry story as S3Source. DNS
-        // flakes and 5xx bursts recover on a second attempt most
-        // of the time; ureq's default 60s per-attempt timeout
-        // means one lookup glitch would otherwise stall a whole
-        // worker. 3 attempts with 400/800 ms backoff.
+        // Shared retry policy — see `sources::retry` for classification,
+        // backoff, and Retry-After handling. Same rules as S3Source.
+        let max_attempts = self.retry.max_attempts;
         let mut last_err: Option<io::Error> = None;
-        for attempt in 0u32..3 {
+        for attempt in 0u32..max_attempts {
+            let is_last = attempt + 1 >= max_attempts;
             if attempt > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(
-                    200u64 * (1 << attempt),
-                ));
+                std::thread::sleep(self.retry.backoff(attempt - 1));
             }
             let mut req = self.agent.get(&self.url).set("Range", &range);
             if let Some(ref p) = self.precondition {
@@ -195,33 +200,45 @@ impl HttpSource {
             }
             match req.call() {
                 Ok(resp) => {
-                    if resp.status() != 206 && resp.status() != 200 {
-                        if resp.status() >= 500 && attempt < 2 {
+                    let status = resp.status();
+                    if status == 200 || status == 206 {
+                        let mut buf: Vec<u8> = Vec::with_capacity((end - start) as usize);
+                        resp.into_reader().read_to_end(&mut buf)?;
+                        if buf.is_empty() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                format!("empty response body for Range {}", range),
+                            ));
+                        }
+                        self.cache_start = start;
+                        self.cache = buf;
+                        return Ok(());
+                    }
+                    let retry_after = resp
+                        .header("Retry-After")
+                        .and_then(parse_retry_after_seconds);
+                    match classify_status(
+                        status,
+                        retry_after,
+                        &self.retry,
+                        attempt,
+                        is_last,
+                        &format!("HTTP Range GET {}", range),
+                    ) {
+                        RetryDecision::Retry(sleep) => {
                             last_err = Some(io::Error::new(
                                 io::ErrorKind::Other,
-                                format!("unexpected status {} for Range GET", resp.status()),
+                                format!("unexpected status {} for Range GET", status),
                             ));
+                            std::thread::sleep(sleep);
                             continue;
                         }
-                        return Err(io::Error::new(
-                            io::ErrorKind::Other,
-                            format!("unexpected status {} for Range GET", resp.status()),
-                        ));
+                        RetryDecision::Terminal(msg) => {
+                            return Err(io::Error::new(io::ErrorKind::Other, msg));
+                        }
                     }
-                    let mut buf: Vec<u8> = Vec::with_capacity((end - start) as usize);
-                    resp.into_reader().read_to_end(&mut buf)?;
-                    if buf.is_empty() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            format!("empty response body for Range {}", range),
-                        ));
-                    }
-                    self.cache_start = start;
-                    self.cache = buf;
-                    return Ok(());
                 }
                 Err(ureq::Error::Status(412, _)) => {
-                    // Snapshot replaced mid-run; not retryable.
                     return Err(io::Error::new(
                         io::ErrorKind::Other,
                         format!(
@@ -232,8 +249,36 @@ impl HttpSource {
                         ),
                     ));
                 }
+                Err(ureq::Error::Status(status, resp)) => {
+                    let retry_after = resp
+                        .header("Retry-After")
+                        .and_then(parse_retry_after_seconds);
+                    match classify_status(
+                        status,
+                        retry_after,
+                        &self.retry,
+                        attempt,
+                        is_last,
+                        &format!("HTTP Range GET {}", range),
+                    ) {
+                        RetryDecision::Retry(sleep) => {
+                            last_err = Some(io::Error::new(
+                                io::ErrorKind::Other,
+                                format!("unexpected status {} for Range GET", status),
+                            ));
+                            std::thread::sleep(sleep);
+                            continue;
+                        }
+                        RetryDecision::Terminal(msg) => {
+                            return Err(io::Error::new(io::ErrorKind::Other, msg));
+                        }
+                    }
+                }
                 Err(e) => {
                     last_err = Some(ureq_to_io(e));
+                    if is_last {
+                        break;
+                    }
                 }
             }
         }

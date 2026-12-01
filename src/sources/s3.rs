@@ -19,6 +19,7 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use super::retry::{classify_status, parse_retry_after_seconds, RetryDecision, RetryPolicy};
 use super::sigv4::{encode_key, sign_get, ExtraHeader, SigV4Credentials};
 
 /// Floor on how many bytes to pull per S3 Range GET. S3 bills
@@ -75,6 +76,11 @@ pub struct S3Source {
     /// cached window). `None` before the first fetch. Used only
     /// as the "is this read sequential?" predicate.
     last_fetch_end: Option<u64>,
+    /// Retry policy loaded once from env at open time. Controls
+    /// per-request backoff for transient failures (connection
+    /// resets, 5xx, 429 throttles). Honours `Retry-After` headers.
+    /// See `sources::retry` for the full policy.
+    retry: RetryPolicy,
 }
 
 /// Returned by `fetch` when the server rejected a Range GET with
@@ -126,6 +132,7 @@ impl S3Source {
             fingerprint: None,
             prefetch_window: PREFETCH_MIN,
             last_fetch_end: None,
+            retry: RetryPolicy::from_env(),
         };
         src.probe_len()?;
         Ok(src)
@@ -188,6 +195,7 @@ impl S3Source {
             fingerprint: if_match,
             prefetch_window: PREFETCH_MIN,
             last_fetch_end: None,
+            retry: RetryPolicy::from_env(),
         })
     }
 
@@ -264,28 +272,23 @@ impl S3Source {
         let end = (start + want).min(self.len);
         self.last_fetch_end = Some(end);
         let range = format!("bytes={}-{}", start, end - 1);
-        // Transient-failure retry loop. DNS resolver glitches,
-        // connection resets, and 5xx responses are all recovered
-        // on a second attempt the vast majority of the time;
-        // ureq's default 60s timeout per attempt means one
-        // flaky lookup can otherwise stall a grep worker for a
-        // minute. 3 attempts with short backoff.
+        // Retry loop. Backoff + classification live in
+        // `sources::retry` — see that module for the full policy.
+        let max_attempts = self.retry.max_attempts;
         let mut last_err: Option<io::Error> = None;
-        for attempt in 0u32..3 {
+        for attempt in 0u32..max_attempts {
+            let is_last = attempt + 1 >= max_attempts;
             if attempt > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(
-                    200u64 * (1 << attempt),
-                ));
+                std::thread::sleep(self.retry.backoff(attempt - 1));
             }
             // Re-sign each attempt — the x-amz-date header must
-            // be within SigV4's 15-minute clock skew window,
-            // and a long retry chain could outrun it.
+            // be within SigV4's 15-minute clock skew window, and
+            // a long retry chain could outrun it.
             //
             // If we captured an ETag at open time, send it as
             // `If-Match` on every GET. A mid-run object
-            // replacement returns 412 and we bail with a
-            // snapshot-changed error — far better than silently
-            // stitching two versions together.
+            // replacement returns 412 and the retry classifier
+            // surfaces that as terminal via SNAPSHOT_CHANGED_MARKER.
             let mut extras: Vec<ExtraHeader> =
                 vec![ExtraHeader { name: "Range", value: &range }];
             if let Some(ref etag) = self.fingerprint {
@@ -301,35 +304,60 @@ impl S3Source {
             }
             match req.call() {
                 Ok(resp) => {
-                    if resp.status() != 206 && resp.status() != 200 {
-                        if resp.status() >= 500 && attempt < 2 {
+                    let status = resp.status();
+                    if status == 200 || status == 206 {
+                        let mut buf = Vec::with_capacity((end - start) as usize);
+                        resp.into_reader().read_to_end(&mut buf)?;
+                        if buf.is_empty() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                format!("empty S3 body for Range {}", range),
+                            ));
+                        }
+                        self.cache_start = start;
+                        self.cache = buf;
+                        return Ok(());
+                    }
+                    let retry_after = resp
+                        .header("Retry-After")
+                        .and_then(parse_retry_after_seconds);
+                    match classify_status(
+                        status,
+                        retry_after,
+                        &self.retry,
+                        attempt,
+                        is_last,
+                        &format!("S3 Range GET {}", range),
+                    ) {
+                        RetryDecision::Retry(sleep) => {
                             last_err = Some(io::Error::new(
                                 io::ErrorKind::Other,
-                                format!("S3 Range GET returned status {}", resp.status()),
+                                format!("S3 Range GET returned status {}", status),
                             ));
+                            std::thread::sleep(sleep);
                             continue;
                         }
-                        return Err(io::Error::new(
-                            io::ErrorKind::Other,
-                            format!("S3 Range GET returned status {}", resp.status()),
-                        ));
+                        RetryDecision::Terminal(msg) => {
+                            if status == 412 {
+                                // Preserve the long-form snapshot-changed
+                                // error shape existing callers match on.
+                                return Err(io::Error::new(
+                                    io::ErrorKind::Other,
+                                    format!(
+                                        "{} (ETag {} no longer matches on {})",
+                                        SNAPSHOT_CHANGED_MARKER,
+                                        self.fingerprint.as_deref().unwrap_or("?"),
+                                        self.object_url(),
+                                    ),
+                                ));
+                            }
+                            return Err(io::Error::new(io::ErrorKind::Other, msg));
+                        }
                     }
-                    let mut buf = Vec::with_capacity((end - start) as usize);
-                    resp.into_reader().read_to_end(&mut buf)?;
-                    if buf.is_empty() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            format!("empty S3 body for Range {}", range),
-                        ));
-                    }
-                    self.cache_start = start;
-                    self.cache = buf;
-                    return Ok(());
                 }
                 Err(ureq::Error::Status(412, _)) => {
-                    // Precondition failed → the object we
-                    // opened has been replaced. Not retryable;
-                    // surface a clear error up through Read.
+                    // Snapshot-changed shortcut — ureq already peeled the
+                    // 412 off before we got to see the response headers.
                     return Err(io::Error::new(
                         io::ErrorKind::Other,
                         format!(
@@ -340,9 +368,39 @@ impl S3Source {
                         ),
                     ));
                 }
+                Err(ureq::Error::Status(status, resp)) => {
+                    let retry_after = resp
+                        .header("Retry-After")
+                        .and_then(parse_retry_after_seconds);
+                    match classify_status(
+                        status,
+                        retry_after,
+                        &self.retry,
+                        attempt,
+                        is_last,
+                        &format!("S3 Range GET {}", range),
+                    ) {
+                        RetryDecision::Retry(sleep) => {
+                            last_err = Some(io::Error::new(
+                                io::ErrorKind::Other,
+                                format!("S3 Range GET returned status {}", status),
+                            ));
+                            std::thread::sleep(sleep);
+                            continue;
+                        }
+                        RetryDecision::Terminal(msg) => {
+                            return Err(io::Error::new(io::ErrorKind::Other, msg));
+                        }
+                    }
+                }
                 Err(e) => {
+                    // Transport error — connection reset, DNS flake,
+                    // timeout. Always retryable until we run out of
+                    // attempts.
                     last_err = Some(io::Error::new(io::ErrorKind::Other, e));
-                    // Fall through to retry.
+                    if is_last {
+                        break;
+                    }
                 }
             }
         }

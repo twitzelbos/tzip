@@ -66,8 +66,10 @@ pub enum Cmd {
     #[command(alias = "g")]
     Grep(GrepArgs),
 
-    /// Mount an archive as a read-only filesystem. Linux FUSE3 ships
-    /// in this release; macOS FSKit support is a planned follow-up PR.
+    /// Mount an archive as a read-only (or `--write`) filesystem.
+    /// Linux FUSE3 and macOS FSKit (15.4+) share the same CLI
+    /// surface and semantics — same flags, same cache, same
+    /// commit-on-unmount journal when `--write` is passed.
     Mount(MountArgs),
 
     /// List entries across one or more archives matching CDR-side

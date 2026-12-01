@@ -63,6 +63,10 @@ pub struct Options {
     pub user_flags: UserSetFlags,
     pub update: bool,
     pub delete: Vec<String>,
+    /// `tzip u --resume-upload-id` — resume an interrupted s3://
+    /// append from a specific UploadId. Only honoured in the
+    /// s3:// update path; ignored for local archives.
+    pub resume_upload_id: Option<String>,
     pub atomic: bool,
     /// When set, encode_one computes MD5 of the plaintext alongside
     /// CRC-32 and the writer stashes it in a tzip-native extra field.

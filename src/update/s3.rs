@@ -301,6 +301,21 @@ pub fn run_update_s3(opts: Options) -> Result<()> {
         .with_context(|| format!("open s3 target for {}", archive_url))?;
 
     let est_total = cd_offset + tail_len;
+
+    // --resume-upload-id is only honoured when the dispatch picks
+    // the canonical `multipart_append` path. The other two paths
+    // (single-PUT fallback, small-prefix multipart) are v2
+    // territory — their part structure is different enough that
+    // resume would require its own planning.
+    if opts.resume_upload_id.is_some() && (est_total <= SINGLE_PUT_MAX_TOTAL || cd_offset < MIN_PART_SIZE) {
+        bail!(
+            "--resume-upload-id is v1 scope-limited to the canonical multipart \
+             append path (cd_offset ≥ 5 MiB AND combined body > 32 MiB). \
+             The current inputs would dispatch through the single-PUT fallback \
+             or the small-prefix multipart path instead — those are v2."
+        );
+    }
+
     if est_total <= SINGLE_PUT_MAX_TOTAL {
         single_put_fallback(
             &target,
@@ -334,6 +349,7 @@ pub fn run_update_s3(opts: Options) -> Result<()> {
             temp.as_file_mut(),
             tail_len,
             opts.quiet,
+            opts.resume_upload_id.as_deref(),
         )
     }
 }
@@ -490,6 +506,16 @@ fn report_failed_multipart(
 
 /// Multipart append: server-side copy for `[0, cd_offset)` + new
 /// upload for the tail + atomic Complete.
+///
+/// When `resume_upload_id` is Some, tzip skips `CreateMultipartUpload`
+/// and instead calls `ListParts` against the supplied UploadId to
+/// discover which parts are already uploaded. The part sequence is
+/// deterministic given `(cd_offset, tail_len)`, so we walk the
+/// same plan as a fresh run — but for any part-number already in
+/// the ListParts result, we reuse its ETag instead of re-executing
+/// the operation. Zero re-upload cost for every part that landed
+/// before the interruption.
+#[allow(clippy::too_many_arguments)]
 fn multipart_append(
     target: &S3Target,
     object_url: &str,
@@ -498,10 +524,34 @@ fn multipart_append(
     temp: &mut File,
     tail_len: u64,
     quiet: bool,
+    resume_upload_id: Option<&str>,
 ) -> Result<()> {
-    let upload_id = target.create_multipart_upload()?;
-    if !quiet {
-        eprintln!("tzip: multipart upload {} started", upload_id);
+    // Resume: adopt the caller's UploadId + the parts S3 already
+    // has for it. Fresh run: create a new MPU.
+    let upload_id;
+    let existing: std::collections::BTreeMap<u32, String>;
+    if let Some(id) = resume_upload_id {
+        upload_id = id.to_string();
+        let listed = target.list_parts(&upload_id).with_context(|| {
+            format!(
+                "ListParts for resume (upload_id={}, object={})",
+                upload_id, object_url
+            )
+        })?;
+        if !quiet {
+            eprintln!(
+                "tzip: resuming multipart upload {} — {} parts already uploaded",
+                upload_id,
+                listed.len()
+            );
+        }
+        existing = listed.into_iter().map(|p| (p.part_number, p.etag)).collect();
+    } else {
+        upload_id = target.create_multipart_upload()?;
+        if !quiet {
+            eprintln!("tzip: multipart upload {} started", upload_id);
+        }
+        existing = std::collections::BTreeMap::new();
     }
 
     // Guard the whole upload so any `?` bail propagates through
@@ -542,23 +592,40 @@ fn multipart_append(
                 remaining
             };
             let end_inclusive = start + this_part - 1;
-            if !quiet {
-                eprintln!(
-                    "tzip: upload-part-copy #{}  bytes {}-{} ({} MiB)",
+            if let Some(etag) = existing.get(&part_number) {
+                // Part already uploaded on a prior interrupted run.
+                // Trust S3's record (it's a hash of what landed);
+                // skip the UploadPartCopy call.
+                if !quiet {
+                    eprintln!(
+                        "tzip: part #{} already uploaded (resume) — skipping copy of \
+                         bytes {}-{}",
+                        part_number, start, end_inclusive
+                    );
+                }
+                parts.push(CompletedPart {
+                    part_number,
+                    etag: etag.clone(),
+                });
+            } else {
+                if !quiet {
+                    eprintln!(
+                        "tzip: upload-part-copy #{}  bytes {}-{} ({} MiB)",
+                        part_number,
+                        start,
+                        end_inclusive,
+                        this_part / (1024 * 1024)
+                    );
+                }
+                let etag = target.upload_part_copy(
+                    &upload_id,
                     part_number,
                     start,
                     end_inclusive,
-                    this_part / (1024 * 1024)
-                );
+                    source_etag,
+                )?;
+                parts.push(CompletedPart { part_number, etag });
             }
-            let etag = target.upload_part_copy(
-                &upload_id,
-                part_number,
-                start,
-                end_inclusive,
-                source_etag,
-            )?;
-            parts.push(CompletedPart { part_number, etag });
             part_number += 1;
             start += this_part;
         }
@@ -584,23 +651,53 @@ fn multipart_append(
             } else {
                 remaining
             };
-            if !quiet {
-                eprintln!(
-                    "tzip: upload-part     #{}  {} MiB (new tail)",
+            if let Some(etag) = existing.get(&part_number) {
+                if !quiet {
+                    eprintln!(
+                        "tzip: part #{} already uploaded (resume) — skipping {} MiB tail",
+                        part_number,
+                        (this_part + 1024 * 1024 - 1) / (1024 * 1024)
+                    );
+                }
+                parts.push(CompletedPart {
                     part_number,
-                    (this_part + 1024 * 1024 - 1) / (1024 * 1024)
-                );
+                    etag: etag.clone(),
+                });
+            } else {
+                if !quiet {
+                    eprintln!(
+                        "tzip: upload-part     #{}  {} MiB (new tail)",
+                        part_number,
+                        (this_part + 1024 * 1024 - 1) / (1024 * 1024)
+                    );
+                }
+                let etag = target.upload_part_from_file(
+                    &upload_id,
+                    part_number,
+                    temp,
+                    uploaded,
+                    this_part,
+                )?;
+                parts.push(CompletedPart { part_number, etag });
             }
-            let etag = target.upload_part_from_file(
-                &upload_id,
-                part_number,
-                temp,
-                uploaded,
-                this_part,
-            )?;
-            parts.push(CompletedPart { part_number, etag });
             part_number += 1;
             uploaded += this_part;
+        }
+
+        // Sanity-check on resume: S3 reporting a part beyond our
+        // plan means the inputs don't match the original run
+        // (composed object would be corrupt). Fail before Complete.
+        if let Some(&max_existing) = existing.keys().max() {
+            if max_existing >= part_number {
+                bail!(
+                    "resume: S3 reports part #{} exists under this UploadId, but \
+                     our plan only has {} parts. The inputs likely changed between \
+                     the original run and this --resume-upload-id — aborting before \
+                     Complete to avoid writing a corrupt object.",
+                    max_existing,
+                    part_number - 1
+                );
+            }
         }
 
         Ok(parts)
@@ -1305,10 +1402,7 @@ fn multipart_rebuild_with_deletes(
     let parts = match result {
         Ok(p) => p,
         Err(e) => {
-            if !quiet {
-                eprintln!("tzip: upload failed, aborting multipart upload");
-            }
-            target.abort_multipart_upload(&upload_id);
+            report_failed_multipart(target, object_url, &upload_id, quiet);
             return Err(e.context("s3 multipart upload (delete)"));
         }
     };

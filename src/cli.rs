@@ -326,6 +326,17 @@ pub struct UpdateArgs {
     #[arg(long)]
     pub delete: Vec<String>,
 
+    /// Resume an interrupted `s3://` multipart upload by its
+    /// UploadId (shown in tzip's prior failure message). tzip
+    /// queries S3 for the parts already uploaded under that
+    /// UploadId and picks up from the next part number. The new
+    /// invocation's inputs MUST match the original run byte-for-
+    /// byte (same source ETag, same new entries, same
+    /// compression flags) — otherwise the composed object would
+    /// be corrupt. v1: append-only (not `--delete`, not single-PUT).
+    #[arg(long, value_name = "UPLOAD_ID")]
+    pub resume_upload_id: Option<String>,
+
     /// Force rebuild-to-temp + atomic rename (default: in-place append when safe).
     #[arg(long)]
     pub atomic: bool,
@@ -1037,6 +1048,7 @@ impl CreateArgs {
             user_flags,
             update: false,
             delete: Vec::new(),
+            resume_upload_id: None,
             atomic: false,
             write_md5: self.write_md5,
             write_sha256: self.write_sha256,
@@ -1116,6 +1128,7 @@ impl UpdateArgs {
             user_flags,
             update: true,
             delete: self.delete,
+            resume_upload_id: self.resume_upload_id,
             atomic: self.atomic,
             // Explicit `--write-md5` / `--write-sha256` on `tzip u`.
             // `run_update` may additionally set these to `true` after

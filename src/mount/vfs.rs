@@ -22,13 +22,6 @@ use crate::method::Method;
 use crate::options::{Options, UserSetFlags};
 use crate::zipreader::Archive;
 
-/// Serialises the `set_current_dir` + pipeline-run window in
-/// `commit_internal` so two concurrent commits can't scribble over
-/// each other's process cwd. See the usage site for why. Lives at
-/// file scope so a `Drop`-guarded lock keeps the critical section
-/// short and obvious.
-static COMMIT_CWD_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 /// FUSE / FSKit inode. Inode 1 is the root directory by convention.
 pub type Inode = u64;
 
@@ -1087,31 +1080,24 @@ impl VirtualFs {
 
         let n_tombstones = tombstones.len();
 
-        // Trick to get the walker's archive-entry naming right: cd into
-        // staging and pass `.` as the input path with basename_only=true.
-        //
-        // Serialise the chdir + run_update window across the whole
-        // process: `set_current_dir` touches global state, so two
-        // concurrent checkpoints (or a checkpoint racing an unmount
-        // commit from the same test binary, where cargo runs tests
-        // in parallel) would read each other's staging cwd. The
-        // mutex is held only across this short window; it doesn't
-        // affect normal single-mount production use. See #128 Phase
-        // 3.3 for a path-based refactor that'd let us drop this.
-        let _chdir_guard = COMMIT_CWD_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        let original_cwd =
-            std::env::current_dir().context("record cwd for commit chdir")?;
-        std::env::set_current_dir(staging.path()).with_context(|| {
-            format!("chdir into commit staging {}", staging.path().display())
-        })?;
-        let opts = self.commit_options(&archive_path, std::path::Path::new("."), tombstones)?;
-        let run_result = if opts.update && opts.archive.exists() {
-            crate::update::run_update(opts)
-        } else {
-            crate::pipeline::run(opts)
-        };
-        let _ = std::env::set_current_dir(&original_cwd);
-        drop(_chdir_guard);
+        // Pass the absolute staging path as the walker root, and
+        // override `archive_prefix_for_root` to return "" via the
+        // walker's thread-local so archive-entry names come out
+        // relative to the staging dir ("corpus/a.txt", not
+        // "tmp/.tmpXXX/corpus/a.txt"). Phase-3.3 refactor — the
+        // previous `set_current_dir(".")` trick worked but touched
+        // process-global state (`cwd`), which Cargo's parallel test
+        // runner raced on. The thread-local is scoped to this
+        // function's call site via `with_empty_archive_prefix`.
+        let opts =
+            self.commit_options(&archive_path, staging.path(), tombstones)?;
+        let run_result = crate::walker::with_empty_archive_prefix(|| {
+            if opts.update && opts.archive.exists() {
+                crate::update::run_update(opts)
+            } else {
+                crate::pipeline::run(opts)
+            }
+        });
         run_result.context("commit writeback")?;
 
         if self.verbose {
@@ -1177,8 +1163,11 @@ impl VirtualFs {
             apfs_device: None,
             #[cfg(all(feature = "io-uring", target_os = "linux"))]
             io_uring: false,
-            // `true` so `archive_prefix_for_root(".", true)` returns "".
-            // See the chdir comment above for the full story.
+            // Irrelevant now — `commit_internal` wraps the pipeline
+            // run in `with_empty_archive_prefix` which forces
+            // `archive_prefix_for_root` to return "" regardless.
+            // Keeping `true` as a defensive default in case this
+            // path is ever used outside that wrapper.
             basename_only: true,
             user_flags: UserSetFlags::default(),
             update: true,

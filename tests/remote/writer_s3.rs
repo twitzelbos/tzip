@@ -1495,19 +1495,20 @@ fn s3_delete_large_keep_range_uses_upload_part_copy() {
     let tmp = tempfile::tempdir().unwrap();
     let corpus = tmp.path().join("corpus");
     make_big_corpus(&corpus);
-    // Add a trailing small entry we'll delete.
+    // Build the big archive first, then append `delete-me.txt`
+    // via `tzip u` so it lands at the end of the body regardless
+    // of how the OS orders walker output. ext4 / APFS don't agree
+    // on getdents order, so a single `tzip create corpus
+    // delete-me.txt` can place delete-me.txt in the middle on
+    // Linux and produce two keep-ranges instead of one.
+    run_tzip_create(
+        tmp.path(),
+        &["create", "out.zip", "corpus", "-m", "store", "-q"],
+    );
     fs::write(tmp.path().join("delete-me.txt"), b"bye\n").unwrap();
     run_tzip_create(
         tmp.path(),
-        &[
-            "create",
-            "out.zip",
-            "corpus",
-            "delete-me.txt",
-            "-m",
-            "store",
-            "-q",
-        ],
+        &["u", "out.zip", "delete-me.txt", "-m", "store", "-q"],
     );
     let initial_body = fs::read(tmp.path().join("out.zip")).unwrap();
     let server = serve_mock_s3_mpu("mybucket", "out.zip", initial_body);

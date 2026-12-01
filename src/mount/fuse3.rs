@@ -114,6 +114,29 @@ pub fn mount(opts: MountOptions) -> Result<()> {
         mount_opts.push(MountOption::AllowOther);
     }
 
+    // Phase-3 periodic checkpoint. Only arm on a writable local mount
+    // with a non-zero interval. Clamp below-10 up to 10 so operators
+    // don't accidentally thrash the archive-rewrite path on
+    // typo-driven `--checkpoint-every 1`. Spawned here so the handle
+    // (quit flag + join handle) can be dropped after `session.run`
+    // returns, deterministically shutting the thread down.
+    let checkpoint_secs = if writable && opts.checkpoint_every_secs > 0 {
+        opts.checkpoint_every_secs.max(10)
+    } else {
+        0
+    };
+    let checkpoint_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let checkpoint_handle = if checkpoint_secs > 0 {
+        let vfs_cp = Arc::clone(&vfs);
+        let stop_cp = Arc::clone(&checkpoint_stop);
+        let quiet = opts.quiet;
+        Some(thread::spawn(move || {
+            run_checkpoint_loop(vfs_cp, stop_cp, checkpoint_secs, quiet);
+        }))
+    } else {
+        None
+    };
+
     if !opts.quiet {
         eprintln!(
             "tzip mount: {} \u{2192} {} ({})",
@@ -126,9 +149,16 @@ pub fn mount(opts: MountOptions) -> Result<()> {
             opts.mountpoint.display()
         );
         if writable {
-            eprintln!(
-                "tzip mount: --write mode — pending changes commit on unmount"
-            );
+            if checkpoint_secs > 0 {
+                eprintln!(
+                    "tzip mount: --write mode — periodic checkpoint every {}s; pending changes commit on unmount",
+                    checkpoint_secs
+                );
+            } else {
+                eprintln!(
+                    "tzip mount: --write mode — pending changes commit on unmount"
+                );
+            }
         }
     }
 
@@ -152,6 +182,15 @@ pub fn mount(opts: MountOptions) -> Result<()> {
 
     signals_handle.close();
     let _ = watcher.join();
+
+    // Stop the checkpoint thread BEFORE the final commit so there's
+    // no race between the periodic checkpoint and the unmount commit.
+    // Both are idempotent, but a concurrent checkpoint mid-shutdown
+    // would just waste the stall.
+    checkpoint_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Some(h) = checkpoint_handle {
+        let _ = h.join();
+    }
 
     // Commit any pending writes. On commit failure we don't delete the
     // original archive — `pipeline::run` in atomic mode rebuilds to a
@@ -615,4 +654,45 @@ fn _root_ino_is_one() -> u64 {
 #[allow(dead_code)]
 fn _touch_bail() -> anyhow::Result<()> {
     bail!("placeholder");
+}
+
+/// Background-thread driver for Phase-3 periodic checkpoints.
+/// Wakes every `interval_secs` (polled in 1-second slices so SIGINT
+/// shutdown feels responsive), calls `vfs.checkpoint()`, and exits
+/// cleanly when `stop` flips to `true`. Failures from checkpoint
+/// are logged but don't terminate the loop — a failed checkpoint
+/// leaves dirty state in place for the next attempt (and for the
+/// final unmount commit as last-resort).
+fn run_checkpoint_loop(
+    vfs: Arc<super::vfs::VirtualFs>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    interval_secs: u64,
+    quiet: bool,
+) {
+    let mut ticks = 0u64;
+    while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+        thread::sleep(Duration::from_secs(1));
+        ticks += 1;
+        if ticks < interval_secs {
+            continue;
+        }
+        ticks = 0;
+        match vfs.checkpoint() {
+            Ok(summary) => {
+                if !quiet && (summary.dirty > 0 || summary.tombstoned > 0) {
+                    eprintln!(
+                        "tzip mount: checkpoint — {} dirty entries, {} deletions flushed",
+                        summary.dirty, summary.tombstoned
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "tzip mount: WARNING — periodic checkpoint failed: {:#}. \
+                     Dirty state retained; next checkpoint will retry.",
+                    e
+                );
+            }
+        }
+    }
 }

@@ -828,6 +828,16 @@ pub struct MountArgs {
     #[arg(long, requires = "write")]
     pub no_journal: bool,
 
+    /// Seconds between periodic checkpoints — automatic `commit()`s
+    /// that flush pending edits to the archive and rotate the
+    /// write-journal. A crash between checkpoints replays at most
+    /// this much work instead of everything since mount. `0` disables
+    /// periodic checkpointing (unmount-only commit, the Phase-2
+    /// behaviour). Only meaningful with `--write`; capped to at least
+    /// 10 seconds to avoid thrashing.
+    #[arg(long, default_value_t = 300, value_name = "SECONDS")]
+    pub checkpoint_every: u64,
+
     /// macOS + `--features fskit` only: register the tzip FSKit system
     /// extension. One-time per install; user has to approve in System
     /// Settings. No-op on Linux.
@@ -1410,6 +1420,7 @@ impl MountArgs {
             allow_other: self.allow_other,
             write: self.write,
             no_journal: self.no_journal,
+            checkpoint_every_secs: self.checkpoint_every,
             password,
             quiet: self.quiet,
             verbose: self.verbose,

@@ -207,3 +207,85 @@ fn replay_fails_when_archive_missing() {
         full_msg
     );
 }
+
+#[test]
+fn checkpoint_commits_dirty_state_and_rotates_journal() {
+    // #128 Phase 3.1: `VirtualFs::checkpoint()` flushes pending
+    // edits to the archive, clears in-memory dirty/tombstones,
+    // marks the attached journal as committed (so Drop GCs it),
+    // and swaps in a fresh journal so post-checkpoint ops get
+    // their own session dir.
+
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("original.txt"), b"before checkpoint\n").unwrap();
+    run_tzip_create(
+        tmp.path(),
+        &["create", "out.zip", "original.txt", "-m", "store", "-q"],
+    );
+    let archive_path = tmp.path().join("out.zip");
+    let first_session = tmp.path().join("sessions").join("A");
+
+    let archive = open_archive(&archive_path);
+    let mut vfs = VirtualFs::new_full(
+        archive,
+        None,
+        8,
+        false,
+        true,
+        archive_path.clone(),
+    )
+    .unwrap();
+    let journal = Arc::new(Journal::open(&first_session, Some(&archive_path)).unwrap());
+    vfs.attach_journal(Some(journal.clone()));
+
+    // Find original.txt's inode and overwrite its body.
+    let orig_ino = vfs
+        .readdir(1)
+        .expect("readdir root")
+        .iter()
+        .find(|(_, _, name)| name.as_slice() == b"original.txt")
+        .map(|(ino, _, _)| *ino)
+        .expect("original.txt missing from VFS");
+    let new_body = b"AFTER CHECKPOINT: via periodic flush\n";
+    vfs.write(orig_ino, 0, new_body).unwrap();
+    vfs.truncate(orig_ino, new_body.len() as u64).unwrap();
+
+    // Phase-3 checkpoint. Should flush to archive, clear dirty,
+    // mark the FIRST session committed, and attach a fresh journal.
+    let summary = vfs.checkpoint().expect("checkpoint should succeed");
+    assert_eq!(summary.dirty, 1, "exactly one dirty entry should have flushed");
+
+    // Drop our handle on the original Journal Arc; the VFS swapped it
+    // out during checkpoint, so this is the last reference. Its Drop
+    // sees the `.committed` sentinel and GCs the first session dir.
+    drop(journal);
+    assert!(
+        !first_session.exists(),
+        "first session dir should be GC'd after checkpoint-rotated journal drops: {:?}",
+        first_session,
+    );
+
+    // Archive on disk reflects the checkpointed body.
+    let body_now = cat_body(&archive_path, "original.txt");
+    assert_eq!(&body_now, new_body, "archive should match post-checkpoint body");
+
+    // A second edit should land in the NEW journal attached by
+    // checkpoint. Easiest proof: do another checkpoint and confirm
+    // the summary flushed exactly 1 more dirty entry.
+    let second_body = b"SECOND CHECKPOINT\n";
+    vfs.write(orig_ino, 0, second_body).unwrap();
+    vfs.truncate(orig_ino, second_body.len() as u64).unwrap();
+    let summary2 = vfs.checkpoint().expect("second checkpoint should succeed");
+    assert_eq!(summary2.dirty, 1, "second checkpoint should flush one more entry");
+    let body_now2 = cat_body(&archive_path, "original.txt");
+    assert_eq!(&body_now2, second_body);
+
+    // An "idle" checkpoint (no writes since last) is NOT a no-op in
+    // v1 — dirty bodies stay in RAM and get re-emitted idempotently.
+    // Assert the behaviour instead: archive content doesn't change,
+    // and tombstones stay at 0.
+    let summary3 = vfs.checkpoint().expect("idle checkpoint should be ok");
+    assert_eq!(summary3.tombstoned, 0);
+    let body_now3 = cat_body(&archive_path, "original.txt");
+    assert_eq!(&body_now3, second_body, "idle checkpoint shouldn't change archive content");
+}

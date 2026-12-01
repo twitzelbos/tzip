@@ -88,6 +88,11 @@ pub struct MountOptions {
     /// Skip the on-disk journal that `--write` auto-enables (giving
     /// up Phase-2 replay recovery). Ignored when `write` is false.
     pub no_journal: bool,
+    /// Phase-3 periodic-checkpoint interval in seconds. `0` disables
+    /// the background thread (unmount-only commit, pre-#128 Phase-3
+    /// behaviour). Non-zero values below 10 are clamped up to 10 by
+    /// the adapter to avoid thrashing.
+    pub checkpoint_every_secs: u64,
 }
 
 /// Dispatch for the MountAction variants.

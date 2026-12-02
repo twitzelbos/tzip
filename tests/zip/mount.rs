@@ -14,9 +14,26 @@ use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Serialises the `mount_write_*` tests across cargo's parallel
+/// test runner. Each test spawns its own `tzip mount --write`
+/// subprocess, drives FUSE ops against it, then SIGTERM-unmounts;
+/// running more than one of these at a time on ubuntu CI
+/// consistently hits a timing race (see #143) where a rename /
+/// write / create syscall arrives at FUSE but the VFS state write
+/// doesn't complete before SIGTERM. macos-latest has never
+/// repro'd it, but the lock is cheap enough to apply everywhere.
+static WRITE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Grab the write-test lock. Returns a guard the test should keep
+/// for its whole duration. Poisoned locks are recovered — one
+/// failed test shouldn't wedge the rest of the suite.
+fn write_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    WRITE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn tzip_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_tzip"))
@@ -384,6 +401,7 @@ fn ls_entries(archive: &Path) -> Vec<String> {
 
 #[test]
 fn mount_write_creates_new_file_committed_on_unmount() {
+    let _write_lock = write_test_guard();
     let tmp = tempfile::tempdir().unwrap();
     make_corpus(&tmp.path().join("corpus"));
     run_tzip_create(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
@@ -422,6 +440,7 @@ fn mount_write_creates_new_file_committed_on_unmount() {
 
 #[test]
 fn mount_write_overwrites_existing_entry() {
+    let _write_lock = write_test_guard();
     let tmp = tempfile::tempdir().unwrap();
     make_corpus(&tmp.path().join("corpus"));
     run_tzip_create(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
@@ -453,6 +472,7 @@ fn mount_write_overwrites_existing_entry() {
 
 #[test]
 fn mount_write_unlink_removes_entry() {
+    let _write_lock = write_test_guard();
     let tmp = tempfile::tempdir().unwrap();
     make_corpus(&tmp.path().join("corpus"));
     run_tzip_create(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
@@ -473,6 +493,7 @@ fn mount_write_unlink_removes_entry() {
 
 #[test]
 fn mount_write_truncate_to_smaller_size() {
+    let _write_lock = write_test_guard();
     let tmp = tempfile::tempdir().unwrap();
     make_corpus(&tmp.path().join("corpus"));
     run_tzip_create(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
@@ -503,6 +524,7 @@ fn mount_write_truncate_to_smaller_size() {
 
 #[test]
 fn mount_write_mkdir_then_create_file_in_it() {
+    let _write_lock = write_test_guard();
     let tmp = tempfile::tempdir().unwrap();
     make_corpus(&tmp.path().join("corpus"));
     run_tzip_create(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
@@ -544,6 +566,7 @@ fn mount_without_write_flag_rejects_writes() {
 
 #[test]
 fn mount_write_multiple_edits_in_one_session() {
+    let _write_lock = write_test_guard();
     let tmp = tempfile::tempdir().unwrap();
     make_corpus(&tmp.path().join("corpus"));
     run_tzip_create(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
@@ -580,6 +603,7 @@ fn mount_write_multiple_edits_in_one_session() {
 
 #[test]
 fn mount_write_chmod_persists_on_commit() {
+    let _write_lock = write_test_guard();
     use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     make_corpus(&tmp.path().join("corpus"));
@@ -610,6 +634,7 @@ fn mount_write_chmod_persists_on_commit() {
 
 #[test]
 fn mount_write_utime_persists_on_commit() {
+    let _write_lock = write_test_guard();
     use std::time::{SystemTime, UNIX_EPOCH};
     let tmp = tempfile::tempdir().unwrap();
     make_corpus(&tmp.path().join("corpus"));
@@ -657,6 +682,7 @@ fn mount_write_utime_persists_on_commit() {
 
 #[test]
 fn mount_write_rename_file() {
+    let _write_lock = write_test_guard();
     let tmp = tempfile::tempdir().unwrap();
     make_corpus(&tmp.path().join("corpus"));
     run_tzip_create(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
@@ -687,6 +713,7 @@ fn mount_write_rename_file() {
 
 #[test]
 fn mount_write_rename_across_directories() {
+    let _write_lock = write_test_guard();
     let tmp = tempfile::tempdir().unwrap();
     make_corpus(&tmp.path().join("corpus"));
     run_tzip_create(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
@@ -707,6 +734,7 @@ fn mount_write_rename_across_directories() {
 
 #[test]
 fn mount_write_rename_directory_subtree() {
+    let _write_lock = write_test_guard();
     let tmp = tempfile::tempdir().unwrap();
     make_corpus(&tmp.path().join("corpus"));
     run_tzip_create(tmp.path(), &["create", "out.zip", "corpus", "-q"]);

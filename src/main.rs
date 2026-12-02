@@ -6,7 +6,7 @@
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches};
 
-use tzip::{aggregate, bench, cli, diff, find, grep, hash, jq, mount, pipeline, query, reader, tail, update, update_s3};
+use tzip::{aggregate, bench, cli, diff, find, grep, hash, jq, mount, pipeline, query, reader, serve, tail, update, update_s3};
 
 fn main() -> Result<()> {
     // Restore Unix's default SIGPIPE behaviour: when stdout
@@ -59,6 +59,7 @@ fn main() -> Result<()> {
         cli::Cmd::X(args) => reader::run_extract(args.into_options()?),
         cli::Cmd::Grep(args) => grep::run(args.into_options()?),
         cli::Cmd::Mount(args) => mount::dispatch(args.into_action()?),
+        cli::Cmd::Serve(args) => serve::run(args.into_options()?),
         cli::Cmd::Find(args) => find::run(args.into_options()?),
         cli::Cmd::Tail(args) => tail::run(args.into_options()?),
         cli::Cmd::Bench(args) => bench::run(args.into_options()?),

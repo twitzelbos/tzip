@@ -42,6 +42,7 @@ non-encrypted subset) `unzip`/macOS Archive Utility/Windows Explorer.
 - [Update mode](#update-mode)
 - [Reading archives](#reading-archives)
 - [Reading remote archives (HTTP / S3)](#reading-remote-archives-http--s3)
+- [Serving an archive over HTTP (`tzip serve`)](#serving-an-archive-over-http-tzip-serve)
 - [Searching across many archives (`tzip grep`)](#searching-across-many-archives-tzip-grep)
 - [Aggregations over facet indices (`tzip aggregate`)](#aggregations-over-facet-indices-tzip-aggregate)
 - [Streamed JSON filtering (`tzip jq`)](#streamed-json-filtering-tzip-jq)
@@ -232,6 +233,7 @@ tzip query     -s SQL <ARCHIVE>…      # DuckDB SQL on .tzip/columnar.v1.parque
 
 # Misc
 tzip mount     <ARCHIVE> <MP>         # FUSE mount an archive as a filesystem
+tzip serve     <ARCHIVE>              # read-only HTTP Range server for one archive
 tzip bench     [CORPUS]               # benchmarks against 7z / zip / unzip
 ```
 
@@ -694,7 +696,8 @@ append primitive.
 The server must support `Accept-Ranges: bytes` and return `206 Partial
 Content` on Range requests. `python3 -m http.server` doesn't (it
 ignores Range); any production static-file server (nginx, S3, GCS,
-Cloudflare R2, GitHub raw, etc.) does.
+Cloudflare R2, GitHub raw, etc.) does, and so does
+[`tzip serve`](#serving-an-archive-over-http-tzip-serve).
 
 ### S3 credentials
 
@@ -719,6 +722,61 @@ AssumeRole chains. If you need these, drop temporary creds into
 `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_SESSION_TOKEN` via
 whatever tool you already use (`aws sso login`, `aws-vault exec`, etc.)
 and tzip will pick them up.
+
+## Serving an archive over HTTP (`tzip serve`)
+
+`tzip serve` exposes one local archive over HTTP, read-only, with the
+Range + ETag contract tzip's own `http://` reader expects. Point any
+tzip reader at it, or plain `curl` / a browser for single entries.
+
+```
+tzip serve ./huge.zip                         # random free port on 127.0.0.1
+# tzip serve: http://127.0.0.1:41234/huge.zip (read-only; Ctrl-C to stop)
+
+tzip serve ./huge.zip --listen 0.0.0.0:8080   # fixed address
+tzip serve ./vault.zip -p 'hunter2'           # decrypt entries server-side
+```
+
+Two kinds of URL, both `GET` + `HEAD`, both Range-capable:
+
+| URL | Body |
+|---|---|
+| `/huge.zip` (also `/`) | The archive's raw bytes. This is what `tzip ls/cat/x/grep/mount http://…/huge.zip` reads. |
+| `/huge.zip/<entry>` (also `/<entry>`) | One entry, decrypted + decompressed. Percent-encode spaces etc. |
+
+```
+tzip ls    http://127.0.0.1:41234/huge.zip
+tzip mount http://127.0.0.1:41234/huge.zip /mnt/huge
+curl -r 0-1023 http://127.0.0.1:41234/huge.zip/logs/2026-12-01.jsonl
+```
+
+Behaviour worth knowing:
+
+- **Archive replaced on disk** (e.g. by an atomic `tzip u`): the next
+  request sees the new file. Its `ETag` changes, so a reader pinned to
+  the old one gets `412` instead of a mix of old and new bytes.
+- **Entry Ranges**: stored entries are served straight from the file.
+  Compressed / encrypted entries are decoded from the start of the
+  entry on each request, discarding bytes before the range, so memory
+  stays bounded but a deep Range into a big compressed entry costs a
+  decode of everything before it.
+- **Encrypted entries**: without `-p` / `--password-file`, entry URLs
+  return `403`. The raw archive is always served as-is (still
+  encrypted), so clients holding the password can decrypt it
+  themselves (`tzip cat http://… name -p …`).
+- **Not included**: writes (`PUT`/`POST`/`DELETE` → `405`), auth,
+  directory listings, multi-range responses (they get a plain `200`).
+  For auth and TLS, put something in front, e.g.
+  `tailscale serve --https=443 http://localhost:8080` makes the archive
+  reachable as `https://<machine>.<tailnet>.ts.net/huge.zip` from
+  anywhere on your tailnet.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--listen ADDR` | `127.0.0.1:0` | Bind address; port `0` picks a free port (printed at startup). |
+| `-p`, `--password` / `--password-file` | — | Decrypt AES / ZipCrypto entries on entry URLs. |
+| `-j`, `--threads N` | `8` | Concurrent requests. |
+| `-v` / `-q` | — | Log every request / hide the startup URL. |
 
 ## Searching across many archives (`tzip grep`)
 

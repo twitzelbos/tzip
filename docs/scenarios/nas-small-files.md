@@ -174,17 +174,25 @@ baseline: `diff <(tzip hash --algo sha256 old.zip) \
   the NAS's path-walk tax per file.
 - `src/sources/http.rs` + `s3.rs` — the same archive, once bundled,
   streams over Range GETs from S3 / HTTP without re-downloading everything.
-- `src/mount/` — read-only FUSE3 (Linux) / FSKit (macOS 15.4+) mount of
-  an archive so apps see the files unchanged.
+- `src/mount/` — FUSE3 (Linux) / FSKit (macOS 15.4+) mount of an
+  archive so apps see the files unchanged. Read-only by default;
+  pass `--write` for a read-write mount with crash-safe commit on
+  Linux (write-journal under the session dir, periodic checkpoint
+  every 5 min, `tzip mount --replay-journal <dir>` recovers after
+  a crash). See [`writable-mount-crash-safe.md`](writable-mount-crash-safe.md).
 - `src/hash.rs` — per-entry crc32 / md5 / sha256, with CDR-only fast
   path when hashes were written at create time (PR #42, #43, #45).
 
 ## When this DOESN'T fit
 
-- **Live mutation on the archived files.** The mount is read-only in
-  the current release. Files under heavy write traffic stay loose.
-  (Phase H3 writable mount support exists but is targeted at a
-  different set of use cases.)
+- **Heavy write traffic.** Files under very frequent mutation
+  (thousands of writes per second) are still better left loose —
+  every write through the mount must materialise to the dirty set
+  and periodic checkpoint still rewrites the whole archive when it
+  fires. `tzip mount --write` (Linux FUSE3, crash-safe since #128)
+  is a great fit for the "edit this archive for a few hours a day"
+  shape covered in [`writable-mount-crash-safe.md`](writable-mount-crash-safe.md),
+  not for live transaction logs.
 - **Hot files accessed on their own.** If one sidecar is read 1000×/s
   on its own path, keep it loose. Bundle only the long-tail/historical
   slice.

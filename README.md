@@ -302,6 +302,8 @@ remote archives, `-q`, `-v`, plus `cat`'s `<NAME>` positional and
 |---|---|---|
 | `--delete <GLOB>` | | Repeatable. Delete archive entries matching this glob. |
 | `--atomic` | off | Force rebuild-to-temp + atomic rename. Without it, pure-add updates are applied in place via truncate-append + an on-disk undo file. |
+| `--resume-upload-id <ID>` | | **`s3://` target only.** Resume an interrupted multipart upload by the `UploadId` printed in tzip's prior failure message. Queries `ListParts`, skips parts already uploaded, resumes from the next part number. Inputs MUST match the original run byte-for-byte or the composed object will be corrupt — pair with `--verify-resume` to check. |
+| `--verify-resume` | off | **With `--resume-upload-id` only.** MD5-checks each resumed Phase-B tail part by regenerating its bytes locally and comparing to the `ListParts`-reported ETag. Any mismatch aborts before `CompleteMultipartUpload`, so a resume against drifted inputs (edited new-entry file, different `-m`) fails loudly instead of silently composing garbage. SSE-C / SSE-KMS encrypted parts can't be verified this way yet (ETag isn't MD5 there); future work tracks under [#123](https://github.com/twitzelbos/tzip/issues/123). |
 
 See [Update mode](#update-mode) for the two-mode design (append vs rebuild) and the crash-recovery story.
 
@@ -570,6 +572,30 @@ existing entry (in-place replace isn't supported — delete + add
 under the same name is the pattern). Deleting *every* entry is
 refused up front; `aws s3 rm` the object and `tzip create` is the
 right flow there.
+
+**Recovering an interrupted upload.** If a network hiccup (or
+transient 500 / 503) interrupts a multipart append or delete before
+`CompleteMultipartUpload`, tzip prints the `UploadId` in its error
+output plus the exact `aws s3api abort-multipart-upload` command for
+manual cleanup. For a RESUME instead of abort, re-run with
+`--resume-upload-id <ID>` — tzip queries `ListParts`, keeps every
+part that already landed, and uploads only the rest. Inputs must
+match the original run byte-for-byte; pair with `--verify-resume`
+to spot-check Phase-B tail parts against the server-reported ETags
+(MD5s) so a drifted-input resume fails loudly instead of composing
+garbage:
+
+```
+tzip u --resume-upload-id mockupload-00000000 \
+       --verify-resume \
+       s3://bucket/key.zip new-file.txt
+```
+
+If the auto-abort on initial failure ALSO fails (compound outage,
+IAM strip, transient 500 on the abort itself), tzip surfaces an
+ORPHAN WARNING to stderr naming the `UploadId` and the cleanup
+command, so the billable multipart doesn't quietly linger on the
+bucket until lifecycle GC catches it.
 
 ### Known limits
 
@@ -1043,6 +1069,10 @@ tzip mount https://example.com/release.zip /tmp/mnt &
 | `--allow-other` | off | Add the `allow_other` FUSE option so other users on the host can read the mount. Needs `user_allow_other` in `/etc/fuse.conf`. |
 | `--write` | off | Open the mount read-write. Works on Linux FUSE3 and macOS FSKit (15.4+). See *Writable mounts* below. |
 | `-p, --password <PW>` | | AES password for encrypted entries. `--password-file` reads from file. |
+| `--no-journal` | off | **Writable Linux mounts only.** Disable the on-disk write-journal that `--write` normally auto-attaches. Opting out gives up Phase-2 crash recovery — a mount that dies before unmount loses its pending edits. |
+| `--checkpoint-every <SEC>` | 300 | **Writable Linux mounts only.** Periodic-checkpoint interval in seconds. A background thread auto-commits pending edits every N seconds and rotates the write-journal, so a crash replays at most `N` seconds of work instead of everything since mount. `0` disables (unmount-only commit); values below 10 clamp up to 10. |
+| `--read-cache-mb <MIB>` | 0 | **Writable Linux mounts only.** Size budget for the disk-backed read cache under the session dir. `0` (default) keeps reads RAM-only. See [#150](https://github.com/twitzelbos/tzip/issues/150) — opt-in while the write-path interaction is being diagnosed on Linux CI. |
+| `--replay-journal <DIR>` | | **Recovery mode.** Doesn't mount — reads the write-journal at `<DIR>` and reapplies the recorded mutations against the archive, committing via `tzip u --atomic`. The archive path is read from the journal header; override with `--archive` on the positional slot if you've moved the file. Session dir is deleted on successful commit. |
 
 ### Semantics
 
@@ -1074,16 +1104,26 @@ umount /tmp/mnt            # macOS
 
 Semantics (same on both platforms):
 
-- **All edits buffer in memory.** `create`, `write`, `unlink`,
-  `mkdir`, `rmdir`, and `truncate` modify an in-RAM journal — the
-  on-disk archive is untouched.
-- **Commit happens on unmount.** When the session ends, the journal
-  is replayed through `tzip u --atomic`: a new archive builds in a
-  tempfile, then renames over the original. Partial commits can't
-  happen.
-- **A crash before unmount loses the pending changes** but never
-  corrupts the archive — the original is only overwritten by a
-  fully-formed replacement.
+- **Edits buffer in RAM + persist to an on-disk write-journal.**
+  `create`, `write`, `unlink`, `mkdir`, `rmdir`, and `truncate`
+  modify an in-RAM dirty set AND append a record to a journal under
+  `~/.cache/tzip/mounts/<archive>-<pid>-<ns>-<seq>/` (Linux FUSE3
+  only — macOS FSKit stays RAM-only for now). The on-disk archive
+  is untouched until commit.
+- **Commit happens on unmount AND periodically.** When the session
+  ends, the dirty set is replayed through `tzip u --atomic`: a new
+  archive builds in a tempfile, then renames over the original.
+  Partial commits can't happen. On Linux, a background checkpoint
+  thread also auto-commits every 5 minutes by default (configurable
+  via `--checkpoint-every`), so a long-running mount flushes
+  continuously instead of batching everything to unmount.
+- **A crash before unmount is recoverable.** The journal's session
+  dir survives the crash (its `.committed` sentinel wasn't set). Run
+  `tzip mount --replay-journal <session-dir>` to reapply the recorded
+  ops against the archive and commit. The replay driver prints the
+  recover command alongside the session path at mount startup — copy
+  it from the terminal history. Opting out with `--no-journal`
+  reverts to the RAM-only pre-#128 behaviour (crash loses edits).
 - **Supported ops**: create, write, unlink, mkdir, rmdir, truncate,
   **rename** (files, dirs including whole-subtree moves, cross-
   directory), **chmod** (persisted via `external_attr`), and

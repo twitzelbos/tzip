@@ -12,6 +12,8 @@ today — and in published cloud pricing / disk-level numbers.
 - [Cold storage: Glacier Deep Archive economics for small-file corpora](glacier-deep-archive.md)
 - [S3: pulling one 1 KB entry out of a 100 GB archive](s3-huge-archive-single-entry.md) (transfer-cost analysis)
 - [The archive IS the database: six Elastic-replacement scenarios](elastic-replacement.md) (Phases 1–7 + 5b)
+- [Writable mounts: editing an archive over a long session](writable-mount-crash-safe.md) (Phase-3 crash safety)
+- [Resuming an interrupted `tzip u s3://` over a flaky network](s3-resume-flaky-upload.md) (`--resume-upload-id` + `--verify-resume`)
 
 Each story covers:
 - What the pain looks like without tzip (specific syscalls / API calls /

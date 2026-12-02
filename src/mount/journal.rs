@@ -71,9 +71,14 @@ const COMMITTED_SENTINEL: &str = ".committed";
 ///
 /// The archive name is included so an operator looking at the cache
 /// dir can tell at a glance which journals belong to which archive.
-/// pid + millisecond timestamp make the suffix unique even for
-/// back-to-back mounts of the same archive.
+/// pid + nanosecond timestamp + a process-local sequence counter
+/// make the suffix unique even for back-to-back checkpoint-triggered
+/// rotations within a single mount, where two calls can hit the same
+/// nanosecond on fast hardware.
 pub fn default_session_dir(archive_path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
     let root = std::env::var_os("TZIP_JOURNAL_CACHE_DIR")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from))
@@ -84,13 +89,14 @@ pub fn default_session_dir(archive_path: &Path) -> PathBuf {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "archive".to_string());
     let pid = std::process::id();
-    let ms = std::time::SystemTime::now()
+    let ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     root.join("tzip")
         .join("mounts")
-        .join(format!("{}-{}-{}", archive_name, pid, ms))
+        .join(format!("{}-{}-{}-{}", archive_name, pid, ns, seq))
 }
 
 /// Name of the JSONL log file inside the session dir.
@@ -529,7 +535,7 @@ mod tests {
         let dir = default_session_dir(&archive);
         std::env::remove_var("TZIP_JOURNAL_CACHE_DIR");
 
-        // Shape: <override>/tzip/mounts/<archive>-<pid>-<ms>
+        // Shape: <override>/tzip/mounts/<archive>-<pid>-<ns>-<seq>
         assert!(
             dir.starts_with(tmp.path().join("tzip").join("mounts")),
             "session dir not under override root: {}",
@@ -541,11 +547,36 @@ mod tests {
             "leaf should start with the archive filename: {}",
             leaf
         );
-        // leaf has at least two `-`-separated trailing segments (pid, ms).
-        let parts: Vec<&str> = leaf.rsplitn(3, '-').collect();
-        assert_eq!(parts.len(), 3, "leaf shape unexpected: {}", leaf);
-        assert!(parts[0].parse::<u128>().is_ok(), "ms segment not numeric");
-        assert!(parts[1].parse::<u32>().is_ok(), "pid segment not numeric");
+        // leaf has three `-`-separated trailing segments (pid, ns, seq).
+        let parts: Vec<&str> = leaf.rsplitn(4, '-').collect();
+        assert_eq!(parts.len(), 4, "leaf shape unexpected: {}", leaf);
+        assert!(parts[0].parse::<u64>().is_ok(), "seq segment not numeric: {}", parts[0]);
+        assert!(parts[1].parse::<u128>().is_ok(), "ns segment not numeric: {}", parts[1]);
+        assert!(parts[2].parse::<u32>().is_ok(), "pid segment not numeric: {}", parts[2]);
+    }
+
+    #[test]
+    fn default_session_dir_back_to_back_calls_never_collide() {
+        // Regression test for the Phase-3 checkpoint path where
+        // two `default_session_dir` calls within the same nanosecond
+        // (realistic on fast hardware, e.g. two successive
+        // rotations in a tight checkpoint test loop) collided on
+        // the leaf path. The monotonic sequence counter prevents
+        // that.
+        use std::collections::HashSet;
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("TZIP_JOURNAL_CACHE_DIR", tmp.path());
+        let archive = PathBuf::from("/x/y.zip");
+        let mut seen = HashSet::new();
+        for _ in 0..1024 {
+            let p = default_session_dir(&archive);
+            assert!(
+                seen.insert(p.clone()),
+                "duplicate session dir: {}",
+                p.display()
+            );
+        }
+        std::env::remove_var("TZIP_JOURNAL_CACHE_DIR");
     }
 
     #[test]

@@ -475,3 +475,163 @@ fn enable_persistence_with_zero_budget_skips_disk_cache() {
         "zero budget should skip disk cache dir creation"
     );
 }
+
+#[test]
+fn vfs_overwrite_commit_with_read_cache_enabled() {
+    // Repro the ubuntu-CI `mount_write_overwrites_existing_entry`
+    // failure that forced #148 to default --read-cache-mb to 0.
+    // Bypasses FUSE entirely — direct VirtualFs method calls so
+    // we can iterate locally without a FUSE kernel module.
+    //
+    // Sequence mirrors `fs::write(path, data)` on an existing
+    // archive-backed entry via FUSE:
+    //   1. truncate(ino, 0)     — like kernel's setattr(size=0)
+    //   2. write(ino, 0, data)  — like kernel's write syscall
+    //   3. read(ino, 0, N)      — assert body is there
+    //   4. commit()             — assert summary.dirty == 1
+    //
+    // With the disk-backed read cache attached (budget > 0),
+    // the ubuntu CI run saw step 4's summary.dirty == 0.
+    use std::fs;
+
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("a.txt"), b"hello a\n").unwrap();
+    run_tzip_create(
+        tmp.path(),
+        &["create", "out.zip", "a.txt", "-m", "store", "-q"],
+    );
+    let archive_path = tmp.path().join("out.zip");
+    let session_dir = tmp.path().join("sess");
+
+    let archive = open_archive(&archive_path);
+    let mut vfs = VirtualFs::new_full(
+        archive,
+        None,
+        8,
+        false,
+        true,
+        archive_path.clone(),
+    )
+    .unwrap();
+    // Read-cache armed with a non-zero budget — the config the
+    // failure mode cares about.
+    vfs.enable_persistence(&session_dir, &archive_path, 1024 * 1024)
+        .expect("enable_persistence with cache");
+
+    let ino = vfs
+        .readdir(1)
+        .expect("readdir root")
+        .iter()
+        .find(|(_, _, n)| n.as_slice() == b"a.txt")
+        .map(|(i, _, _)| *i)
+        .expect("a.txt missing");
+
+    let new_body: &[u8] = b"REPLACED CONTENT\n";
+    vfs.truncate(ino, 0).unwrap();
+    vfs.write(ino, 0, new_body).unwrap();
+    vfs.truncate(ino, new_body.len() as u64).unwrap();
+
+    // Sanity: the mount view shows the new body.
+    let got = vfs.read(ino, 0, 128).unwrap();
+    assert_eq!(&got, new_body, "post-write read must see the new body");
+
+    let summary = vfs.commit().expect("commit");
+    assert_eq!(
+        summary.dirty, 1,
+        "commit should flush the overwritten entry (read-cache enabled)"
+    );
+    assert_eq!(
+        summary.tombstoned, 1,
+        "commit should also tombstone the original archive entry"
+    );
+
+    // Byte-level: the archive now has the new body.
+    let extracted = cat_body(&archive_path, "a.txt");
+    assert_eq!(&extracted, new_body);
+}
+
+#[test]
+fn failed_checkpoint_restores_dirty_tracking() {
+    // Phase 3.4 contract: when `commit_internal` returns an error
+    // (archive-side IO failure, pipeline bug, etc.), the drained
+    // `dirty_since_last_commit` + `tombstones` must be re-inserted
+    // so a subsequent checkpoint can retry the same work. Without
+    // that restoration, Phase 3.4's snapshot-release design would
+    // silently lose edits on commit failure.
+    //
+    // We force a failure by pointing the VFS at an archive path
+    // whose PARENT directory doesn't exist — `tempfile::tempdir()`
+    // in staging succeeds, but `pipeline::run`'s eventual atomic
+    // rename over the archive path fails because the dest dir is
+    // gone. That exercises the exact "commit returns Err" branch
+    // Phase 3.4 cares about.
+    use std::fs;
+
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("entry.txt"), b"before\n").unwrap();
+    run_tzip_create(
+        tmp.path(),
+        &["create", "out.zip", "entry.txt", "-m", "store", "-q"],
+    );
+    let archive_real = tmp.path().join("out.zip");
+    // Point the VFS at a path whose parent WILL exist at open
+    // time (so new_full succeeds) but we'll rip it out before
+    // checkpoint fires.
+    let archive_sabotage_parent = tmp.path().join("doomed_dir");
+    fs::create_dir_all(&archive_sabotage_parent).unwrap();
+    fs::copy(
+        &archive_real,
+        archive_sabotage_parent.join("out.zip"),
+    )
+    .unwrap();
+    let archive_path = archive_sabotage_parent.join("out.zip");
+
+    let archive = open_archive(&archive_path);
+    let mut vfs = VirtualFs::new_full(
+        archive,
+        None,
+        8,
+        false,
+        true,
+        archive_path.clone(),
+    )
+    .unwrap();
+    let session_dir = tmp.path().join("sess-failed");
+    vfs.enable_persistence(&session_dir, &archive_path, 0)
+        .expect("enable_persistence");
+
+    let ino = vfs
+        .readdir(1)
+        .unwrap()
+        .iter()
+        .find(|(_, _, n)| n.as_slice() == b"entry.txt")
+        .map(|(i, _, _)| *i)
+        .unwrap();
+    vfs.write(ino, 0, b"CHANGED\n").unwrap();
+    vfs.truncate(ino, 8).unwrap();
+
+    // Sabotage: rip out the archive's parent so the atomic-
+    // rename at the end of commit_internal fails.
+    fs::remove_dir_all(&archive_sabotage_parent).unwrap();
+
+    let err = vfs.checkpoint().expect_err("checkpoint must fail");
+    let _ = err;
+
+    // The drained state must have been restored, so a retry has
+    // something to flush. Put the parent dir back, re-run
+    // checkpoint, and assert it flushes the entry.
+    fs::create_dir_all(&archive_sabotage_parent).unwrap();
+    fs::copy(
+        &archive_real,
+        archive_sabotage_parent.join("out.zip"),
+    )
+    .unwrap();
+    let retry = vfs.checkpoint().expect("retry should succeed");
+    assert_eq!(
+        retry.dirty, 1,
+        "Phase-3.4 restore: retry must re-flush the entry that \
+         was drained before the failed commit"
+    );
+    assert_eq!(retry.tombstoned, 1);
+    assert_eq!(cat_body(&archive_path, "entry.txt"), b"CHANGED\n");
+}

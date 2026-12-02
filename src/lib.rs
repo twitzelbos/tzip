@@ -102,6 +102,8 @@ pub mod jq;
 pub mod reader;
 #[path = "cmd/report.rs"]
 pub mod report;
+#[path = "cmd/serve.rs"]
+pub mod serve;
 
 // ── Platform-gated modules (also live under `src/platform/`) ──────────────
 #[cfg(target_os = "macos")]

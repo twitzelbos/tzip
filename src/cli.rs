@@ -72,6 +72,14 @@ pub enum Cmd {
     /// commit-on-unmount journal when `--write` is passed.
     Mount(MountArgs),
 
+    /// Serve one local archive over HTTP, read-only, with Range
+    /// support. The archive's raw bytes live at `/<name>.zip` (what
+    /// tzip's own `http://` reader consumes: `tzip ls/cat/x/mount`
+    /// work against it unchanged); single decompressed entries at
+    /// `/<name>.zip/<entry>`. No auth: put Tailscale / Caddy / nginx
+    /// in front for that.
+    Serve(ServeArgs),
+
     /// List entries across one or more archives matching CDR-side
     /// filters (name glob, size, mtime). Body-free — never fetches
     /// entry contents, so it's essentially free on remote archives.
@@ -503,6 +511,52 @@ pub struct CatArgs {
 
     #[arg(short = 'v', long)]
     pub verbose: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct ServeArgs {
+    /// Local archive to serve.
+    pub archive: PathBuf,
+
+    /// Address to listen on. Port `0` picks a free port; the chosen
+    /// URL is printed to stderr at startup.
+    #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:0")]
+    pub listen: String,
+
+    /// Password for decrypting AES / ZipCrypto entries served at
+    /// `/<name>.zip/<entry>`. The raw archive is served as-is
+    /// (still encrypted) regardless.
+    #[arg(short = 'p', long)]
+    pub password: Option<String>,
+
+    #[arg(long, conflicts_with = "password")]
+    pub password_file: Option<PathBuf>,
+
+    /// Worker threads (concurrent requests).
+    #[arg(short = 'j', long, default_value_t = 8)]
+    pub threads: usize,
+
+    /// Don't print the startup URL.
+    #[arg(short = 'q', long)]
+    pub quiet: bool,
+
+    /// Log every request to stderr.
+    #[arg(short = 'v', long)]
+    pub verbose: bool,
+}
+
+impl ServeArgs {
+    pub fn into_options(self) -> Result<crate::serve::ServeOptions> {
+        let password = resolve_password(self.password.as_deref(), self.password_file.as_deref())?;
+        Ok(crate::serve::ServeOptions {
+            archive: self.archive,
+            listen: self.listen,
+            password,
+            threads: self.threads,
+            quiet: self.quiet,
+            verbose: self.verbose,
+        })
+    }
 }
 
 #[derive(Args, Debug)]

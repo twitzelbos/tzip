@@ -97,6 +97,9 @@ parking_lot = "0.12"
 # matches tzip's std-thread model. url is used by both sources for parsing.
 # sha2 pairs with the existing sha1 for SigV4's HMAC chain.
 ureq = { version = "2.10", default-features = false, features = ["tls", "gzip"] }
+# `tzip serve` HTTP listener (also the local fixture server in the
+# reader_http / reader_s3 integration tests).
+tiny_http = "0.12"
 url = "2.5"
 sha2 = "0.10"
 md-5 = "0.10"
@@ -168,8 +171,6 @@ fuser = "0.14"
 [dev-dependencies]
 tempfile = "3"
 zip = "0.6"
-# Local HTTP fixture for reader_http / reader_s3 integration tests.
-tiny_http = "0.12"
 # Hash-feature tests compute reference digests independently of the
 # tzip library path, so they pull the same crates tzip uses at runtime.
 sha2 = "0.10"
@@ -273,6 +274,9 @@ path = "tests/cmd/find.rs"
 [[test]]
 name = "tail"
 path = "tests/cmd/tail.rs"
+[[test]]
+name = "serve"
+path = "tests/cmd/serve.rs"
 [[test]]
 name = "grep"
 path = "tests/cmd/grep.rs"

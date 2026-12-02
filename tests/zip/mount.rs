@@ -75,7 +75,20 @@ impl Drop for MountGuard {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 match child.try_wait() {
-                    Ok(Some(_)) => break,
+                    Ok(Some(status)) => {
+                        // A clean SIGTERM unmount (+ commit) exits 0.
+                        // Surface anything else loudly: #155 was tzip
+                        // dying of SIGPIPE mid-shutdown, which only
+                        // showed up downstream as "archive unchanged".
+                        if !status.success() && !thread::panicking() {
+                            use std::os::unix::process::ExitStatusExt;
+                            panic!(
+                                "tzip mount exited uncleanly after SIGTERM: {status:?} (signal {:?})",
+                                status.signal()
+                            );
+                        }
+                        break;
+                    }
                     Ok(None) => {
                         if Instant::now() > deadline {
                             let _ = child.kill();

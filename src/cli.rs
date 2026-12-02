@@ -844,7 +844,11 @@ pub struct MountArgs {
     /// large archives don't thrash the RAM LRU. `0` disables
     /// (RAM-only reads). Only meaningful with `--write` + a journal;
     /// `--no-journal` skips the disk cache regardless.
-    #[arg(long, default_value_t = 1024, value_name = "MIB")]
+    ///
+    /// Default `0` (off) for now while the write-path interaction
+    /// is still shaking out — ubuntu CI saw overwrite-test failures
+    /// with the cache armed. Opt in explicitly if you want it.
+    #[arg(long, default_value_t = 0, value_name = "MIB")]
     pub read_cache_mb: u64,
 
     /// macOS + `--features fskit` only: register the tzip FSKit system

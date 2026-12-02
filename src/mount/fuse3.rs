@@ -170,12 +170,26 @@ pub fn mount(opts: MountOptions) -> Result<()> {
     let signals = Signals::new([SIGINT, SIGTERM])
         .context("register signal handler")?;
     let signals_handle = signals.handle();
+    // The watcher must NOT exit on its own after the first signal.
+    // `Signals` owns the read end of signal-hook's self-pipe (a Unix
+    // socketpair); `signals_handle.close()` below `send()`s a wake
+    // byte into the write end without MSG_NOSIGNAL. If the watcher
+    // had already broken out of the loop and dropped `Signals`, that
+    // send hits a closed peer → SIGPIPE, and since `main` restores
+    // SIGPIPE to SIG_DFL the whole process dies silently (exit 141)
+    // right after unmount — before the commit below runs, losing
+    // every pending edit (#155). So: keep draining until `close()`
+    // ends `forever()`, and only unmount once.
     let watcher = thread::spawn(move || {
         let mut signals = signals;
+        let mut unmounted = false;
         for sig in signals.forever() {
+            if unmounted {
+                continue;
+            }
             eprintln!("tzip mount: received signal {}, unmounting", sig);
             let _ = unmounter.unmount();
-            break;
+            unmounted = true;
         }
     });
 

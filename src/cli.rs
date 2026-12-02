@@ -838,6 +838,19 @@ pub struct MountArgs {
     #[arg(long, default_value_t = 300, value_name = "SECONDS")]
     pub checkpoint_every: u64,
 
+    /// Size budget (MiB) for the disk-backed read cache. When
+    /// writable mounts attach a journal, a second cache tier under
+    /// the session dir keeps decompressed entry bodies around so
+    /// large archives don't thrash the RAM LRU. `0` disables
+    /// (RAM-only reads). Only meaningful with `--write` + a journal;
+    /// `--no-journal` skips the disk cache regardless.
+    ///
+    /// Default `0` (off) for now while the write-path interaction
+    /// is still shaking out — ubuntu CI saw overwrite-test failures
+    /// with the cache armed. Opt in explicitly if you want it.
+    #[arg(long, default_value_t = 0, value_name = "MIB")]
+    pub read_cache_mb: u64,
+
     /// macOS + `--features fskit` only: register the tzip FSKit system
     /// extension. One-time per install; user has to approve in System
     /// Settings. No-op on Linux.
@@ -1421,6 +1434,7 @@ impl MountArgs {
             write: self.write,
             no_journal: self.no_journal,
             checkpoint_every_secs: self.checkpoint_every,
+            read_cache_mb: self.read_cache_mb,
             password,
             quiet: self.quiet,
             verbose: self.verbose,

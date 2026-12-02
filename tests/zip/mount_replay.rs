@@ -368,3 +368,110 @@ fn idle_checkpoint_is_a_true_noop_after_dirty_tracking() {
     assert_eq!(cat_body(&archive_path, "a.txt"), b"re-edited a\n");
     assert_eq!(cat_body(&archive_path, "b.txt"), b"edited b\n");
 }
+
+#[test]
+fn enable_persistence_attaches_disk_read_cache() {
+    // Phase 3.3b: `enable_persistence` with a non-zero
+    // `read_cache_budget_bytes` opens a disk-backed read cache
+    // under the session dir. A read populates it; a write
+    // invalidates it.
+    use std::fs;
+
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("entry.txt"), b"body-contents-for-cache\n").unwrap();
+    run_tzip_create(
+        tmp.path(),
+        &["create", "out.zip", "entry.txt", "-m", "store", "-q"],
+    );
+    let archive_path = tmp.path().join("out.zip");
+    let session_dir = tmp.path().join("sess");
+
+    let archive = open_archive(&archive_path);
+    let mut vfs = VirtualFs::new_full(
+        archive,
+        None,
+        8,
+        false,
+        true,
+        archive_path.clone(),
+    )
+    .unwrap();
+    vfs.enable_persistence(&session_dir, &archive_path, 4096)
+        .expect("enable_persistence with cache");
+
+    // Find the entry's inode.
+    let ino = vfs
+        .readdir(1)
+        .expect("readdir root")
+        .iter()
+        .find(|(_, _, n)| n.as_slice() == b"entry.txt")
+        .map(|(i, _, _)| *i)
+        .expect("entry.txt missing");
+
+    // Trigger a read — should populate the disk cache as a
+    // side-effect of the RAM-LRU-miss path.
+    let got = vfs.read(ino, 0, 128).unwrap();
+    assert_eq!(&got, b"body-contents-for-cache\n");
+
+    let cache_path = session_dir.join("readcache").join(format!("{}", ino));
+    assert!(
+        cache_path.is_file(),
+        "read should have populated disk cache at {}",
+        cache_path.display()
+    );
+    let cached_body = fs::read(&cache_path).unwrap();
+    assert_eq!(&cached_body, b"body-contents-for-cache\n");
+
+    // Overwrite the file via the VFS. The write path promotes the
+    // entry to dirty and must invalidate the on-disk cached copy
+    // so a post-crash reader doesn't serve the stale body.
+    vfs.write(ino, 0, b"NEW ").unwrap();
+    assert!(
+        !cache_path.exists(),
+        "write should have invalidated disk cache at {}",
+        cache_path.display()
+    );
+}
+
+#[test]
+fn enable_persistence_with_zero_budget_skips_disk_cache() {
+    // Budget = 0 keeps the legacy RAM-only behaviour. No readcache
+    // subdirectory should exist after reads.
+    use std::fs;
+
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("entry.txt"), b"body\n").unwrap();
+    run_tzip_create(
+        tmp.path(),
+        &["create", "out.zip", "entry.txt", "-m", "store", "-q"],
+    );
+    let archive_path = tmp.path().join("out.zip");
+    let session_dir = tmp.path().join("sess2");
+
+    let archive = open_archive(&archive_path);
+    let mut vfs = VirtualFs::new_full(
+        archive,
+        None,
+        8,
+        false,
+        true,
+        archive_path.clone(),
+    )
+    .unwrap();
+    vfs.enable_persistence(&session_dir, &archive_path, 0)
+        .expect("enable_persistence with zero cache");
+
+    let ino = vfs
+        .readdir(1)
+        .unwrap()
+        .iter()
+        .find(|(_, _, n)| n.as_slice() == b"entry.txt")
+        .map(|(i, _, _)| *i)
+        .unwrap();
+    let _ = vfs.read(ino, 0, 128).unwrap();
+
+    assert!(
+        !session_dir.join("readcache").exists(),
+        "zero budget should skip disk cache dir creation"
+    );
+}

@@ -138,6 +138,11 @@ pub struct VirtualFs {
     /// clones the inner Arc so the mutex is never held across any
     /// journal I/O.
     journal: std::sync::Mutex<Option<std::sync::Arc<crate::mount::journal::Journal>>>,
+    /// Phase-3.3b disk-backed read cache. `None` = RAM-only
+    /// (legacy / tests). When attached, the read path checks RAM
+    /// LRU first, then disk, then decompress. Writes/truncates/
+    /// unlinks invalidate so stale bodies don't get served.
+    read_cache: std::sync::Mutex<Option<std::sync::Arc<crate::mount::read_cache::ReadCache>>>,
 }
 
 struct MutableState {
@@ -243,6 +248,7 @@ impl VirtualFs {
             writable,
             archive_path,
             journal: std::sync::Mutex::new(None),
+            read_cache: std::sync::Mutex::new(None),
         })
     }
 
@@ -252,6 +258,12 @@ impl VirtualFs {
     /// held only across the clone — never across record_* I/O.
     fn journal(&self) -> Option<std::sync::Arc<crate::mount::journal::Journal>> {
         self.journal.lock().unwrap().clone()
+    }
+
+    /// Same pattern for the disk-backed read cache. Lock held only
+    /// across the clone — never across disk I/O.
+    fn read_cache(&self) -> Option<std::sync::Arc<crate::mount::read_cache::ReadCache>> {
+        self.read_cache.lock().unwrap().clone()
     }
 
     /// Attach a persistent write-journal to this VFS. Subsequent
@@ -275,13 +287,26 @@ impl VirtualFs {
     /// `archive_path` for Phase-2 replay) and attaches it. Fuse3
     /// never has to name the `Journal` type itself — keeps that
     /// internal to this module.
+    ///
+    /// `read_cache_budget_bytes = 0` leaves the disk-backed read
+    /// cache disabled (RAM-only reads, legacy behaviour). Non-zero
+    /// opens a cache under the same session dir; it'll GC together
+    /// with the journal on clean unmount.
     pub fn enable_persistence(
         &mut self,
         session_dir: &std::path::Path,
         archive_path: &std::path::Path,
+        read_cache_budget_bytes: u64,
     ) -> anyhow::Result<()> {
         let j = crate::mount::journal::Journal::open(session_dir, Some(archive_path))?;
         *self.journal.lock().unwrap() = Some(std::sync::Arc::new(j));
+        if read_cache_budget_bytes > 0 {
+            let rc = crate::mount::read_cache::ReadCache::open(
+                session_dir,
+                read_cache_budget_bytes,
+            )?;
+            *self.read_cache.lock().unwrap() = Some(std::sync::Arc::new(rc));
+        }
         Ok(())
     }
 
@@ -362,7 +387,20 @@ impl VirtualFs {
         let body = match body {
             Some(b) => b,
             None => {
-                let decoded = self.decompress_entry(entry_idx)?;
+                // Phase-3.3b: check the disk-backed cache before
+                // paying for a full decompress. On hit we warm the
+                // RAM LRU; on miss we decompress and write both.
+                let disk = self.read_cache();
+                let decoded: Vec<u8> = match disk.as_ref().and_then(|c| c.get(ino)) {
+                    Some(b) => b,
+                    None => {
+                        let b = self.decompress_entry(entry_idx)?;
+                        if let Some(c) = disk.as_ref() {
+                            c.put(ino, &b);
+                        }
+                        b
+                    }
+                };
                 let arc = Arc::new(decoded);
                 {
                     let mut cache = self.cache.lock().unwrap();
@@ -570,10 +608,15 @@ impl VirtualFs {
         // either we added a tombstone or we dropped an in-memory
         // dirty-only body. Both demand a re-flush on next checkpoint.
         st.dirty_since_last_commit.insert(ino);
-        // Invalidate the LRU for this inode.
+        // Invalidate the RAM LRU + the disk-backed cache for this
+        // inode. Without the latter, a replay-after-crash could
+        // serve the pre-unlink body from disk.
         {
             let mut cache = self.cache.lock().unwrap();
             cache.invalidate(ino);
+        }
+        if let Some(rc) = self.read_cache() {
+            rc.invalidate(ino);
         }
         drop(st);
         if let Some(journal) = self.journal() {
@@ -924,6 +967,12 @@ impl VirtualFs {
         st.dirty.insert(ino, body);
         st.tombstones.insert(original_path);
         st.dirty_since_last_commit.insert(ino);
+        // Future reads of this ino come from `state.dirty` (the
+        // read fast-path above the cache), so the on-disk cached
+        // copy is now stale. Invalidate.
+        if let Some(rc) = self.read_cache() {
+            rc.invalidate(ino);
+        }
         if let Some(Node::File { source, .. }) = st.nodes.get_mut((ino - 1) as usize) {
             *source = FileSource::Dirty;
         }

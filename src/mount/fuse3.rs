@@ -86,7 +86,8 @@ pub fn mount(opts: MountOptions) -> Result<()> {
     // commit; after a crash it stays on disk for the replay path.
     if writable && !opts.no_journal {
         let session_dir = super::journal::default_session_dir(&archive_path);
-        vfs.enable_persistence(&session_dir, &archive_path)
+        let read_cache_budget = opts.read_cache_mb.saturating_mul(1024 * 1024);
+        vfs.enable_persistence(&session_dir, &archive_path, read_cache_budget)
             .with_context(|| {
                 format!(
                     "open write-journal at {} — pass --no-journal to mount without one",

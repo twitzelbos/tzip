@@ -104,11 +104,9 @@ replay itself gets interrupted.
   but the brief snapshot step still blocks FUSE ops for the duration
   of a `HashSet::drain` + dirty-body clone. A 1 GiB dirty set with
   thousands of entries can pause ~100 ms.
-- **Default read-cache is OFF.** `--read-cache-mb 0` by default while
-  the disk-backed cache's write-path interaction gets diagnosed on
-  Linux CI ([#150](https://github.com/twitzelbos/tzip/issues/150)).
-  Opt in with `--read-cache-mb 1024` if your working set is larger
-  than `--cache-mb` (default 256).
+- **Disk-backed read cache is ON by default** (`--read-cache-mb 1024`).
+  Repeat reads on large archives skip decompression without thrashing
+  the `--cache-mb` RAM LRU. Set to `0` if you want RAM-only reads.
 
 ## Features at work
 

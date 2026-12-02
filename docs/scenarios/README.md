@@ -14,6 +14,7 @@ today — and in published cloud pricing / disk-level numbers.
 - [The archive IS the database: six Elastic-replacement scenarios](elastic-replacement.md) (Phases 1–7 + 5b)
 - [Writable mounts: editing an archive over a long session](writable-mount-crash-safe.md) (Phase-3 crash safety)
 - [Resuming an interrupted `tzip u s3://` over a flaky network](s3-resume-flaky-upload.md) (`--resume-upload-id` + `--verify-resume`)
+- [Editing an S3-hosted archive like a local filesystem](s3-writable-mount.md) (`tzip mount s3:// --write`)
 
 Each story covers:
 - What the pain looks like without tzip (specific syscalls / API calls /

@@ -1071,7 +1071,7 @@ tzip mount https://example.com/release.zip /tmp/mnt &
 | `-p, --password <PW>` | | AES password for encrypted entries. `--password-file` reads from file. |
 | `--no-journal` | off | **Writable Linux mounts only.** Disable the on-disk write-journal that `--write` normally auto-attaches. Opting out gives up Phase-2 crash recovery — a mount that dies before unmount loses its pending edits. |
 | `--checkpoint-every <SEC>` | 300 | **Writable Linux mounts only.** Periodic-checkpoint interval in seconds. A background thread auto-commits pending edits every N seconds and rotates the write-journal, so a crash replays at most `N` seconds of work instead of everything since mount. `0` disables (unmount-only commit); values below 10 clamp up to 10. |
-| `--read-cache-mb <MIB>` | 0 | **Writable Linux mounts only.** Size budget for the disk-backed read cache under the session dir. `0` (default) keeps reads RAM-only. See [#150](https://github.com/twitzelbos/tzip/issues/150) — opt-in while the write-path interaction is being diagnosed on Linux CI. |
+| `--read-cache-mb <MIB>` | 1024 | **Writable Linux mounts only.** Size budget for the disk-backed read cache under the session dir — decompressed entry bodies land on disk alongside the journal so repeat reads on large archives skip decompression without thrashing the `--cache-mb` RAM LRU. `0` disables (RAM-only reads). GCs with the session dir on clean unmount. |
 | `--replay-journal <DIR>` | | **Recovery mode.** Doesn't mount — reads the write-journal at `<DIR>` and reapplies the recorded mutations against the archive, committing via `tzip u --atomic`. The archive path is read from the journal header; override with `--archive` on the positional slot if you've moved the file. Session dir is deleted on successful commit. |
 
 ### Semantics
@@ -1111,12 +1111,15 @@ Semantics (same on both platforms):
   only — macOS FSKit stays RAM-only for now). The on-disk archive
   is untouched until commit.
 - **Commit happens on unmount AND periodically.** When the session
-  ends, the dirty set is replayed through `tzip u --atomic`: a new
-  archive builds in a tempfile, then renames over the original.
-  Partial commits can't happen. On Linux, a background checkpoint
-  thread also auto-commits every 5 minutes by default (configurable
-  via `--checkpoint-every`), so a long-running mount flushes
-  continuously instead of batching everything to unmount.
+  ends, the dirty set is replayed through `tzip u` with the backend
+  that matches the archive URL: for a local file, atomic rebuild +
+  rename (`--atomic`); for `s3://bucket/key.zip`, multipart upload +
+  `CompleteMultipartUpload` with `If-Match` CAS for an atomic
+  server-side swap. Partial commits can't happen either way. On
+  Linux, a background checkpoint thread also auto-commits every 5
+  minutes by default (configurable via `--checkpoint-every`), so a
+  long-running mount flushes continuously instead of batching
+  everything to unmount.
 - **A crash before unmount is recoverable.** The journal's session
   dir survives the crash (its `.committed` sentinel wasn't set). Run
   `tzip mount --replay-journal <session-dir>` to reapply the recorded
@@ -1134,10 +1137,13 @@ Semantics (same on both platforms):
   for this but tzip ignores them for now), symbolic links, hard
   links. `chown` is accepted silently so `cp -p` doesn't error,
   but the ownership change doesn't persist.
-- **Local archives only.** `--write` on an `http://`, `https://`,
-  or `s3://` archive is ignored and the mount stays read-only
-  (noted in the mount-startup banner — FSKit also fails loudly at
-  `loadResource` if someone bypasses the CLI check).
+- **Writable targets:** local files, and `s3://bucket/key.zip` on
+  Linux FUSE3 (commit routes through the S3 writer's multipart
+  upload + `If-Match` CAS — the live object is swapped atomically
+  server-side). `http(s)://` targets stay read-only because there's
+  no HTTP write wire protocol yet (`tzip serve` + a follow-up
+  design discussion will revisit). The downgrade is noted on
+  stderr at mount startup.
 
 ### Platform support
 

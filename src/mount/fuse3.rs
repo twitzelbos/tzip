@@ -378,13 +378,27 @@ impl Filesystem for TzipFs {
         _flags: i32,
         reply: ReplyCreate,
     ) {
+        // Mirror open()'s FOPEN_DIRECT_IO return on the writable
+        // path. Without this, the kernel buffers writes to a freshly-
+        // CREATED file in its page cache — a subsequent SIGTERM /
+        // unmount before cache flush loses the write and the commit
+        // sees an empty dirty set. Observed on ubuntu CI as
+        // `mount_write_creates_new_file_committed_on_unmount` →
+        // "committed 0 new/changed entries". #149 fixed the same
+        // class of bug for the open() path but missed this one.
+        const FOPEN_DIRECT_IO: u32 = 1 << 0;
+        let open_flags = if self.vfs.is_writable() {
+            FOPEN_DIRECT_IO
+        } else {
+            0
+        };
         match self.vfs.create(parent, name.as_bytes()) {
             Ok(attr) => reply.created(
                 &TTL,
                 &to_file_attr(attr, self.vfs.is_writable()),
                 0,
                 0,
-                0,
+                open_flags,
             ),
             Err(e) => {
                 let msg = format!("{}", e);

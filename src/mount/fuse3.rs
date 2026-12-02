@@ -315,8 +315,32 @@ impl Filesystem for TzipFs {
     }
 
     fn open(&mut self, _req: &Request, ino: u64, _flags: i32, reply: fuser::ReplyOpen) {
+        // Writable mounts: return FOPEN_DIRECT_IO so the kernel
+        // doesn't buffer reads/writes in its page cache. Without
+        // this, a `fs::write` followed immediately by `fs::read`
+        // may be served entirely from the kernel cache — tzip's
+        // VFS never sees the write, and the eventual unmount
+        // commit flushes nothing. Observed on ubuntu CI as
+        // `mount_write_overwrites_existing_entry` → "0
+        // new/changed entries, 1 deletions" with the archive
+        // still carrying the pre-write body.
+        //
+        // Direct I/O means every read/write syscall round-trips
+        // to tzip. Performance cost on cache-friendly workloads
+        // is real but modest, and correctness beats throughput
+        // for a mount that's supposed to commit on unmount.
+        //
+        // Read-only mounts keep the default cache-friendly flags
+        // — there are no writes to lose, and cache invalidation
+        // is uninteresting.
+        const FOPEN_DIRECT_IO: u32 = 1 << 0;
+        let open_flags = if self.vfs.is_writable() {
+            FOPEN_DIRECT_IO
+        } else {
+            0
+        };
         match self.vfs.getattr(ino) {
-            Some(a) if a.kind == NodeKind::File => reply.opened(0, 0),
+            Some(a) if a.kind == NodeKind::File => reply.opened(0, open_flags),
             Some(_) => reply.error(libc::EISDIR),
             None => reply.error(libc::ENOENT),
         }

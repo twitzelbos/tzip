@@ -1174,8 +1174,17 @@ impl VirtualFs {
         // function's call site via `with_empty_archive_prefix`.
         let opts =
             self.commit_options(&archive_path, staging.path(), tombstones)?;
+        // Dispatch to the backend that matches the archive URL:
+        //   * `s3://bucket/key.zip` → multipart-upload commit via
+        //     the S3 writer (`CompleteMultipartUpload` + If-Match
+        //     CAS gives atomic server-side swap).
+        //   * existing local file → `run_update` (truncate-append or
+        //     rebuild-and-atomic-rename).
+        //   * otherwise → `pipeline::run` (create).
         let run_result = crate::walker::with_empty_archive_prefix(|| {
-            if opts.update && opts.archive.exists() {
+            if opts.update && crate::update_s3::is_s3_archive(&opts.archive) {
+                crate::update_s3::run_update_s3(opts)
+            } else if opts.update && opts.archive.exists() {
                 crate::update::run_update(opts)
             } else {
                 crate::pipeline::run(opts)
@@ -1257,7 +1266,14 @@ impl VirtualFs {
             delete,
             resume_upload_id: None,
             verify_resume: false,
-            atomic: true,
+            // Atomic commit semantics:
+            //   * local path  — `--atomic` tells `run_update` to
+            //     rebuild + rename (never truncate-in-place).
+            //   * s3://       — `run_update_s3` rejects the flag
+            //     because `CompleteMultipartUpload` provides CAS
+            //     atomicity server-side; forwarding it would be a
+            //     CLI-validation error.
+            atomic: !crate::update_s3::is_s3_archive(archive),
             write_md5: false,
             write_sha256: false,
             index_names: false,

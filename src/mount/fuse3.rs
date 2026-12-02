@@ -35,26 +35,33 @@ pub fn mount(opts: MountOptions) -> Result<()> {
     let archive = reader::open_archive(&opts.archive_spec)
         .with_context(|| format!("open archive {}", opts.archive_spec))?;
 
-    // Writable is a local-only capability: we need to be able to call
-    // `pipeline::run` with atomic rename against a real filesystem
-    // path. HTTP / S3 archives stay read-only even if --write is set.
-    let is_remote = opts.archive_spec.starts_with("http://")
-        || opts.archive_spec.starts_with("https://")
-        || opts.archive_spec.starts_with("s3://");
-    let writable = opts.write && !is_remote;
-    if opts.write && is_remote && !opts.quiet {
+    // Writable targets:
+    //   * local filesystem path — pipeline::run atomic-rename commit.
+    //   * `s3://bucket/key` — multipart-upload + If-Match CAS commit,
+    //     via `update::run_update_s3`. The S3 writer already handles
+    //     atomic semantics server-side (`CompleteMultipartUpload`).
+    // Not supported for writes:
+    //   * `http://` / `https://` — no HTTP write wire protocol yet.
+    let is_s3 = opts.archive_spec.starts_with("s3://");
+    let is_http = opts.archive_spec.starts_with("http://")
+        || opts.archive_spec.starts_with("https://");
+    let writable = opts.write && (!is_http);
+    if opts.write && is_http && !opts.quiet {
         eprintln!(
-            "tzip mount: --write ignored for remote archive; mount is read-only"
+            "tzip mount: --write ignored for http(s) archive; mount is read-only \
+             (no HTTP write wire protocol yet; s3:// is supported)"
         );
     }
 
-    // Canonicalize so the commit path still resolves correctly after
-    // commit() chdirs into its staging tempdir. A relative archive
-    // path (e.g. `tzip mount out.zip --write`) would otherwise look
-    // for the file relative to the staging tempdir on commit.
-    let archive_path = if writable {
+    // Archive path we carry through to commit. For a local writable
+    // mount we canonicalize so the commit path still resolves after
+    // commit() chdirs into its staging tempdir. For s3:// we keep
+    // the URL verbatim — `update::run_update_s3` parses it back.
+    let archive_path = if writable && !is_s3 {
         std::fs::canonicalize(&opts.archive_spec)
             .with_context(|| format!("canonicalize archive path {}", opts.archive_spec))?
+    } else if writable && is_s3 {
+        PathBuf::from(&opts.archive_spec)
     } else {
         PathBuf::new()
     };

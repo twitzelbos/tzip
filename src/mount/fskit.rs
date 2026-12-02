@@ -52,16 +52,20 @@ pub fn mount(opts: MountOptions) -> Result<()> {
     }
     // Writable FSKit mount: the Swift extension picks this up in
     // `parseMountOptions` and dispatches to `tzip_open_volume_rw`.
-    // Remote archives are rejected on the Rust side (commit needs an
-    // atomic rename on a real filesystem path).
+    // Supported write targets:
+    //   * local filesystem path — pipeline::run atomic-rename commit.
+    //   * `s3://bucket/key` — multipart-upload + If-Match CAS commit
+    //     via `update::run_update_s3`.
+    // Not supported for writes:
+    //   * `http://` / `https://` — no HTTP write wire protocol yet.
     if opts.write {
-        let is_remote = opts.archive_spec.starts_with("http://")
-            || opts.archive_spec.starts_with("https://")
-            || opts.archive_spec.starts_with("s3://");
-        if is_remote {
+        let is_http = opts.archive_spec.starts_with("http://")
+            || opts.archive_spec.starts_with("https://");
+        if is_http {
             if !opts.quiet {
                 eprintln!(
-                    "tzip mount: --write ignored for remote archive; mount is read-only"
+                    "tzip mount: --write ignored for http(s) archive; mount is read-only \
+                     (no HTTP write wire protocol yet; s3:// is supported)"
                 );
             }
         } else {

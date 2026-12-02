@@ -113,7 +113,11 @@ pub fn replay_session(
         ),
     };
 
-    if !archive_path.is_file() {
+    let archive_spec = archive_path.to_string_lossy().into_owned();
+    let is_remote = archive_spec.starts_with("s3://")
+        || archive_spec.starts_with("http://")
+        || archive_spec.starts_with("https://");
+    if !is_remote && !archive_path.is_file() {
         anyhow::bail!(
             "archive {} doesn't exist or isn't a regular file — can't replay \
              against a missing target.",
@@ -121,10 +125,21 @@ pub fn replay_session(
         );
     }
 
-    // Open writable; replay IS a write session.
-    let archive = Archive::open(&archive_path).with_context(|| {
-        format!("open archive at {} for replay", archive_path.display())
-    })?;
+    // Open writable; replay IS a write session. Route through the
+    // reader module's scheme dispatcher so s3:// archives work too —
+    // Phase-3 enabled S3-backed writable mounts, so their journals
+    // may now name s3://bucket/key.zip as the recovery target.
+    let archive = if is_remote {
+        crate::reader::open_archive(&archive_spec)
+            .with_context(|| {
+                format!("open archive at {} for replay", archive_spec)
+            })?
+            .into_archive()
+    } else {
+        Archive::open(&archive_path).with_context(|| {
+            format!("open archive at {} for replay", archive_path.display())
+        })?
+    };
     let vfs = VirtualFs::new_full(
         archive,
         password,

@@ -53,7 +53,7 @@ pub struct ReaderOptions {
 /// Dispatches on scheme: `s3://…` → `S3Source`, `http(s)://…` → `HttpSource`,
 /// anything else → local file path. Called by every reader subcommand so
 /// local and remote behave identically downstream of this seam.
-pub(crate) fn open_archive(spec: &str) -> Result<OpenedArchive> {
+pub fn open_archive(spec: &str) -> Result<OpenedArchive> {
     open_archive_with_cache(spec, None)
 }
 
@@ -126,18 +126,17 @@ pub(crate) fn open_archive_with_cache(
 /// `hint_from_archive` reads it; nothing in `src/zip/zipreader.rs`
 /// cares. Deref<Target = Archive> so every existing call site
 /// that took an `Archive` keeps working through auto-deref.
-pub(crate) struct OpenedArchive {
+pub struct OpenedArchive {
     arch: Archive,
     pub(crate) remote_fingerprint: Option<String>,
 }
 
 impl OpenedArchive {
     /// Consume the wrapper, returning the underlying `Archive`.
-    /// Used by mount (FUSE3 on Linux, FSKit on macOS); dead
-    /// on platforms / feature-combos that compile neither mount
-    /// backend.
-    #[allow(dead_code)]
-    pub(crate) fn into_archive(self) -> Archive {
+    /// Used by mount (FUSE3 on Linux, FSKit on macOS) and by
+    /// integration tests that want a plain `Archive` without the
+    /// reader-side ETag plumbing.
+    pub fn into_archive(self) -> Archive {
         self.arch
     }
 }

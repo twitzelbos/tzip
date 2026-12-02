@@ -1013,24 +1013,30 @@ impl VirtualFs {
     /// and rotate the attached journal so a crash between checkpoints
     /// only has to replay the ops that landed AFTER the last one.
     ///
-    /// Holds the VFS write lock for the entire commit duration — all
-    /// other mutations block while the archive is being rewritten
-    /// (typically a few seconds). Phase 3.3 will refine this to a
-    /// snapshot-then-release pattern; v1 just stalls.
+    /// Phase-3.4 snapshot-then-release locking: holds the VFS write
+    /// lock only across a brief Phase-1 (snapshot + journal rotation),
+    /// then releases before the archive rewrite in Phase 2. FUSE
+    /// reads / writes / unlinks continue to run during the commit.
+    /// A write that lands mid-commit goes into the newly-rotated
+    /// journal and into `state.dirty` with its ino in a freshly-
+    /// empty `dirty_since_last_commit` — picked up by the NEXT
+    /// checkpoint, not retroactively folded into this one.
     ///
-    /// Phase-3.2: only re-emits inodes present in
-    /// `state.dirty_since_last_commit`. An idle checkpoint (no
-    /// writes since the last one) is a true no-op even though
-    /// `state.dirty` still holds every body as the in-RAM
-    /// authoritative view. Writes insert into the tracking set;
-    /// this method drains it on commit success.
+    /// Phase-3.2 filter is preserved: only re-emits inodes present
+    /// in the drained snapshot, so idle checkpoints are no-ops.
     ///
     /// Does NOT clear `state.dirty`: a write-promoted node has
     /// `source == FileSource::Dirty` and the body lives in
-    /// `state.dirty`; clearing would strand that node (no
-    /// `cow_to_dirty` re-fetch path on a post-checkpoint write
-    /// would find any body to mutate). Tombstones ARE cleared —
-    /// the archive update processed them.
+    /// `state.dirty`; clearing would strand that node. Tombstones
+    /// ARE drained in Phase 1 (archive update will process them).
+    ///
+    /// On commit-internal failure: the drained tracking state is
+    /// re-inserted under a fresh write lock so a subsequent
+    /// checkpoint retries the same work. The journal rotation
+    /// stays — the new journal is already receiving new ops. The
+    /// old journal's session dir doesn't GC because
+    /// `mark_committed` was never called on it; the Phase-2
+    /// replayer can recover from it after a crash.
     ///
     /// No-op on a read-only mount, on a writable mount with no
     /// pending changes, or when no journal was attached (nothing to
@@ -1039,43 +1045,71 @@ impl VirtualFs {
         if !self.writable {
             return Ok(CommitSummary::default());
         }
-        let mut st = self.state.write().unwrap();
-        // Phase 3.2: filter by dirty_since_last_commit so an idle
-        // checkpoint is a true no-op.
-        let specs = build_dirty_specs(&st, Some(&st.dirty_since_last_commit));
-        let tombstones: Vec<String> = st.tombstones.iter().cloned().collect();
-        if specs.is_empty() && tombstones.is_empty() {
-            return Ok(CommitSummary::default());
-        }
-        let old_journal = self.journal();
 
-        let summary =
-            self.commit_internal(specs, tombstones, old_journal.clone())?;
+        // ── Phase 1: brief write lock. Snapshot + drain tracking
+        // state + rotate journal. Release before any disk I/O.
+        let (specs, snapshot_dirty, snapshot_tombstones, old_journal) = {
+            let mut st = self.state.write().unwrap();
+            if st.dirty_since_last_commit.is_empty()
+                && st.tombstones.is_empty()
+            {
+                return Ok(CommitSummary::default());
+            }
+            // Drain the tracking sets into locals. New writes that
+            // land after this point insert into the now-empty sets
+            // and will be caught by the NEXT checkpoint.
+            let snapshot_dirty: HashSet<Inode> =
+                std::mem::take(&mut st.dirty_since_last_commit);
+            let snapshot_tombs: Vec<String> =
+                st.tombstones.drain().collect();
+            // Build specs by cloning bodies from `state.dirty` under
+            // the lock. New writes to the same ino during Phase 2
+            // can't change what we commit — we hold a cloned copy.
+            let specs = build_dirty_specs(&st, Some(&snapshot_dirty));
+            // Rotate the journal under the same write lock so any
+            // FUSE op waiting on the lock lands in the NEW journal,
+            // not the one we're about to mark committed.
+            let old_journal = self.journal();
+            if old_journal.is_some() {
+                let session_dir =
+                    crate::mount::journal::default_session_dir(
+                        &self.archive_path,
+                    );
+                let new_journal = crate::mount::journal::Journal::open(
+                    &session_dir,
+                    Some(&self.archive_path),
+                )
+                .context("open fresh journal after checkpoint")?;
+                *self.journal.lock().unwrap() =
+                    Some(std::sync::Arc::new(new_journal));
+            }
+            (specs, snapshot_dirty, snapshot_tombs, old_journal)
+        };
 
-        // Clear tombstones (archive update processed them) and
-        // drain the "dirty since last commit" tracking set. Keep
-        // dirty bodies in RAM — they stay authoritative for reads
-        // and feed the next checkpoint's build_dirty_specs filter.
-        st.tombstones.clear();
-        st.dirty_since_last_commit.clear();
-        // Rotate journal BEFORE releasing state lock so any waiting
-        // writes land in the new journal, not the just-committed one.
-        if old_journal.is_some() {
-            let session_dir =
-                crate::mount::journal::default_session_dir(&self.archive_path);
-            let new_journal = crate::mount::journal::Journal::open(
-                &session_dir,
-                Some(&self.archive_path),
-            )
-            .context("open fresh journal after checkpoint")?;
-            *self.journal.lock().unwrap() =
-                Some(std::sync::Arc::new(new_journal));
-            // old_journal Arc goes out of scope at return. Its
-            // `.committed` sentinel was set by commit_internal, so
-            // Drop GCs the session dir.
+        // ── Phase 2: no locks held. Archive rewrite runs free;
+        // FUSE ops land in the new journal + fresh tracking set.
+        let result = self.commit_internal(
+            specs,
+            snapshot_tombstones.clone(),
+            old_journal,
+        );
+
+        // ── Phase 3: on success, nothing to do — the snapshot
+        // tracking state was already drained in Phase 1. On
+        // failure, re-insert it so the next checkpoint retries.
+        match result {
+            Ok(summary) => Ok(summary),
+            Err(e) => {
+                let mut st = self.state.write().unwrap();
+                for ino in snapshot_dirty {
+                    st.dirty_since_last_commit.insert(ino);
+                }
+                for t in snapshot_tombstones {
+                    st.tombstones.insert(t);
+                }
+                Err(e)
+            }
         }
-        drop(st);
-        Ok(summary)
     }
 
     /// Core commit path shared by [`commit`](Self::commit) and

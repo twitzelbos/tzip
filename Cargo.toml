@@ -292,6 +292,9 @@ path = "tests/remote/reader_s3.rs"
 [[test]]
 name = "writer_s3"
 path = "tests/remote/writer_s3.rs"
+[[test]]
+name = "mount_s3_rw"
+path = "tests/remote/mount_s3_rw.rs"
 
 [[test]]
 name = "linux_extent"

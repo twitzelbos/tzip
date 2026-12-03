@@ -304,3 +304,142 @@ fn serve_rejects_remote_and_missing_archives() {
         assert!(!out.status.success(), "serve {spec} should fail");
     }
 }
+
+// ── S3-subset PutObject tests (#160 Phase 1) ─────────────────────────────
+
+/// Build a trivially different replacement archive at `path`.
+/// Returns the raw bytes.
+fn make_replacement_archive(tmp: &Path, entry_name: &str, body: &[u8]) -> Vec<u8> {
+    let src = tmp.join("src_for_put");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join(entry_name), body).unwrap();
+    tzip(
+        tmp,
+        &["create", "put_replacement.zip", "src_for_put", "-q"],
+    );
+    let bytes = fs::read(tmp.join("put_replacement.zip")).unwrap();
+    // Clean up intermediate so other steps don't trip over it.
+    let _ = fs::remove_dir_all(&src);
+    let _ = fs::remove_file(tmp.join("put_replacement.zip"));
+    bytes
+}
+
+#[test]
+fn serve_s3_subset_put_replaces_archive_with_if_match() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let server = Server::start(&archive, &["--serve-protocol", "s3-subset"]);
+
+    // Capture the current ETag.
+    let (status, resp) =
+        fetch(agent().head(&format!("{}/out.zip", server.root())));
+    assert_eq!(status, 200);
+    let etag = resp.header("etag").unwrap().to_string();
+
+    // Build a replacement archive on disk.
+    let new_bytes =
+        make_replacement_archive(tmp.path(), "replaced.txt", b"PUT-replaced\n");
+
+    // PUT it with If-Match: <etag>.
+    let put_url = format!("{}/out.zip", server.root());
+    let resp = agent()
+        .put(&put_url)
+        .set("If-Match", &etag)
+        .send_bytes(&new_bytes)
+        .expect("PUT should succeed");
+    assert_eq!(resp.status(), 200);
+    let new_etag = resp.header("etag").unwrap().to_string();
+    assert_ne!(new_etag, etag, "ETag must change on replace");
+
+    // GET the archive — must match the just-PUT bytes.
+    let (status, resp) =
+        fetch(agent().get(&format!("{}/out.zip", server.root())));
+    assert_eq!(status, 200);
+    let got = body(resp);
+    assert_eq!(&got, &new_bytes, "GET after PUT must return PUT bytes");
+}
+
+#[test]
+fn serve_s3_subset_put_rejects_wrong_if_match() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let server = Server::start(&archive, &["--serve-protocol", "s3-subset"]);
+    let new_bytes =
+        make_replacement_archive(tmp.path(), "replaced.txt", b"nope\n");
+    let orig_bytes = fs::read(&archive).unwrap();
+
+    let put_url = format!("{}/out.zip", server.root());
+    let err = agent()
+        .put(&put_url)
+        .set("If-Match", "\"garbage-etag\"")
+        .send_bytes(&new_bytes)
+        .expect_err("412 If-Match mismatch must fail");
+    match err {
+        ureq::Error::Status(code, _) => assert_eq!(code, 412),
+        other => panic!("unexpected error: {other}"),
+    }
+
+    let after_bytes = fs::read(&archive).unwrap();
+    assert_eq!(
+        after_bytes, orig_bytes,
+        "412 If-Match rejection must not touch the archive"
+    );
+}
+
+#[test]
+fn serve_s3_subset_put_rejects_non_zip_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let server = Server::start(&archive, &["--serve-protocol", "s3-subset"]);
+    let orig_bytes = fs::read(&archive).unwrap();
+
+    // Garbage body.
+    let put_url = format!("{}/out.zip", server.root());
+    let _ = agent()
+        .put(&put_url)
+        .send_bytes(b"this is not a ZIP archive at all");
+
+    // Archive bytes untouched regardless of status code — the
+    // validate step runs BEFORE the atomic rename.
+    let after_bytes = fs::read(&archive).unwrap();
+    assert_eq!(
+        after_bytes, orig_bytes,
+        "non-ZIP body must not replace the archive"
+    );
+}
+
+#[test]
+fn serve_s3_subset_put_rejected_when_read_only_overrides() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let server = Server::start(
+        &archive,
+        &["--serve-protocol", "s3-subset", "--read-only"],
+    );
+    let new_bytes = make_replacement_archive(tmp.path(), "r.txt", b"x\n");
+    let orig_bytes = fs::read(&archive).unwrap();
+
+    let put_url = format!("{}/out.zip", server.root());
+    // `--read-only` makes the server fall through to the default
+    // 405 for PUT.
+    let err = agent().put(&put_url).send_bytes(&new_bytes).unwrap_err();
+    match err {
+        ureq::Error::Status(code, _) => assert_eq!(code, 405),
+        other => panic!("unexpected error: {other}"),
+    }
+
+    let after = fs::read(&archive).unwrap();
+    assert_eq!(after, orig_bytes);
+}

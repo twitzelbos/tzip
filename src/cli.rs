@@ -543,11 +543,40 @@ pub struct ServeArgs {
     /// Log every request to stderr.
     #[arg(short = 'v', long)]
     pub verbose: bool,
+
+    /// Accept writes through the named HTTP wire protocol. Repeatable
+    /// — enabling several makes the server accept mutations via any
+    /// of them (operators pick based on which clients they expect).
+    ///
+    /// Current protocols:
+    ///
+    ///   * `s3-subset` — minimum S3 REST verbs for an atomic
+    ///     archive replace (`PutObject` + `If-Match`). Phase 2 will
+    ///     extend this with multipart-upload verbs so large archives
+    ///     can be edited efficiently.
+    ///
+    /// When no `--serve-protocol` is given, the server stays
+    /// strictly read-only (today's #159 behaviour). Enabling any
+    /// protocol turns on BOTH reads and writes through it; pair with
+    /// `--read-only` to force a protocol into RO mode.
+    #[arg(long, value_name = "NAME")]
+    pub serve_protocol: Vec<String>,
+
+    /// Force every enabled `--serve-protocol` into read-only mode.
+    /// Useful when a protocol is enabled for its reads but writes
+    /// should be rejected (e.g. staging environments, demos).
+    #[arg(long)]
+    pub read_only: bool,
 }
 
 impl ServeArgs {
     pub fn into_options(self) -> Result<crate::serve::ServeOptions> {
         let password = resolve_password(self.password.as_deref(), self.password_file.as_deref())?;
+        let serve_protocols: Result<Vec<_>> = self
+            .serve_protocol
+            .iter()
+            .map(|n| crate::serve::ServeProtocol::parse(n))
+            .collect();
         Ok(crate::serve::ServeOptions {
             archive: self.archive,
             listen: self.listen,
@@ -555,6 +584,8 @@ impl ServeArgs {
             threads: self.threads,
             quiet: self.quiet,
             verbose: self.verbose,
+            serve_protocols: serve_protocols?,
+            read_only: self.read_only,
         })
     }
 }

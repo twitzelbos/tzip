@@ -560,3 +560,312 @@ fn serve_both_protocols_serve_reads_and_writes() {
         .expect("stacked PUT must succeed");
     assert_eq!(resp.status(), 200);
 }
+
+// ── S3-subset multipart upload tests (#160 Phase 2) ──────────────────────
+
+/// Pull a `<Tag>text</Tag>` out of an S3 XML response body. A
+/// deliberately minimal parser — enough to grab the one field
+/// each test cares about.
+fn xml_value(body: &str, tag: &str) -> String {
+    let open = format!("<{}>", tag);
+    let close = format!("</{}>", tag);
+    let start = body.find(&open).expect("open tag") + open.len();
+    let end = body[start..].find(&close).expect("close tag") + start;
+    body[start..end].to_string()
+}
+
+fn create_mpu(server_url: &str, archive_basename: &str) -> String {
+    let url = format!(
+        "{}/{}?uploads",
+        server_url.trim_end_matches('/'),
+        archive_basename,
+    );
+    let resp = agent()
+        .post(&url)
+        .send_bytes(&[])
+        .expect("CreateMultipartUpload must succeed");
+    assert_eq!(resp.status(), 200);
+    let body = {
+        let mut v = String::new();
+        resp.into_reader().read_to_string(&mut v).unwrap();
+        v
+    };
+    xml_value(&body, "UploadId")
+}
+
+#[test]
+fn serve_s3_subset_mpu_create_upload_list_complete() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(&archive, &["--serve-protocol", "s3-subset"]);
+    let base = format!("{}/out.zip", srv.root());
+
+    let upload_id = create_mpu(srv.root(), "out.zip");
+    assert!(!upload_id.is_empty());
+
+    // ListParts on an empty upload returns zero <Part> entries.
+    let list_url = format!("{}?uploadId={}", base, upload_id);
+    let resp = agent().get(&list_url).call().expect("ListParts");
+    assert_eq!(resp.status(), 200);
+    let listed = {
+        let mut v = String::new();
+        resp.into_reader().read_to_string(&mut v).unwrap();
+        v
+    };
+    assert!(
+        !listed.contains("<Part>"),
+        "fresh upload must have no parts, got: {listed}"
+    );
+
+    // Build a replacement archive we'll upload in two parts.
+    let new_bytes = make_replacement_archive(tmp.path(), "mpu.txt", b"from-mpu\n");
+    assert!(new_bytes.len() > 10, "test archive too small to split");
+    let split = new_bytes.len() / 2;
+    let (p1, p2) = new_bytes.split_at(split);
+
+    // UploadPart 1.
+    let p1_url = format!("{}?partNumber=1&uploadId={}", base, upload_id);
+    let r1 = agent()
+        .put(&p1_url)
+        .send_bytes(p1)
+        .expect("UploadPart 1 must succeed");
+    assert_eq!(r1.status(), 200);
+    let etag1 = r1.header("etag").unwrap().to_string();
+
+    // UploadPart 2.
+    let p2_url = format!("{}?partNumber=2&uploadId={}", base, upload_id);
+    let r2 = agent()
+        .put(&p2_url)
+        .send_bytes(p2)
+        .expect("UploadPart 2 must succeed");
+    assert_eq!(r2.status(), 200);
+    let etag2 = r2.header("etag").unwrap().to_string();
+
+    // ListParts now returns both.
+    let resp = agent().get(&list_url).call().expect("ListParts");
+    let listed = {
+        let mut v = String::new();
+        resp.into_reader().read_to_string(&mut v).unwrap();
+        v
+    };
+    assert!(listed.contains("<PartNumber>1</PartNumber>"), "list body: {listed}");
+    assert!(listed.contains("<PartNumber>2</PartNumber>"), "list body: {listed}");
+
+    // Complete in order. Body uses the quoted ETag form S3 expects.
+    let complete_body = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <CompleteMultipartUpload>\
+         <Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part>\
+         <Part><PartNumber>2</PartNumber><ETag>{}</ETag></Part>\
+         </CompleteMultipartUpload>",
+        etag1, etag2,
+    );
+    let complete_url = format!("{}?uploadId={}", base, upload_id);
+    let resp = agent()
+        .post(&complete_url)
+        .set("Content-Type", "application/xml")
+        .send_bytes(complete_body.as_bytes())
+        .expect("CompleteMultipartUpload must succeed");
+    assert_eq!(resp.status(), 200);
+
+    // Archive on disk must now equal our composed bytes.
+    let after = fs::read(&archive).unwrap();
+    assert_eq!(after, new_bytes, "archive must equal concatenated parts");
+}
+
+#[test]
+fn serve_s3_subset_mpu_abort_removes_upload() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+    let srv = Server::start(&archive, &["--serve-protocol", "s3-subset"]);
+    let base = format!("{}/out.zip", srv.root());
+
+    let upload_id = create_mpu(srv.root(), "out.zip");
+    let orig = fs::read(&archive).unwrap();
+
+    // Upload one part.
+    let p1_url = format!("{}?partNumber=1&uploadId={}", base, upload_id);
+    let _ = agent()
+        .put(&p1_url)
+        .send_bytes(b"ignored\n")
+        .expect("UploadPart");
+
+    // Abort returns 204.
+    let abort_url = format!("{}?uploadId={}", base, upload_id);
+    let resp = agent()
+        .delete(&abort_url)
+        .call()
+        .expect("AbortMultipartUpload");
+    assert_eq!(resp.status(), 204);
+
+    // ListParts on a now-aborted upload is a 404.
+    let list_url = abort_url.clone();
+    let err = agent()
+        .get(&list_url)
+        .call()
+        .expect_err("ListParts on aborted upload must 404");
+    match err {
+        ureq::Error::Status(code, _) => assert_eq!(code, 404),
+        other => panic!("unexpected error: {other}"),
+    }
+
+    // Archive untouched.
+    let after = fs::read(&archive).unwrap();
+    assert_eq!(after, orig, "Abort must not touch the archive");
+}
+
+#[test]
+fn serve_s3_subset_mpu_upload_part_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+    let orig = fs::read(&archive).unwrap();
+
+    let srv = Server::start(&archive, &["--serve-protocol", "s3-subset"]);
+    let base = format!("{}/out.zip", srv.root());
+
+    let upload_id = create_mpu(srv.root(), "out.zip");
+
+    // UploadPartCopy of the WHOLE current archive as part 1 →
+    // after Complete, archive bytes must equal themselves.
+    let end = (orig.len() - 1) as u64;
+    let copy_url = format!("{}?partNumber=1&uploadId={}", base, upload_id);
+    let resp = agent()
+        .put(&copy_url)
+        .set("x-amz-copy-source", "bucket/out.zip")
+        .set("x-amz-copy-source-range", &format!("bytes=0-{}", end))
+        .send_bytes(&[])
+        .expect("UploadPartCopy must succeed");
+    assert_eq!(resp.status(), 200);
+    let body = {
+        let mut v = String::new();
+        resp.into_reader().read_to_string(&mut v).unwrap();
+        v
+    };
+    let etag = xml_value(&body, "ETag");
+
+    let complete_body = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <CompleteMultipartUpload>\
+         <Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part>\
+         </CompleteMultipartUpload>",
+        etag,
+    );
+    let complete_url = format!("{}?uploadId={}", base, upload_id);
+    let resp = agent()
+        .post(&complete_url)
+        .send_bytes(complete_body.as_bytes())
+        .expect("CompleteMultipartUpload must succeed");
+    assert_eq!(resp.status(), 200);
+
+    let after = fs::read(&archive).unwrap();
+    assert_eq!(after, orig, "copy-whole-then-complete must be a no-op");
+}
+
+#[test]
+fn serve_s3_subset_mpu_complete_rejects_bad_etag() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+    let orig = fs::read(&archive).unwrap();
+
+    let srv = Server::start(&archive, &["--serve-protocol", "s3-subset"]);
+    let base = format!("{}/out.zip", srv.root());
+
+    let upload_id = create_mpu(srv.root(), "out.zip");
+    let new_bytes = make_replacement_archive(tmp.path(), "x.txt", b"x\n");
+    let p1_url = format!("{}?partNumber=1&uploadId={}", base, upload_id);
+    let _ = agent()
+        .put(&p1_url)
+        .send_bytes(&new_bytes)
+        .expect("UploadPart");
+
+    // Claim a wrong ETag in Complete → 400, archive untouched.
+    let complete_body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<CompleteMultipartUpload>
+<Part><PartNumber>1</PartNumber><ETag>"deadbeef"</ETag></Part>
+</CompleteMultipartUpload>"#;
+    let complete_url = format!("{}?uploadId={}", base, upload_id);
+    let err = agent()
+        .post(&complete_url)
+        .send_bytes(complete_body.as_bytes())
+        .expect_err("wrong ETag must fail");
+    match err {
+        ureq::Error::Status(code, _) => assert_eq!(code, 400),
+        other => panic!("unexpected error: {other}"),
+    }
+
+    let after = fs::read(&archive).unwrap();
+    assert_eq!(after, orig, "bad-ETag Complete must not swap");
+}
+
+#[test]
+fn serve_s3_subset_mpu_complete_rejects_non_zip_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+    let orig = fs::read(&archive).unwrap();
+
+    let srv = Server::start(&archive, &["--serve-protocol", "s3-subset"]);
+    let base = format!("{}/out.zip", srv.root());
+
+    let upload_id = create_mpu(srv.root(), "out.zip");
+    let p1_url = format!("{}?partNumber=1&uploadId={}", base, upload_id);
+    let r1 = agent()
+        .put(&p1_url)
+        .send_bytes(b"this is not a ZIP archive at all")
+        .expect("UploadPart");
+    let etag1 = r1.header("etag").unwrap().to_string();
+
+    let complete_body = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+         <CompleteMultipartUpload>\
+         <Part><PartNumber>1</PartNumber><ETag>{}</ETag></Part>\
+         </CompleteMultipartUpload>",
+        etag1,
+    );
+    let complete_url = format!("{}?uploadId={}", base, upload_id);
+    let err = agent()
+        .post(&complete_url)
+        .send_bytes(complete_body.as_bytes())
+        .expect_err("non-ZIP composed body must fail Complete");
+    match err {
+        ureq::Error::Status(code, _) => {
+            assert!(code == 400 || code == 500, "got unexpected {code}");
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+
+    let after = fs::read(&archive).unwrap();
+    assert_eq!(after, orig, "non-ZIP Complete must not swap");
+}
+
+#[test]
+fn serve_s3_subset_mpu_disabled_without_protocol() {
+    // Without --serve-protocol s3-subset, POST ?uploads is not
+    // routed to the MPU handler — the server returns the usual
+    // 405 from its read-side dispatcher.
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start_tzip_v1(&archive, &[]);
+    let url = format!("{}/out.zip?uploads", srv.root());
+    let err = agent()
+        .post(&url)
+        .send_bytes(&[])
+        .expect_err("MPU verbs disabled without s3-subset");
+    match err {
+        ureq::Error::Status(code, _) => assert_eq!(code, 405),
+        other => panic!("unexpected error: {other}"),
+    }
+}

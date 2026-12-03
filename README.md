@@ -733,7 +733,7 @@ write verbs it defines. At least one `--serve-protocol` is required.
 | Protocol | Reads | Writes |
 |---|---|---|
 | `tzip-v1` | Raw archive bytes (Range + ETag) + `/<archive>/<entry>` decompressed per-entry endpoint. This is what `tzip ls/cat/x/grep/mount http://…` expects. | — (RO) |
-| `s3-subset` | Archive-as-S3-object: GET/HEAD `/<key>` with Range + `If-Match`. No per-entry endpoint. | `PutObject` with `If-Match` CAS for atomic replace. |
+| `s3-subset` | Archive-as-S3-object: GET/HEAD `/<key>` with Range + `If-Match`. No per-entry endpoint. | `PutObject` with `If-Match` CAS for atomic replace; full multipart (`CreateMultipartUpload`, `UploadPart`, `UploadPartCopy`, `CompleteMultipartUpload`, `AbortMultipartUpload`, `ListParts`) for efficient large-archive edits without client-side round-tripping. |
 
 ```
 tzip serve ./huge.zip --serve-protocol tzip-v1          # #159 shape

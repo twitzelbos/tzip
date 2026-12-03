@@ -233,7 +233,7 @@ tzip query     -s SQL <ARCHIVE>…      # DuckDB SQL on .tzip/columnar.v1.parque
 
 # Misc
 tzip mount     <ARCHIVE> <MP>         # FUSE mount an archive as a filesystem
-tzip serve     <ARCHIVE>              # read-only HTTP Range server for one archive
+tzip serve     <ARCHIVE> --serve-protocol tzip-v1   # HTTP server; stack --serve-protocol s3-subset for writes
 tzip bench     [CORPUS]               # benchmarks against 7z / zip / unzip
 ```
 
@@ -725,19 +725,30 @@ and tzip will pick them up.
 
 ## Serving an archive over HTTP (`tzip serve`)
 
-`tzip serve` exposes one local archive over HTTP, read-only, with the
-Range + ETag contract tzip's own `http://` reader expects. Point any
-tzip reader at it, or plain `curl` / a browser for single entries.
+`tzip serve` exposes one local archive over HTTP. The server speaks
+one or more **wire protocols**, opted in via the repeatable
+`--serve-protocol` flag — each protocol gates BOTH the read and
+write verbs it defines. At least one `--serve-protocol` is required.
+
+| Protocol | Reads | Writes |
+|---|---|---|
+| `tzip-v1` | Raw archive bytes (Range + ETag) + `/<archive>/<entry>` decompressed per-entry endpoint. This is what `tzip ls/cat/x/grep/mount http://…` expects. | — (RO) |
+| `s3-subset` | Archive-as-S3-object: GET/HEAD `/<key>` with Range + `If-Match`. No per-entry endpoint. | `PutObject` with `If-Match` CAS for atomic replace. |
 
 ```
-tzip serve ./huge.zip                         # random free port on 127.0.0.1
-# tzip serve: http://127.0.0.1:41234/huge.zip (read-only; Ctrl-C to stop)
+tzip serve ./huge.zip --serve-protocol tzip-v1          # #159 shape
+# tzip serve: http://127.0.0.1:41234/huge.zip (read-only via [tzip-v1]; Ctrl-C to stop)
 
-tzip serve ./huge.zip --listen 0.0.0.0:8080   # fixed address
-tzip serve ./vault.zip -p 'hunter2'           # decrypt entries server-side
+tzip serve ./huge.zip --serve-protocol tzip-v1 --listen 0.0.0.0:8080
+tzip serve ./vault.zip --serve-protocol tzip-v1 -p 'hunter2'
+
+# Stack: tzip-native reads for your own clients + an S3 PutObject
+# endpoint for anything that speaks S3.
+tzip serve ./huge.zip --serve-protocol tzip-v1 --serve-protocol s3-subset
+# tzip serve: http://…/huge.zip (read-write via [tzip-v1, s3-subset]; …)
 ```
 
-Two kinds of URL, both `GET` + `HEAD`, both Range-capable:
+Under `tzip-v1`, two kinds of URL, both `GET` + `HEAD`, both Range-capable:
 
 | URL | Body |
 |---|---|
@@ -752,9 +763,10 @@ curl -r 0-1023 http://127.0.0.1:41234/huge.zip/logs/2026-12-01.jsonl
 
 Behaviour worth knowing:
 
-- **Archive replaced on disk** (e.g. by an atomic `tzip u`): the next
-  request sees the new file. Its `ETag` changes, so a reader pinned to
-  the old one gets `412` instead of a mix of old and new bytes.
+- **Archive replaced on disk** (e.g. by an atomic `tzip u`, or by an
+  `s3-subset` PUT): the next request sees the new file. Its `ETag`
+  changes, so a reader pinned to the old one gets `412` instead of a
+  mix of old and new bytes.
 - **Entry Ranges**: stored entries are served straight from the file.
   Compressed / encrypted entries are decoded from the start of the
   entry on each request, discarding bytes before the range, so memory
@@ -764,15 +776,16 @@ Behaviour worth knowing:
   return `403`. The raw archive is always served as-is (still
   encrypted), so clients holding the password can decrypt it
   themselves (`tzip cat http://… name -p …`).
-- **Not included**: writes (`PUT`/`POST`/`DELETE` → `405`), auth,
-  directory listings, multi-range responses (they get a plain `200`).
-  For auth and TLS, put something in front, e.g.
-  `tailscale serve --https=443 http://localhost:8080` makes the archive
-  reachable as `https://<machine>.<tailnet>.ts.net/huge.zip` from
-  anywhere on your tailnet.
+- **Not included**: auth, directory listings, multi-range responses
+  (they get a plain `200`). For auth and TLS, put something in front,
+  e.g. `tailscale serve --https=443 http://localhost:8080` makes the
+  archive reachable as `https://<machine>.<tailnet>.ts.net/huge.zip`
+  from anywhere on your tailnet.
 
 | Flag | Default | Meaning |
 |---|---|---|
+| `--serve-protocol NAME` | **required** | Repeatable; known: `tzip-v1`, `s3-subset`. |
+| `--read-only` | off | Force every write-capable protocol to RO. No-op for `tzip-v1`. |
 | `--listen ADDR` | `127.0.0.1:0` | Bind address; port `0` picks a free port (printed at startup). |
 | `-p`, `--password` / `--password-file` | — | Decrypt AES / ZipCrypto entries on entry URLs. |
 | `-j`, `--threads N` | `8` | Concurrent requests. |
@@ -1198,10 +1211,12 @@ Semantics (same on both platforms):
 - **Writable targets:** local files, and `s3://bucket/key.zip` on
   Linux FUSE3 (commit routes through the S3 writer's multipart
   upload + `If-Match` CAS — the live object is swapped atomically
-  server-side). `http(s)://` targets stay read-only because there's
-  no HTTP write wire protocol yet (`tzip serve` + a follow-up
-  design discussion will revisit). The downgrade is noted on
-  stderr at mount startup.
+  server-side). `http(s)://` targets stay read-only because the
+  mount client side of the HTTP write protocol hasn't shipped yet:
+  `tzip serve --serve-protocol s3-subset` provides the server
+  half (#160 phase 1), Phase 3 wires `tzip mount http(s)://…
+  --write` into it. The downgrade is noted on stderr at mount
+  startup.
 
 ### Platform support
 

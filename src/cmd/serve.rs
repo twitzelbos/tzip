@@ -1,29 +1,40 @@
-//! `tzip serve` — read-only HTTP server for one local archive (#126).
+//! `tzip serve` — HTTP server for one local archive (#126 reads,
+//! #160 writes).
 //!
-//! Two kinds of URL, both `GET` + `HEAD`, both Range-capable:
+//! The server speaks ONE OR MORE wire protocols, opted in via the
+//! repeatable `--serve-protocol` flag. Each protocol gates BOTH
+//! the read and write verbs it defines:
 //!
-//! - **The archive itself** at `/` and `/<archive-basename>`: raw
-//!   bytes with `Accept-Ranges: bytes`, a strong `ETag`, and
-//!   `If-Match` / `If-None-Match` / `If-Range` handling. That is the
-//!   exact contract `HttpSource` relies on, so every tzip reader
-//!   (`ls`, `cat`, `x`, `grep`, `mount`, …) works against
-//!   `http://host:port/<name>.zip` unchanged.
-//! - **Single entries** at `/<archive-basename>/<entry>` (and, for
-//!   reverse proxies that strip their mount prefix — e.g.
-//!   `tailscale serve --set-path` — at `/<entry>` too): decrypted +
-//!   decompressed body. Stored entries are Range-served straight from
-//!   the file; compressed ones are streamed through the decoder,
-//!   discarding bytes before the range start, so memory stays bounded
-//!   regardless of entry size.
+//! - **`tzip-v1`**: the #159 shape. Raw archive bytes at `/` and
+//!   `/<archive-basename>` with `Accept-Ranges: bytes`, a strong
+//!   `ETag`, and `If-Match` / `If-None-Match` / `If-Range`
+//!   handling. PLUS decompressed per-entry bodies at
+//!   `/<archive-basename>/<entry>` (and the bare `/<entry>` form
+//!   for prefix-stripping proxies like `tailscale serve
+//!   --set-path`). Read-only.
+//! - **`s3-subset`** (#160): S3-REST subset. Raw archive bytes at
+//!   `/` and `/<archive-basename>` under identical GET/HEAD
+//!   semantics as tzip-v1 (good enough for any HttpSource client).
+//!   Writes via `PutObject` with `If-Match` CAS. NO per-entry
+//!   endpoint — S3 clients address the archive as a single object.
+//!
+//! Stacking is allowed: `--serve-protocol tzip-v1 --serve-protocol
+//! s3-subset` runs both adapters against the same archive. Overlap
+//! on the raw-archive-bytes read path is harmless — both route to
+//! the same handler.
+//!
+//! `--read-only` downgrades every enabled write-capable protocol to
+//! RO (a no-op for tzip-v1, which has no writes).
 //!
 //! The file is re-`stat`ed on every request. When it changes (e.g. a
-//! `tzip u` atomic rename), the ETag changes with it and the central
-//! directory is re-parsed from the same fd the request reads, so the
-//! entry offsets and the bytes served always describe one snapshot.
+//! `tzip u` atomic rename or an s3-subset PUT), the ETag changes
+//! with it and the central directory is re-parsed from the same fd
+//! the request reads, so the entry offsets and the bytes served
+//! always describe one snapshot.
 //!
-//! Deliberately out of scope for v1: writes, auth (put Tailscale /
-//! Caddy / nginx in front), directory listings, multi-range responses
-//! (a multi-range request gets a plain 200 — allowed by RFC 9110).
+//! Deliberately out of scope for v1: auth (put Tailscale / Caddy /
+//! nginx in front), directory listings, multi-range responses (a
+//! multi-range request gets a plain 200 — allowed by RFC 9110).
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::fs::File;
@@ -59,26 +70,41 @@ pub struct ServeOptions {
     pub threads: usize,
     pub quiet: bool,
     pub verbose: bool,
-    /// Protocols enabled for mutation requests. Empty means the
-    /// server stays strictly read-only (pre-#160 behaviour). A
-    /// non-empty list AND `read_only == false` makes the server
-    /// accept writes via any of the enabled protocols.
+    /// Protocols the server speaks. MUST be non-empty — the server
+    /// refuses to start otherwise. Each protocol gates BOTH the
+    /// read and write verbs it defines: s3-subset enables S3-shaped
+    /// GET/HEAD/PUT on the archive; tzip-v1 enables #159's raw-
+    /// archive + `/<archive>/<entry>` endpoints (RO only).
+    ///
+    /// Stacking is allowed — `tzip-v1 + s3-subset` runs both
+    /// adapters against the same archive. Overlap on the raw-
+    /// archive-bytes read path is harmless: both route to the
+    /// same handler.
     pub serve_protocols: Vec<ServeProtocol>,
     /// Force every enabled protocol into read-only mode. Useful
     /// when a protocol is enabled for its READs but writes should
-    /// be rejected (staging / demos).
+    /// be rejected (staging / demos). A no-op for protocols that
+    /// are RO-only (like tzip-v1).
     pub read_only: bool,
 }
 
-/// Wire protocols `tzip serve` can speak. See #160 for the
-/// three-adapter plan — v1 lands `S3Subset`; WebDAV and
-/// TzipMpuV1 track as follow-ups.
+/// Wire protocols `tzip serve` can speak. Each protocol gates
+/// BOTH reads and writes of its own verb shapes; see #160 for the
+/// three-adapter plan — v1 lands `TzipV1` + `S3Subset`; WebDAV
+/// tracks as follow-up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServeProtocol {
+    /// The #159 shape: raw archive bytes at `/` and
+    /// `/<archive-basename>` with Range/If-Match/If-None-Match
+    /// support, PLUS the decompressed per-entry endpoint at
+    /// `/<archive-basename>/<entry>` (and the bare `/<entry>`
+    /// form for prefix-stripping proxies). Read-only.
+    TzipV1,
     /// Minimum S3 REST verbs for an atomic archive replace +
-    /// multipart commit. Client-side: any S3 writer (including
-    /// tzip's own `src/update/s3.rs`) can point at
-    /// `http://host:port` and treat the archive as an S3 object.
+    /// multipart commit. Reads expose the archive as a single S3
+    /// object (GET/HEAD /<key> with Range + If-Match); writes
+    /// land via `PutObject` with `If-Match` CAS. No per-entry
+    /// decompression endpoint — that's a tzip-v1 convenience.
     S3Subset,
 }
 
@@ -86,11 +112,19 @@ impl ServeProtocol {
     /// Case-insensitive parse from the CLI `--serve-protocol` flag.
     pub fn parse(name: &str) -> Result<Self> {
         match name.to_ascii_lowercase().as_str() {
+            "tzip-v1" | "tzip_v1" | "tzip" | "v1" => Ok(Self::TzipV1),
             "s3-subset" | "s3_subset" | "s3" => Ok(Self::S3Subset),
             other => bail!(
-                "unknown --serve-protocol {:?}; known protocols: s3-subset",
+                "unknown --serve-protocol {:?}; known protocols: tzip-v1, s3-subset",
                 other
             ),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::TzipV1 => "tzip-v1",
+            Self::S3Subset => "s3-subset",
         }
     }
 }
@@ -99,6 +133,13 @@ pub fn run(opts: ServeOptions) -> Result<()> {
     let spec = opts.archive.to_string_lossy();
     if spec.starts_with("http://") || spec.starts_with("https://") || spec.starts_with("s3://") {
         bail!("tzip serve only serves local archives (got {})", spec);
+    }
+    if opts.serve_protocols.is_empty() {
+        bail!(
+            "tzip serve needs at least one --serve-protocol \
+             (known: tzip-v1, s3-subset). \
+             For today's #159 read-only behaviour use `--serve-protocol tzip-v1`."
+        );
     }
     // `main` restores SIGPIPE to SIG_DFL for `tzip ls | head`
     // ergonomics. A long-running server must not die because a log
@@ -217,8 +258,9 @@ struct ServeState {
     password: Option<String>,
     verbose: bool,
     snapshot: Mutex<Option<Arc<Snapshot>>>,
-    /// Enabled mutation protocols — populated from
-    /// `--serve-protocol` CLI flags. Empty means strict RO.
+    /// Enabled protocols — populated from `--serve-protocol` CLI
+    /// flags. MUST be non-empty (enforced in `run()`). Each
+    /// protocol gates BOTH its read and write verbs.
     serve_protocols: Vec<ServeProtocol>,
     /// Force every enabled protocol into RO mode.
     read_only: bool,
@@ -230,17 +272,16 @@ struct ServeState {
 }
 
 impl ServeState {
-    /// True when we accept write-side requests at all.
-    #[allow(dead_code)]
-    fn writes_enabled(&self) -> bool {
-        !self.read_only && !self.serve_protocols.is_empty()
+    /// True when protocol `p` is enabled at all. Reads flow
+    /// regardless of `read_only`; write verbs additionally check
+    /// `!self.read_only`.
+    fn protocol_enabled(&self, p: ServeProtocol) -> bool {
+        self.serve_protocols.contains(&p)
     }
 
-    /// True when protocol `p` is enabled AND the server isn't
-    /// forced read-only.
-    #[allow(dead_code)]
-    fn protocol_enabled(&self, p: ServeProtocol) -> bool {
-        !self.read_only && self.serve_protocols.contains(&p)
+    /// True when protocol `p` is enabled AND writes are allowed.
+    fn writes_enabled(&self, p: ServeProtocol) -> bool {
+        !self.read_only && self.protocol_enabled(p)
     }
 }
 
@@ -307,7 +348,7 @@ impl ServeState {
         // Write-side dispatch, inlined per protocol. Each enabled
         // protocol gets a chance to claim the request before the
         // read-side dispatcher runs (which would reject it as 405).
-        if self.protocol_enabled(ServeProtocol::S3Subset)
+        if self.writes_enabled(ServeProtocol::S3Subset)
             && req.method() == &tiny_http::Method::Put
         {
             let reply = self.s3_subset_put(&mut req).unwrap_or_else(|e| {
@@ -344,9 +385,18 @@ impl ServeState {
 
     fn build_reply(&self, req: &tiny_http::Request) -> Result<Reply> {
         use tiny_http::Method;
+        // Allow-list the verbs any enabled protocol uses for reads
+        // (GET/HEAD always; PUT only when s3-subset is enabled and
+        // writes aren't forced off — but PUT is claimed earlier in
+        // `handle()`, so by the time we're here the only thing to
+        // allow is GET/HEAD).
         if !matches!(req.method(), Method::Get | Method::Head) {
-            return Ok(Reply::text(405, "read-only: only GET and HEAD are supported\n")
-                .header("Allow", "GET, HEAD"));
+            let allow = if self.writes_enabled(ServeProtocol::S3Subset) {
+                "GET, HEAD, PUT"
+            } else {
+                "GET, HEAD"
+            };
+            return Ok(Reply::text(405, "method not allowed\n").header("Allow", allow));
         }
         let path = match percent_decode(req.url().split(['?', '#']).next().unwrap_or("")) {
             Some(p) => p.trim_start_matches('/').to_string(),
@@ -361,6 +411,9 @@ impl ServeState {
         match self.resolve(&snap, &path)? {
             Target::NotFound => Ok(Reply::text(404, "no such entry\n")),
             Target::Archive => {
+                // Raw archive bytes are served by any read-capable
+                // protocol (both tzip-v1 and s3-subset expose them
+                // under identical GET/HEAD/Range semantics).
                 let plan = match cond.plan(&archive_etag, id.len) {
                     Ok(plan) => plan,
                     Err(early) => return Ok(early),
@@ -368,6 +421,13 @@ impl ServeState {
                 serve_file_slice(file, 0, id.len, plan, &archive_etag)
             }
             Target::Entry(re) => {
+                // Per-entry decompressed body is a tzip-v1 feature.
+                // If tzip-v1 isn't enabled, pretend the endpoint
+                // doesn't exist — s3-subset clients should hit the
+                // raw archive object, not a sub-path.
+                if !self.protocol_enabled(ServeProtocol::TzipV1) {
+                    return Ok(Reply::text(404, "no such entry\n"));
+                }
                 // Entry ETags change whenever the archive does; the
                 // local-header offset makes them unique within it
                 // (CRC wouldn't: AES AE-2 entries all store 0).
@@ -835,25 +895,23 @@ fn url_path_encode(s: &str) -> String {
     out
 }
 
-/// One-liner for the startup banner: "read-only" if no mutation
-/// protocols enabled or `--read-only` was set, otherwise a
-/// comma-list of protocol names in brackets.
+/// One-liner for the startup banner: a `[protocol1, protocol2]`
+/// list, prefixed with "read-only" when `--read-only` forces every
+/// write-capable protocol to RO. An all-RO protocol set (e.g. just
+/// tzip-v1) prints as "read-only" too.
 fn describe_mode(state: &ServeState) -> String {
-    if state.serve_protocols.is_empty() {
-        return "read-only".to_string();
-    }
     let names: Vec<&str> = state
         .serve_protocols
         .iter()
-        .map(|p| match p {
-            ServeProtocol::S3Subset => "s3-subset",
-        })
+        .map(|p| p.name())
         .collect();
-    if state.read_only {
-        format!("read-only via [{}]", names.join(", "))
-    } else {
-        format!("read-write via [{}]", names.join(", "))
-    }
+    let any_writes = !state.read_only
+        && state
+            .serve_protocols
+            .iter()
+            .any(|p| matches!(p, ServeProtocol::S3Subset));
+    let mode = if any_writes { "read-write" } else { "read-only" };
+    format!("{} via [{}]", mode, names.join(", "))
 }
 
 /// Normalise an ETag for comparison by stripping outer quotes.

@@ -55,23 +55,89 @@ pub fn run_update_http_serve(opts: Options) -> Result<()> {
     crate::update_s3::run_update_http_serve_mpu(opts)
 }
 
+/// One staged file to add via the tzip-mpu-v1 POST fast path.
+/// `abs_path` is the file on disk; `entry_name` is its name
+/// inside the archive (its path relative to `opts.paths[0]` for
+/// a mount commit, or its basename for `tzip u URL file`).
+struct SingleFileAdd {
+    abs_path: std::path::PathBuf,
+    entry_name: String,
+}
+
 /// If `opts` targets exactly one file to add with no deletes,
-/// return that file. Used by the dispatcher to pick the
-/// single-entry tzip-mpu-v1 fast path. The common case for
-/// `tzip u http://.../a.zip some/file.txt`.
-fn single_file_add(opts: &Options) -> Option<std::path::PathBuf> {
+/// describe it. Picks up both shapes:
+///
+/// - `tzip u URL file.txt` — `opts.paths = [file.txt]` as a
+///   plain file; entry name is the file's basename.
+/// - mount commit — `opts.paths = [staging_dir]` where the
+///   staging dir has one file anywhere in its tree; entry name
+///   is the file's path relative to that staging dir.
+///
+/// Anything else (multiple top-level paths, non-empty
+/// `opts.delete`, a dir with zero or two-plus files) returns
+/// None and the dispatcher falls through to s3-subset MPU.
+fn single_file_add(opts: &Options) -> Option<SingleFileAdd> {
     if !opts.delete.is_empty() {
         return None;
     }
     if opts.paths.len() != 1 {
         return None;
     }
-    let p = &opts.paths[0];
-    if p.is_file() {
-        Some(p.clone())
-    } else {
-        None
+    let root = &opts.paths[0];
+    if root.is_file() {
+        let name = root.file_name()?.to_string_lossy().into_owned();
+        if name.is_empty() {
+            return None;
+        }
+        return Some(SingleFileAdd {
+            abs_path: root.clone(),
+            entry_name: name,
+        });
     }
+    if !root.is_dir() {
+        return None;
+    }
+    // Walk the staging dir looking for exactly one file. Bail
+    // as soon as a second file turns up — no need to enumerate
+    // the whole tree.
+    let mut found: Option<SingleFileAdd> = None;
+    let mut stack: Vec<std::path::PathBuf> = vec![root.clone()];
+    while let Some(dir) = stack.pop() {
+        let read = match fs::read_dir(&dir) {
+            Ok(r) => r,
+            Err(_) => return None,
+        };
+        for entry in read.flatten() {
+            let path = entry.path();
+            let file_type = match entry.file_type() {
+                Ok(t) => t,
+                Err(_) => return None,
+            };
+            if file_type.is_dir() {
+                stack.push(path);
+            } else if file_type.is_file() {
+                if found.is_some() {
+                    return None; // second file — fall through
+                }
+                let rel = path.strip_prefix(root).ok()?;
+                let entry_name = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if entry_name.is_empty() {
+                    return None;
+                }
+                found = Some(SingleFileAdd {
+                    abs_path: path,
+                    entry_name,
+                });
+            }
+            // Symlinks + other file types: skip the shortcut and
+            // let the generic MPU path handle them.
+        }
+    }
+    found
 }
 
 /// HEAD the archive URL and look for `tzip-mpu-v1` in the
@@ -92,24 +158,19 @@ fn server_advertises_tzip_mpu_v1(opts: &Options) -> Result<bool> {
 
 /// POST the single-file add to `<archive>/_entries/<name>`,
 /// honoring `If-Match` from a fresh HEAD so a concurrent writer
-/// surfaces as a clean 412. Entry name comes from the file's
-/// basename (the tzip-mpu-v1 URL path carries it verbatim).
+/// surfaces as a clean 412.
 fn run_update_http_serve_tzip_mpu_v1_post(
     opts: Options,
-    file_path: std::path::PathBuf,
+    single: SingleFileAdd,
 ) -> Result<()> {
     let url = opts.archive.to_string_lossy().to_string();
-    let name = file_path
-        .file_name()
-        .ok_or_else(|| anyhow!("{} has no file name", file_path.display()))?
-        .to_string_lossy()
-        .into_owned();
-    if name.is_empty() || name.contains('/') {
+    let name = single.entry_name;
+    if name.is_empty() || name.starts_with('/') {
         bail!("tzip-mpu-v1 single-file add: refusing suspicious entry name {:?}", name);
     }
 
-    let body = fs::read(&file_path)
-        .with_context(|| format!("read {} for tzip-mpu-v1 POST", file_path.display()))?;
+    let body = fs::read(&single.abs_path)
+        .with_context(|| format!("read {} for tzip-mpu-v1 POST", single.abs_path.display()))?;
 
     let agent = ureq::AgentBuilder::new().build();
     let head = agent
@@ -128,12 +189,18 @@ fn run_update_http_serve_tzip_mpu_v1_post(
             )
         })?;
 
-    // Percent-encode the name per URL path rules. Spaces and
-    // other reserved chars must survive the trip.
+    // Percent-encode each path segment, keeping `/` as the
+    // separator. Entry names like `corpus/a.txt` must land in the
+    // URL as `/corpus/a.txt`, not `%2Fcorpus%2Fa.txt`.
+    let encoded = name
+        .split('/')
+        .map(percent_encode_path_segment)
+        .collect::<Vec<_>>()
+        .join("/");
     let post_url = format!(
         "{}/_entries/{}",
         url.trim_end_matches('/'),
-        percent_encode_path_segment(&name),
+        encoded,
     );
     let resp = agent
         .post(&post_url)

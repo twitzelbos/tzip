@@ -49,6 +49,9 @@ struct Server {
 }
 
 impl Server {
+    /// Spawn with the given extra args. `--serve-protocol` is NOT
+    /// injected: tests must pass whichever protocols they want to
+    /// exercise. Use [`start_tzip_v1`] for the common #159 shape.
     fn start(archive: &Path, extra: &[&str]) -> Server {
         let mut child = Command::new(tzip_bin())
             .arg("serve")
@@ -77,6 +80,15 @@ impl Server {
         let after_scheme = &self.url["http://".len()..];
         let slash = after_scheme.find('/').unwrap();
         &self.url[..("http://".len() + slash)]
+    }
+
+    /// Convenience: spawn with `--serve-protocol tzip-v1` plus any
+    /// extra args. Mirrors the pre-#160 default behaviour so #159's
+    /// existing tests stay one line.
+    fn start_tzip_v1(archive: &Path, extra: &[&str]) -> Server {
+        let mut args: Vec<&str> = vec!["--serve-protocol", "tzip-v1"];
+        args.extend_from_slice(extra);
+        Self::start(archive, &args)
     }
 }
 
@@ -111,7 +123,7 @@ fn serve_archive_is_readable_by_tzip_http_reader() {
     let tmp = tempfile::tempdir().unwrap();
     make_corpus(tmp.path());
     tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
-    let srv = Server::start(&tmp.path().join("out.zip"), &[]);
+    let srv = Server::start_tzip_v1(&tmp.path().join("out.zip"), &[]);
 
     let ls = tzip(tmp.path(), &["ls", &srv.url]);
     let ls = String::from_utf8_lossy(&ls.stdout);
@@ -131,7 +143,7 @@ fn serve_raw_archive_head_range_and_conditionals() {
     make_corpus(tmp.path());
     tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
     let raw = fs::read(tmp.path().join("out.zip")).unwrap();
-    let srv = Server::start(&tmp.path().join("out.zip"), &[]);
+    let srv = Server::start_tzip_v1(&tmp.path().join("out.zip"), &[]);
     let a = agent();
 
     // HEAD: exact length (no chunking), Range support, strong ETag.
@@ -192,7 +204,7 @@ fn serve_entries_full_and_ranged() {
     let big = big_body();
 
     for name in ["def.zip", "sto.zip"] {
-        let srv = Server::start(&tmp.path().join(name), &[]);
+        let srv = Server::start_tzip_v1(&tmp.path().join(name), &[]);
         let a = agent();
         let entry = format!("{}/corpus/big.bin", srv.url);
 
@@ -239,7 +251,7 @@ fn serve_encrypted_entries_need_password() {
     let a = agent();
 
     {
-        let srv = Server::start(&archive, &[]);
+        let srv = Server::start_tzip_v1(&archive, &[]);
         let (code, _) = fetch(a.get(&format!("{}/corpus/a.txt", srv.url)));
         assert_eq!(code, 403);
         // The raw archive is still served (encrypted bytes) — a
@@ -248,13 +260,13 @@ fn serve_encrypted_entries_need_password() {
         assert_eq!(cat.stdout, b"hello a\n");
     }
     {
-        let srv = Server::start(&archive, &["-p", "hunter2"]);
+        let srv = Server::start_tzip_v1(&archive, &["-p", "hunter2"]);
         let (code, r) = fetch(a.get(&format!("{}/corpus/big.bin", srv.url)).set("Range", "bytes=5-9"));
         assert_eq!(code, 206);
         assert_eq!(body(r), &big_body()[5..10]);
     }
     {
-        let srv = Server::start(&archive, &["-p", "wrong"]);
+        let srv = Server::start_tzip_v1(&archive, &["-p", "wrong"]);
         let (code, _) = fetch(a.get(&format!("{}/corpus/a.txt", srv.url)));
         assert_eq!(code, 500, "wrong password must fail before any body is sent");
     }
@@ -266,7 +278,7 @@ fn serve_picks_up_replaced_archive_and_invalidates_etag() {
     make_corpus(tmp.path());
     tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
     let archive = tmp.path().join("out.zip");
-    let srv = Server::start(&archive, &[]);
+    let srv = Server::start_tzip_v1(&archive, &[]);
     let a = agent();
 
     let (_, head) = fetch(a.head(&srv.url));
@@ -298,11 +310,29 @@ fn serve_rejects_remote_and_missing_archives() {
     for spec in ["http://example.invalid/x.zip", "does-not-exist.zip"] {
         let out = Command::new(tzip_bin())
             .current_dir(tmp.path())
-            .args(["serve", spec])
+            .args(["serve", spec, "--serve-protocol", "tzip-v1"])
             .output()
             .unwrap();
         assert!(!out.status.success(), "serve {spec} should fail");
     }
+}
+
+#[test]
+fn serve_without_protocol_fails_at_startup() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let out = Command::new(tzip_bin())
+        .current_dir(tmp.path())
+        .args(["serve", "out.zip"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "serve without --serve-protocol must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--serve-protocol"),
+        "error should name the missing flag, got: {stderr}"
+    );
 }
 
 // ── S3-subset PutObject tests (#160 Phase 1) ─────────────────────────────
@@ -442,4 +472,91 @@ fn serve_s3_subset_put_rejected_when_read_only_overrides() {
 
     let after = fs::read(&archive).unwrap();
     assert_eq!(after, orig_bytes);
+}
+
+// ── Protocol-gating tests (reads AND writes) ────────────────────────────
+
+#[test]
+fn serve_s3_subset_only_has_no_entry_endpoint() {
+    // s3-subset serves the archive as ONE S3 object. The tzip-v1
+    // `/<archive>/<entry>` decompressed-entry URL must 404 when
+    // only s3-subset is enabled — that endpoint belongs to tzip-v1.
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(&archive, &["--serve-protocol", "s3-subset"]);
+    let a = agent();
+
+    // Raw archive bytes DO work (both protocols expose them).
+    let (code, _) = fetch(a.head(&srv.url));
+    assert_eq!(code, 200, "raw archive must still be readable");
+
+    // Per-entry endpoint must NOT be exposed.
+    let (code, _) = fetch(a.get(&format!("{}/corpus/a.txt", srv.url)));
+    assert_eq!(code, 404, "tzip-v1 entry endpoint must 404 under s3-subset-only");
+}
+
+#[test]
+fn serve_tzip_v1_rejects_put() {
+    // tzip-v1 is read-only; PUT must 405 with an Allow header that
+    // doesn't list PUT (since s3-subset isn't enabled here).
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start_tzip_v1(&archive, &[]);
+    let new_bytes = make_replacement_archive(tmp.path(), "r.txt", b"x\n");
+
+    let err = agent()
+        .put(&srv.url)
+        .send_bytes(&new_bytes)
+        .expect_err("tzip-v1 is RO, PUT must fail");
+    match err {
+        ureq::Error::Status(code, resp) => {
+            assert_eq!(code, 405);
+            assert_eq!(resp.header("Allow"), Some("GET, HEAD"));
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn serve_both_protocols_serve_reads_and_writes() {
+    // Stacking tzip-v1 + s3-subset exposes the entry endpoint
+    // (tzip-v1) AND accepts PUT (s3-subset) against the same
+    // archive.
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(
+        &archive,
+        &[
+            "--serve-protocol",
+            "tzip-v1",
+            "--serve-protocol",
+            "s3-subset",
+        ],
+    );
+    let a = agent();
+
+    // tzip-v1 entry endpoint works.
+    let (code, r) = fetch(a.get(&format!("{}/corpus/a.txt", srv.url)));
+    assert_eq!(code, 200);
+    assert_eq!(body(r), b"hello a\n");
+
+    // s3-subset PUT works.
+    let (_, head) = fetch(a.head(&srv.url));
+    let etag = head.header("ETag").unwrap().to_string();
+    let new_bytes = make_replacement_archive(tmp.path(), "r.txt", b"stacked\n");
+    let resp = agent()
+        .put(&srv.url)
+        .set("If-Match", &etag)
+        .send_bytes(&new_bytes)
+        .expect("stacked PUT must succeed");
+    assert_eq!(resp.status(), 200);
 }

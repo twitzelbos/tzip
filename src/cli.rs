@@ -544,27 +544,34 @@ pub struct ServeArgs {
     #[arg(short = 'v', long)]
     pub verbose: bool,
 
-    /// Accept writes through the named HTTP wire protocol. Repeatable
-    /// — enabling several makes the server accept mutations via any
-    /// of them (operators pick based on which clients they expect).
+    /// HTTP wire protocol the server speaks. Repeatable — operators
+    /// can stack adapters against the same archive.
+    ///
+    /// REQUIRED: `tzip serve` refuses to start without at least one
+    /// `--serve-protocol`. Each protocol gates BOTH the read and
+    /// write verbs it defines.
     ///
     /// Current protocols:
     ///
-    ///   * `s3-subset` — minimum S3 REST verbs for an atomic
-    ///     archive replace (`PutObject` + `If-Match`). Phase 2 will
-    ///     extend this with multipart-upload verbs so large archives
-    ///     can be edited efficiently.
+    ///   * `tzip-v1` — #159 shape: raw archive bytes + the
+    ///     `/<archive>/<entry>` decompressed-entry endpoint that
+    ///     tzip's own HTTP readers (`ls`, `cat`, `x`, `grep`,
+    ///     `mount`) rely on. Read-only.
+    ///   * `s3-subset` — S3 REST subset: raw archive object with
+    ///     Range reads + `PutObject` with `If-Match` CAS for atomic
+    ///     replace. No per-entry endpoint. Phase 2 of #160 extends
+    ///     with multipart verbs.
     ///
-    /// When no `--serve-protocol` is given, the server stays
-    /// strictly read-only (today's #159 behaviour). Enabling any
-    /// protocol turns on BOTH reads and writes through it; pair with
-    /// `--read-only` to force a protocol into RO mode.
+    /// For today's #159 read-only behaviour pass
+    /// `--serve-protocol tzip-v1`. To stack them,
+    /// `--serve-protocol tzip-v1 --serve-protocol s3-subset`.
     #[arg(long, value_name = "NAME")]
     pub serve_protocol: Vec<String>,
 
     /// Force every enabled `--serve-protocol` into read-only mode.
-    /// Useful when a protocol is enabled for its reads but writes
-    /// should be rejected (e.g. staging environments, demos).
+    /// Useful when a write-capable protocol is enabled for its
+    /// reads but writes should be rejected (staging / demos). A
+    /// no-op for RO-only protocols like `tzip-v1`.
     #[arg(long)]
     pub read_only: bool,
 }

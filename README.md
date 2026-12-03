@@ -734,6 +734,7 @@ write verbs it defines. At least one `--serve-protocol` is required.
 |---|---|---|
 | `tzip-v1` | Raw archive bytes (Range + ETag) + `/<archive>/<entry>` decompressed per-entry endpoint. This is what `tzip ls/cat/x/grep/mount http://…` expects. | — (RO) |
 | `s3-subset` | Archive-as-S3-object: GET/HEAD `/<key>` with Range + `If-Match`. No per-entry endpoint. | `PutObject` with `If-Match` CAS for atomic replace; full multipart (`CreateMultipartUpload`, `UploadPart`, `UploadPartCopy`, `CompleteMultipartUpload`, `AbortMultipartUpload`, `ListParts`) for efficient large-archive edits without client-side round-tripping. |
+| `tzip-mpu-v1` | — (writes only; pair with tzip-v1 or s3-subset for reads). | Tzip-native entry verbs: `POST /<archive>/_entries/<name>` adds one entry, `DELETE /<archive>/_entries/<name>` removes one. Server handles the CDR work — a client doing a small mount commit (add 1-2 files) skips the CDR-parse-and-re-encode work s3-subset forces. Supports `If-Match` and `If-None-Match: *`. |
 
 ```
 tzip serve ./huge.zip --serve-protocol tzip-v1          # #159 shape

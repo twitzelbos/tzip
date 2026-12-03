@@ -94,8 +94,10 @@ pub struct ServeOptions {
 
 /// Wire protocols `tzip serve` can speak. Each protocol gates
 /// BOTH reads and writes of its own verb shapes; see #160 for the
-/// three-adapter plan — v1 lands `TzipV1` + `S3Subset`; WebDAV
-/// tracks as follow-up.
+/// three-adapter plan — v1 landed `TzipV1` + `S3Subset`, v4 added
+/// `TzipMpuV1` (tzip-native entry verbs so clients don't have to
+/// re-encode ZIP structure for small edits); WebDAV tracks as
+/// follow-up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServeProtocol {
     /// The #159 shape: raw archive bytes at `/` and
@@ -110,6 +112,15 @@ pub enum ServeProtocol {
     /// land via `PutObject` with `If-Match` CAS. No per-entry
     /// decompression endpoint — that's a tzip-v1 convenience.
     S3Subset,
+    /// Tzip-native MPU v1 (#160 phase 4). Entry-level verbs:
+    /// `POST /<archive>/_entries/<name>` adds one entry,
+    /// `DELETE /<archive>/_entries/<name>` removes one. The server
+    /// handles CDR parsing, LFH encoding, and the atomic rewrite
+    /// — a client doing a small mount commit (add 1-2 files)
+    /// skips the CDR-parse-and-re-encode work s3-subset forces.
+    /// Supports `If-Match` CAS and `If-None-Match: *` for
+    /// "fail-if-exists" semantics on add.
+    TzipMpuV1,
 }
 
 impl ServeProtocol {
@@ -118,8 +129,12 @@ impl ServeProtocol {
         match name.to_ascii_lowercase().as_str() {
             "tzip-v1" | "tzip_v1" | "tzip" | "v1" => Ok(Self::TzipV1),
             "s3-subset" | "s3_subset" | "s3" => Ok(Self::S3Subset),
+            "tzip-mpu-v1" | "tzip_mpu_v1" | "tzip-mpu" | "mpu-v1" => {
+                Ok(Self::TzipMpuV1)
+            }
             other => bail!(
-                "unknown --serve-protocol {:?}; known protocols: tzip-v1, s3-subset",
+                "unknown --serve-protocol {:?}; known protocols: \
+                 tzip-v1, s3-subset, tzip-mpu-v1",
                 other
             ),
         }
@@ -129,6 +144,7 @@ impl ServeProtocol {
         match self {
             Self::TzipV1 => "tzip-v1",
             Self::S3Subset => "s3-subset",
+            Self::TzipMpuV1 => "tzip-mpu-v1",
         }
     }
 }
@@ -449,6 +465,33 @@ impl ServeState {
         let method = req.method().clone();
         let url = req.url().to_string();
 
+        // Route to tzip-mpu-v1 first — its paths live under the
+        // reserved `/_entries/` namespace and would otherwise
+        // collide with s3-subset's `PUT /<key>` or tzip-v1's
+        // `/<archive>/<entry>` read-side handling.
+        if self.writes_enabled(ServeProtocol::TzipMpuV1) {
+            if let Some(reply_result) =
+                self.tzip_mpu_v1_dispatch(&method, &url, &mut req)
+            {
+                let reply = reply_result.unwrap_or_else(|e| {
+                    log!("tzip serve: {} {} tzip-mpu-v1: {:#}", method, url, e);
+                    Reply::text(500, &format!("{:#}\n", e))
+                });
+                if self.verbose {
+                    log!(
+                        "tzip serve: {} {} -> {} (tzip-mpu-v1)",
+                        method,
+                        url,
+                        reply.status
+                    );
+                }
+                if let Err(e) = reply.send(req) {
+                    log!("tzip serve: send {} {} failed: {}", method, url, e);
+                }
+                return;
+            }
+        }
+
         // Route to the s3-subset handler when it's enabled and
         // the request shape matches one of its verbs. The handler
         // returns `None` if the shape isn't ours — then the
@@ -530,6 +573,245 @@ impl ServeState {
         }
     }
 
+    /// Route a tzip-mpu-v1 request. Returns `Some(reply)` when the
+    /// URL path lives under `/<archive>/_entries/` (the tzip-native
+    /// entry namespace); returns `None` otherwise so the other
+    /// protocols can take a swing.
+    ///
+    /// Shapes:
+    ///
+    ///   * `POST   /<archive>/_entries/<name>` → add/replace one entry
+    ///   * `DELETE /<archive>/_entries/<name>` → remove one entry
+    ///
+    /// The bare `/_entries/<name>` form (without the archive prefix)
+    /// is also accepted, to match the `/<entry>` convenience in
+    /// tzip-v1 for prefix-stripping reverse proxies.
+    fn tzip_mpu_v1_dispatch(
+        &self,
+        method: &tiny_http::Method,
+        url: &str,
+        req: &mut tiny_http::Request,
+    ) -> Option<Result<Reply>> {
+        use tiny_http::Method;
+        let raw_path = url.split(['?', '#']).next().unwrap_or("").trim_start_matches('/');
+        let after = if let Some(rest) = raw_path.strip_prefix(&format!("{}/_entries/", self.basename)) {
+            rest
+        } else if let Some(rest) = raw_path.strip_prefix("_entries/") {
+            rest
+        } else {
+            return None;
+        };
+        let name = match percent_decode(after) {
+            Some(n) if !n.is_empty() => n,
+            _ => {
+                return Some(Ok(Reply::text(
+                    400,
+                    "tzip-mpu-v1: entry name missing or malformed in URL\n",
+                )));
+            }
+        };
+        if !is_safe_entry_name(&name) {
+            return Some(Ok(Reply::text(
+                400,
+                "tzip-mpu-v1: entry name must not contain '..' or empty path segments\n",
+            )));
+        }
+        match method {
+            Method::Post => Some(self.tzip_mpu_v1_put_entry(req, &name)),
+            Method::Delete => Some(self.tzip_mpu_v1_delete_entry(req, &name)),
+            _ => None,
+        }
+    }
+
+    /// `POST /<archive>/_entries/<name>` — add one entry.
+    ///
+    /// Body: raw entry bytes. The server compresses + (optionally)
+    /// encrypts them using the configured defaults (deflate; the
+    /// `--password` set at server start, if any).
+    ///
+    /// Headers:
+    /// - `If-Match: <etag>` — reject with 412 if the live archive's
+    ///   ETag doesn't match.
+    /// - `If-None-Match: *` — reject with 412 if the entry already
+    ///   exists in the archive.
+    ///
+    /// Response: 200 with `ETag: <new-archive-etag>`.
+    fn tzip_mpu_v1_put_entry(
+        &self,
+        req: &mut tiny_http::Request,
+        name: &str,
+    ) -> Result<Reply> {
+        let if_match = header_value(req, "if-match").map(|v| normalize_etag(&v));
+        let if_none_match_star = header_value(req, "if-none-match")
+            .map(|v| v.trim() == "*")
+            .unwrap_or(false);
+
+        // Serialise against other commits (PutObject / Complete / this).
+        let _guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let (_f, id) = self.open_current()?;
+        let current_etag = normalize_etag(&id.etag());
+        if let Some(wanted) = &if_match {
+            if wanted != &current_etag {
+                return Ok(Reply::text(
+                    412,
+                    &format!(
+                        "tzip-mpu-v1: If-Match {} doesn't match current ETag {}\n",
+                        wanted, current_etag,
+                    ),
+                ));
+            }
+        }
+        if if_none_match_star && entry_exists(&self.path, name)? {
+            return Ok(Reply::text(
+                412,
+                &format!(
+                    "tzip-mpu-v1: If-None-Match: * and entry {:?} already exists\n",
+                    name,
+                ),
+            ));
+        }
+
+        // Stream the request body into a staging dir under the
+        // entry's declared name so the walker picks it up with the
+        // right relative path.
+        let staging = tempfile::tempdir()
+            .context("create tzip-mpu-v1 add staging dir")?;
+        let dest = staging.path().join(name);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("create staging parent {}", parent.display())
+            })?;
+        }
+        let mut f = File::create(&dest)
+            .with_context(|| format!("create staging {}", dest.display()))?;
+        std::io::copy(req.as_reader(), &mut f)
+            .context("read POST body into staging file")?;
+        f.sync_all().context("fsync staging file")?;
+        drop(f);
+
+        let opts = self.build_update_opts(
+            staging.path().to_path_buf(),
+            Vec::new(),
+        );
+        crate::walker::with_empty_archive_prefix(|| crate::update::run_update(opts))
+            .context("run local update for tzip-mpu-v1 add")?;
+
+        // Freshen the snapshot cache so reads see the just-added entry.
+        *self.snapshot.lock().unwrap() = None;
+        let (_, new_id) = self.open_current()?;
+        let new_etag = new_id.etag();
+        Ok(Reply::text(200, &format!("added {:?}\n", name)).header("ETag", &new_etag))
+    }
+
+    /// `DELETE /<archive>/_entries/<name>` — remove one entry.
+    ///
+    /// Headers:
+    /// - `If-Match: <etag>` — reject with 412 on ETag mismatch.
+    ///
+    /// Response: 200 with `ETag: <new-archive-etag>` on success;
+    /// 404 when the entry doesn't exist.
+    fn tzip_mpu_v1_delete_entry(
+        &self,
+        req: &mut tiny_http::Request,
+        name: &str,
+    ) -> Result<Reply> {
+        let if_match = header_value(req, "if-match").map(|v| normalize_etag(&v));
+
+        let _guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        let (_f, id) = self.open_current()?;
+        let current_etag = normalize_etag(&id.etag());
+        if let Some(wanted) = &if_match {
+            if wanted != &current_etag {
+                return Ok(Reply::text(
+                    412,
+                    &format!(
+                        "tzip-mpu-v1: If-Match {} doesn't match current ETag {}\n",
+                        wanted, current_etag,
+                    ),
+                ));
+            }
+        }
+        if !entry_exists(&self.path, name)? {
+            return Ok(Reply::text(
+                404,
+                &format!("tzip-mpu-v1: no such entry {:?}\n", name),
+            ));
+        }
+
+        let staging = tempfile::tempdir()
+            .context("create tzip-mpu-v1 delete staging dir")?;
+        let opts = self.build_update_opts(
+            staging.path().to_path_buf(),
+            vec![name.to_string()],
+        );
+        crate::walker::with_empty_archive_prefix(|| crate::update::run_update(opts))
+            .context("run local update for tzip-mpu-v1 delete")?;
+
+        *self.snapshot.lock().unwrap() = None;
+        let (_, new_id) = self.open_current()?;
+        let new_etag = new_id.etag();
+        Ok(Reply::text(200, &format!("deleted {:?}\n", name)).header("ETag", &new_etag))
+    }
+
+    /// Build an `Options` struct for an in-server `run_update` call.
+    /// Mirrors `mount/vfs.rs::commit_options` — minimal, deflate
+    /// level 6, local-atomic, inherits the server's password.
+    fn build_update_opts(
+        &self,
+        staging_dir: PathBuf,
+        delete: Vec<String>,
+    ) -> crate::options::Options {
+        use crate::method::Method;
+        use crate::options::{Options, UserSetFlags};
+        let cpu_jobs = num_cpus::get_physical().max(1);
+        Options {
+            archive: self.path.clone(),
+            paths: vec![staging_dir],
+            method: Method::Deflate,
+            level: 6,
+            cpu_jobs,
+            read_jobs: 2,
+            walk_jobs: cpu_jobs.min(4).max(1),
+            password: self.password.clone(),
+            sort: false,
+            exclude: vec![],
+            quiet: !self.verbose,
+            verbose: self.verbose,
+            keep_cache: false,
+            streaming: false,
+            solid: false,
+            tui: false,
+            classic_walk: false,
+            dispatch_io: false,
+            usb_info: false,
+            warn_contention: false,
+            #[cfg(any(
+                all(feature = "raw-apfs", target_os = "macos"),
+                target_os = "linux"
+            ))]
+            raw_block: false,
+            #[cfg(all(feature = "raw-apfs", any(target_os = "macos", target_os = "linux")))]
+            apfs_device: None,
+            #[cfg(all(feature = "io-uring", target_os = "linux"))]
+            io_uring: false,
+            basename_only: true,
+            user_flags: UserSetFlags::default(),
+            update: true,
+            delete,
+            resume_upload_id: None,
+            verify_resume: false,
+            atomic: true,
+            write_md5: false,
+            write_sha256: false,
+            index_names: false,
+            index_terms: Vec::new(),
+            facet: Vec::new(),
+            write_columnar: None,
+        }
+    }
+
     fn build_reply(&self, req: &tiny_http::Request) -> Result<Reply> {
         use tiny_http::Method;
         // Allow-list the verbs any enabled protocol uses for reads
@@ -538,12 +820,16 @@ impl ServeState {
         // `handle()`, so by the time we're here the only thing to
         // allow is GET/HEAD).
         if !matches!(req.method(), Method::Get | Method::Head) {
-            let allow = if self.writes_enabled(ServeProtocol::S3Subset) {
-                "GET, HEAD, PUT"
-            } else {
-                "GET, HEAD"
-            };
-            return Ok(Reply::text(405, "method not allowed\n").header("Allow", allow));
+            let mut verbs: Vec<&str> = vec!["GET", "HEAD"];
+            if self.writes_enabled(ServeProtocol::S3Subset) {
+                verbs.push("PUT");
+            }
+            if self.writes_enabled(ServeProtocol::TzipMpuV1) {
+                verbs.push("POST");
+                verbs.push("DELETE");
+            }
+            return Ok(Reply::text(405, "method not allowed\n")
+                .header("Allow", &verbs.join(", ")));
         }
         let path = match percent_decode(req.url().split(['?', '#']).next().unwrap_or("")) {
             Some(p) => p.trim_start_matches('/').to_string(),
@@ -1478,10 +1764,9 @@ fn describe_mode(state: &ServeState) -> String {
         .map(|p| p.name())
         .collect();
     let any_writes = !state.read_only
-        && state
-            .serve_protocols
-            .iter()
-            .any(|p| matches!(p, ServeProtocol::S3Subset));
+        && state.serve_protocols.iter().any(|p| {
+            matches!(p, ServeProtocol::S3Subset | ServeProtocol::TzipMpuV1)
+        });
     let mode = if any_writes { "read-write" } else { "read-only" };
     format!("{} via [{}]", mode, names.join(", "))
 }
@@ -1491,6 +1776,37 @@ fn describe_mode(state: &ServeState) -> String {
 fn normalize_etag(raw: &str) -> String {
     raw.trim_matches('"').to_string()
 }
+
+/// True if `name` is a safe entry name to place under a staging
+/// dir — no absolute paths, no `..` components, no empty segments.
+/// Guards against a malicious client escaping the per-request
+/// tempdir via the URL. Not a ZIP-level security check (ZIP
+/// readers handle slips at extract time).
+fn is_safe_entry_name(name: &str) -> bool {
+    if name.starts_with('/') {
+        return false;
+    }
+    for seg in name.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false;
+        }
+    }
+    true
+}
+
+/// Open `archive_path`, parse CDR, return whether `entry_name`
+/// exists. Used by tzip-mpu-v1 for `If-None-Match: *` and
+/// pre-delete 404 checks. Not cached against the snapshot cache
+/// because this is on the write path — the commit_lock already
+/// serialises callers, so a fresh parse is cheap by comparison.
+fn entry_exists(archive_path: &std::path::Path, entry_name: &str) -> Result<bool> {
+    let f = File::open(archive_path)
+        .with_context(|| format!("open {}", archive_path.display()))?;
+    let arch = Archive::open_source(Box::new(f))
+        .with_context(|| format!("parse {}", archive_path.display()))?;
+    Ok(arch.lookup_entry_idx(entry_name).is_some())
+}
+
 
 /// XML-escape a string value we're interpolating into a response
 /// body. Covers only the five predefined entities — enough for
@@ -1671,6 +1987,22 @@ mod tests {
         assert_eq!(percent_decode("bad%2"), None);
         assert_eq!(percent_decode("bad%zz"), None);
         assert_eq!(url_path_encode("my archive.zip"), "my%20archive.zip");
+    }
+
+    #[test]
+    fn is_safe_entry_name_rejects_traversal() {
+        // Accepted
+        assert!(is_safe_entry_name("file.txt"));
+        assert!(is_safe_entry_name("sub/dir/file.txt"));
+        assert!(is_safe_entry_name("..foo"));
+        assert!(is_safe_entry_name("foo.."));
+        // Rejected
+        assert!(!is_safe_entry_name(""));
+        assert!(!is_safe_entry_name("/absolute"));
+        assert!(!is_safe_entry_name("a/../b"));
+        assert!(!is_safe_entry_name("a//b"));
+        assert!(!is_safe_entry_name(".."));
+        assert!(!is_safe_entry_name("./a"));
     }
 
     #[test]

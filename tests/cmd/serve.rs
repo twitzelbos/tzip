@@ -1018,3 +1018,184 @@ fn update_http_uses_mpu_upload_part_copy_for_large_prefix() {
     let cat_tail = tzip(tmp.path(), &["cat", &url, "new_input/tail.txt"]);
     assert_eq!(cat_tail.stdout, b"appended via MPU\n");
 }
+
+// ── tzip-mpu-v1: tzip-native entry verbs (#160 Phase 4a) ─────────────────
+
+#[test]
+fn serve_tzip_mpu_v1_add_entry_via_post() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(
+        &archive,
+        &["--serve-protocol", "tzip-v1", "--serve-protocol", "tzip-mpu-v1"],
+    );
+
+    // Snapshot the old ETag so we can verify it changes.
+    let (_, head) = fetch(agent().head(&srv.url));
+    let old_etag = head.header("ETag").unwrap().to_string();
+
+    let post_url = format!("{}/out.zip/_entries/new/added.txt", srv.root());
+    let resp = agent()
+        .post(&post_url)
+        .send_bytes(b"freshly added via tzip-mpu-v1\n")
+        .expect("POST _entries must succeed");
+    assert_eq!(resp.status(), 200);
+    let new_etag = resp.header("etag").unwrap().to_string();
+    assert_ne!(new_etag, old_etag);
+
+    // Read the new entry back via the tzip-v1 entry endpoint.
+    let get_url = format!("{}/out.zip/new/added.txt", srv.root());
+    let (code, r) = fetch(agent().get(&get_url));
+    assert_eq!(code, 200);
+    assert_eq!(body(r), b"freshly added via tzip-mpu-v1\n");
+}
+
+#[test]
+fn serve_tzip_mpu_v1_delete_entry_via_delete() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(
+        &archive,
+        &["--serve-protocol", "tzip-v1", "--serve-protocol", "tzip-mpu-v1"],
+    );
+
+    let del_url = format!("{}/out.zip/_entries/corpus/a.txt", srv.root());
+    let resp = agent().delete(&del_url).call().expect("DELETE must succeed");
+    assert_eq!(resp.status(), 200);
+
+    // The entry must now 404 via the tzip-v1 read endpoint.
+    let get_url = format!("{}/out.zip/corpus/a.txt", srv.root());
+    let (code, _) = fetch(agent().get(&get_url));
+    assert_eq!(code, 404);
+
+    // Other entries remain.
+    let (code, r) = fetch(agent().get(&format!("{}/out.zip/corpus/big.bin", srv.root())));
+    assert_eq!(code, 200);
+    assert_eq!(body(r), big_body());
+}
+
+#[test]
+fn serve_tzip_mpu_v1_add_honors_if_none_match_star() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(
+        &archive,
+        &["--serve-protocol", "tzip-mpu-v1"],
+    );
+
+    // `corpus/a.txt` already exists. If-None-Match: * must 412.
+    let post_url = format!("{}/out.zip/_entries/corpus/a.txt", srv.root());
+    let err = agent()
+        .post(&post_url)
+        .set("If-None-Match", "*")
+        .send_bytes(b"should not land\n")
+        .expect_err("If-None-Match: * on existing entry must 412");
+    match err {
+        ureq::Error::Status(code, _) => assert_eq!(code, 412),
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn serve_tzip_mpu_v1_add_honors_if_match() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+    let orig = fs::read(&archive).unwrap();
+
+    let srv = Server::start(&archive, &["--serve-protocol", "tzip-mpu-v1"]);
+
+    let post_url = format!("{}/out.zip/_entries/stale/add.txt", srv.root());
+    let err = agent()
+        .post(&post_url)
+        .set("If-Match", "\"stale-etag\"")
+        .send_bytes(b"wrong etag\n")
+        .expect_err("If-Match mismatch must 412");
+    match err {
+        ureq::Error::Status(code, _) => assert_eq!(code, 412),
+        other => panic!("unexpected error: {other}"),
+    }
+
+    let after = fs::read(&archive).unwrap();
+    assert_eq!(after, orig, "412 must not touch the archive");
+}
+
+#[test]
+fn serve_tzip_mpu_v1_delete_rejects_unknown_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+    let orig = fs::read(&archive).unwrap();
+
+    let srv = Server::start(&archive, &["--serve-protocol", "tzip-mpu-v1"]);
+
+    let del_url = format!("{}/out.zip/_entries/does/not/exist.txt", srv.root());
+    let err = agent()
+        .delete(&del_url)
+        .call()
+        .expect_err("DELETE of unknown entry must 404");
+    match err {
+        ureq::Error::Status(code, _) => assert_eq!(code, 404),
+        other => panic!("unexpected error: {other}"),
+    }
+
+    let after = fs::read(&archive).unwrap();
+    assert_eq!(after, orig, "404 must not touch the archive");
+}
+
+#[test]
+fn serve_tzip_mpu_v1_rejects_empty_segments() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(&archive, &["--serve-protocol", "tzip-mpu-v1"]);
+
+    // Double slash = empty path segment. Rejected by
+    // `is_safe_entry_name`, which also catches `..` segments that
+    // got past a client's URL normaliser. ureq passes `//` through
+    // verbatim; `..` it eagerly collapses, so we can't easily test
+    // the `..` branch end-to-end from a well-behaved HTTP client.
+    let post_url = format!("{}/out.zip/_entries/a//b.txt", srv.root());
+    let err = agent()
+        .post(&post_url)
+        .send_bytes(b"nope\n")
+        .expect_err("empty segment must 400");
+    match err {
+        ureq::Error::Status(code, _) => assert_eq!(code, 400),
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn serve_tzip_mpu_v1_disabled_without_protocol() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start_tzip_v1(&archive, &[]);
+
+    // POST to _entries without tzip-mpu-v1 enabled must 405.
+    let post_url = format!("{}/out.zip/_entries/x.txt", srv.root());
+    let err = agent()
+        .post(&post_url)
+        .send_bytes(b"nope\n")
+        .expect_err("POST without tzip-mpu-v1 must fail");
+    match err {
+        ureq::Error::Status(code, _) => assert_eq!(code, 405),
+        other => panic!("unexpected error: {other}"),
+    }
+}

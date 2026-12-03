@@ -1251,6 +1251,54 @@ fn update_http_single_file_add_prefers_tzip_mpu_v1() {
     assert_eq!(cat.stdout, b"hello a\n");
 }
 
+/// `tzip u URL staging-dir` where the staging dir has one file
+/// at a nested path (mirrors the shape mount commits take) also
+/// picks the tzip-mpu-v1 POST path. Entry name = the file's path
+/// relative to the staging dir root, preserving `/`.
+#[test]
+fn update_http_single_file_in_staging_dir_prefers_tzip_mpu_v1() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(
+        &archive,
+        &[
+            "--serve-protocol", "tzip-v1",
+            "--serve-protocol", "s3-subset",
+            "--serve-protocol", "tzip-mpu-v1",
+        ],
+    );
+    let url = format!("{}/out.zip", srv.root());
+
+    // Staging dir with exactly one file at a nested path — mirrors
+    // what mount's commit_internal hands run_update_http_serve.
+    let staging = tmp.path().join("staging");
+    fs::create_dir_all(staging.join("deep")).unwrap();
+    fs::write(staging.join("deep/edited.txt"), b"nested commit\n").unwrap();
+
+    let out = Command::new(tzip_bin())
+        .current_dir(tmp.path())
+        .args(["u", &url, "staging", "-q"])
+        .output()
+        .expect("spawn tzip u");
+    assert!(
+        out.status.success(),
+        "tzip u (staging dir -> tzip-mpu-v1 POST) failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Entry must land at the relative path under staging —
+    // "deep/edited.txt", NOT "staging/deep/edited.txt".
+    let cat = tzip(tmp.path(), &["cat", &url, "deep/edited.txt"]);
+    assert_eq!(cat.stdout, b"nested commit\n");
+
+    // Original corpus still readable.
+    let cat = tzip(tmp.path(), &["cat", &url, "corpus/a.txt"]);
+    assert_eq!(cat.stdout, b"hello a\n");
+}
+
 /// When the server DOESN'T advertise tzip-mpu-v1, a single-file
 /// add still works — it falls through to s3-subset MPU.
 #[test]

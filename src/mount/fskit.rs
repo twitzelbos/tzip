@@ -56,21 +56,11 @@ pub fn mount(opts: MountOptions) -> Result<()> {
     //   * local filesystem path — pipeline::run atomic-rename commit.
     //   * `s3://bucket/key` — multipart-upload + If-Match CAS commit
     //     via `update::run_update_s3`.
-    // Not supported for writes:
-    //   * `http://` / `https://` — no HTTP write wire protocol yet.
+    //   * `http(s)://host/archive.zip` — tzip-serve S3-subset commit
+    //     via `update_http::run_update_http_serve` (download → local
+    //     update → PUT with If-Match).
     if opts.write {
-        let is_http = opts.archive_spec.starts_with("http://")
-            || opts.archive_spec.starts_with("https://");
-        if is_http {
-            if !opts.quiet {
-                eprintln!(
-                    "tzip mount: --write ignored for http(s) archive; mount is read-only \
-                     (no HTTP write wire protocol yet; s3:// is supported)"
-                );
-            }
-        } else {
-            opt_parts.push("write".to_string());
-        }
+        opt_parts.push("write".to_string());
     }
     let opts_str = opt_parts.join(",");
 

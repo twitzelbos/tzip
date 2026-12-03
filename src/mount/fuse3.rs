@@ -38,29 +38,26 @@ pub fn mount(opts: MountOptions) -> Result<()> {
     // Writable targets:
     //   * local filesystem path — pipeline::run atomic-rename commit.
     //   * `s3://bucket/key` — multipart-upload + If-Match CAS commit,
-    //     via `update::run_update_s3`. The S3 writer already handles
-    //     atomic semantics server-side (`CompleteMultipartUpload`).
-    // Not supported for writes:
-    //   * `http://` / `https://` — no HTTP write wire protocol yet.
+    //     via `update::run_update_s3`. The S3 writer handles atomic
+    //     semantics server-side (`CompleteMultipartUpload`).
+    //   * `http(s)://host/archive.zip` — commits via `update_http::
+    //     run_update_http_serve` against a `tzip serve
+    //     --serve-protocol s3-subset` endpoint. Download → local
+    //     update → PUT with If-Match. 412 on concurrent modification.
     let is_s3 = opts.archive_spec.starts_with("s3://");
     let is_http = opts.archive_spec.starts_with("http://")
         || opts.archive_spec.starts_with("https://");
-    let writable = opts.write && (!is_http);
-    if opts.write && is_http && !opts.quiet {
-        eprintln!(
-            "tzip mount: --write ignored for http(s) archive; mount is read-only \
-             (no HTTP write wire protocol yet; s3:// is supported)"
-        );
-    }
+    let writable = opts.write;
 
     // Archive path we carry through to commit. For a local writable
     // mount we canonicalize so the commit path still resolves after
-    // commit() chdirs into its staging tempdir. For s3:// we keep
-    // the URL verbatim — `update::run_update_s3` parses it back.
-    let archive_path = if writable && !is_s3 {
+    // commit() chdirs into its staging tempdir. For s3:// and
+    // http(s):// we keep the URL verbatim — the matching dispatch
+    // branch parses it back.
+    let archive_path = if writable && !is_s3 && !is_http {
         std::fs::canonicalize(&opts.archive_spec)
             .with_context(|| format!("canonicalize archive path {}", opts.archive_spec))?
-    } else if writable && is_s3 {
+    } else if writable && (is_s3 || is_http) {
         PathBuf::from(&opts.archive_spec)
     } else {
         PathBuf::new()

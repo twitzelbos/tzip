@@ -1211,12 +1211,12 @@ Semantics (same on both platforms):
 - **Writable targets:** local files, and `s3://bucket/key.zip` on
   Linux FUSE3 (commit routes through the S3 writer's multipart
   upload + `If-Match` CAS — the live object is swapped atomically
-  server-side). `http(s)://` targets stay read-only because the
-  mount client side of the HTTP write protocol hasn't shipped yet:
-  `tzip serve --serve-protocol s3-subset` provides the server
-  half (#160 phase 1), Phase 3 wires `tzip mount http(s)://…
-  --write` into it. The downgrade is noted on stderr at mount
-  startup.
+  server-side). `http(s)://host/archive.zip` targets are writable
+  when the server is `tzip serve --serve-protocol s3-subset`:
+  commit routes through `update_http::run_update_http_serve`
+  (download → local update → PUT with `If-Match`; 412 on
+  concurrent modification). Phase 3b will add MPU-optimized
+  commits so large archives don't need to round-trip every byte.
 
 ### Platform support
 

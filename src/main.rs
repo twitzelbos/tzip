@@ -6,7 +6,7 @@
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches};
 
-use tzip::{aggregate, bench, cli, diff, find, grep, hash, jq, mount, pipeline, query, reader, serve, tail, update, update_s3};
+use tzip::{aggregate, bench, cli, diff, find, grep, hash, jq, mount, pipeline, query, reader, serve, tail, update, update_http, update_s3};
 
 fn main() -> Result<()> {
     // Restore Unix's default SIGPIPE behaviour: when stdout
@@ -48,6 +48,8 @@ fn main() -> Result<()> {
             // the atomic swap, `If-Match` provides the CAS.
             if update_s3::is_s3_archive(&opts.archive) {
                 update_s3::run_update_s3(opts)
+            } else if update_http::is_http_archive(&opts.archive) {
+                update_http::run_update_http_serve(opts)
             } else if opts.archive.exists() {
                 update::run_update(opts)
             } else {

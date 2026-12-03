@@ -464,23 +464,6 @@ fn http_rejected_for_create() {
 }
 
 #[test]
-fn http_rejected_for_update() {
-    let tmp = tempfile::tempdir().unwrap();
-    fs::write(tmp.path().join("a.txt"), b"a\n").unwrap();
-    let (ok, _stdout, stderr) = tzip_run(
-        tmp.path(),
-        &["u", "http://example.invalid/out.zip", "a.txt"],
-    );
-    assert!(!ok, "update should refuse URL targets");
-    assert!(
-        stderr.to_lowercase().contains("remote")
-            || stderr.to_lowercase().contains("not supported")
-            || stderr.to_lowercase().contains("url"),
-        "expected a clear remote-write error, got: {stderr}"
-    );
-}
-
-#[test]
 fn http_adaptive_prefetch_shrinks_range_gets_on_large_archive() {
     // The adaptive prefetch window doubles on sequential access
     // up to 16 MiB. A listing of a 400-entry archive forces a

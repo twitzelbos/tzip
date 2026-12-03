@@ -59,6 +59,40 @@ pub struct ServeOptions {
     pub threads: usize,
     pub quiet: bool,
     pub verbose: bool,
+    /// Protocols enabled for mutation requests. Empty means the
+    /// server stays strictly read-only (pre-#160 behaviour). A
+    /// non-empty list AND `read_only == false` makes the server
+    /// accept writes via any of the enabled protocols.
+    pub serve_protocols: Vec<ServeProtocol>,
+    /// Force every enabled protocol into read-only mode. Useful
+    /// when a protocol is enabled for its READs but writes should
+    /// be rejected (staging / demos).
+    pub read_only: bool,
+}
+
+/// Wire protocols `tzip serve` can speak. See #160 for the
+/// three-adapter plan — v1 lands `S3Subset`; WebDAV and
+/// TzipMpuV1 track as follow-ups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServeProtocol {
+    /// Minimum S3 REST verbs for an atomic archive replace +
+    /// multipart commit. Client-side: any S3 writer (including
+    /// tzip's own `src/update/s3.rs`) can point at
+    /// `http://host:port` and treat the archive as an S3 object.
+    S3Subset,
+}
+
+impl ServeProtocol {
+    /// Case-insensitive parse from the CLI `--serve-protocol` flag.
+    pub fn parse(name: &str) -> Result<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "s3-subset" | "s3_subset" | "s3" => Ok(Self::S3Subset),
+            other => bail!(
+                "unknown --serve-protocol {:?}; known protocols: s3-subset",
+                other
+            ),
+        }
+    }
 }
 
 pub fn run(opts: ServeOptions) -> Result<()> {
@@ -89,6 +123,9 @@ pub fn run(opts: ServeOptions) -> Result<()> {
         password: opts.password,
         verbose: opts.verbose,
         snapshot: Mutex::new(None),
+        serve_protocols: opts.serve_protocols.clone(),
+        read_only: opts.read_only,
+        commit_lock: Mutex::new(()),
     });
     // Parse the CDR up front so a corrupt / multi-disk / missing
     // archive fails at startup instead of on the first request.
@@ -105,9 +142,10 @@ pub fn run(opts: ServeOptions) -> Result<()> {
         .ok_or_else(|| anyhow!("listener is not an IP socket"))?;
     if !opts.quiet {
         log!(
-            "tzip serve: http://{}/{} (read-only; Ctrl-C to stop)",
+            "tzip serve: http://{}/{} ({}; Ctrl-C to stop)",
             addr,
-            url_path_encode(&state.basename)
+            url_path_encode(&state.basename),
+            describe_mode(&state),
         );
     }
 
@@ -179,6 +217,31 @@ struct ServeState {
     password: Option<String>,
     verbose: bool,
     snapshot: Mutex<Option<Arc<Snapshot>>>,
+    /// Enabled mutation protocols — populated from
+    /// `--serve-protocol` CLI flags. Empty means strict RO.
+    serve_protocols: Vec<ServeProtocol>,
+    /// Force every enabled protocol into RO mode.
+    read_only: bool,
+    /// Serialises archive-commit operations so two concurrent
+    /// mutators can't race on the atomic rename. The lock is
+    /// held across request-body read + validate + rename, so a
+    /// long upload blocks a second one until the first finishes.
+    commit_lock: Mutex<()>,
+}
+
+impl ServeState {
+    /// True when we accept write-side requests at all.
+    #[allow(dead_code)]
+    fn writes_enabled(&self) -> bool {
+        !self.read_only && !self.serve_protocols.is_empty()
+    }
+
+    /// True when protocol `p` is enabled AND the server isn't
+    /// forced read-only.
+    #[allow(dead_code)]
+    fn protocol_enabled(&self, p: ServeProtocol) -> bool {
+        !self.read_only && self.serve_protocols.contains(&p)
+    }
 }
 
 /// Resolved request target.
@@ -237,9 +300,34 @@ impl ServeState {
         Ok(Target::Entry(arch.entry(idx).clone()))
     }
 
-    fn handle(&self, req: tiny_http::Request) {
+    fn handle(&self, mut req: tiny_http::Request) {
         let method = req.method().clone();
         let url = req.url().to_string();
+
+        // Write-side dispatch, inlined per protocol. Each enabled
+        // protocol gets a chance to claim the request before the
+        // read-side dispatcher runs (which would reject it as 405).
+        if self.protocol_enabled(ServeProtocol::S3Subset)
+            && req.method() == &tiny_http::Method::Put
+        {
+            let reply = self.s3_subset_put(&mut req).unwrap_or_else(|e| {
+                log!("tzip serve: {} {} s3-subset: {:#}", method, url, e);
+                Reply::text(500, &format!("{:#}\n", e))
+            });
+            if self.verbose {
+                log!(
+                    "tzip serve: {} {} -> {} (s3-subset)",
+                    method,
+                    url,
+                    reply.status
+                );
+            }
+            if let Err(e) = reply.send(req) {
+                log!("tzip serve: send {} {} failed: {}", method, url, e);
+            }
+            return;
+        }
+
         let reply = self.build_reply(&req).unwrap_or_else(|e| {
             log!("tzip serve: {} {}: {:#}", method, url, e);
             Reply::text(500, &format!("{:#}\n", e))
@@ -295,6 +383,94 @@ impl ServeState {
                 self.serve_entry(file, re, plan, &etag, req.method() == &Method::Head)
             }
         }
+    }
+
+    /// S3-subset `PutObject` handler — Phase 1 scope of #160.
+    /// Reads the request body into a staging tempfile under the
+    /// commit lock, validates it parses as a ZIP archive, then
+    /// atomic-renames over the live archive. Honours `If-Match`:
+    /// a mismatch returns 412 without touching anything.
+    ///
+    /// Phase 2 will extend this with multipart verbs (`CreateMPU`,
+    /// `UploadPart`, `UploadPartCopy`, `CompleteMPU`, `AbortMPU`,
+    /// `ListParts`) so large archives can commit without re-pushing
+    /// the whole file each time.
+    fn s3_subset_put(&self, req: &mut tiny_http::Request) -> Result<Reply> {
+        let if_match = req
+            .headers()
+            .iter()
+            .find(|h| {
+                h.field.as_str().as_str().eq_ignore_ascii_case("if-match")
+            })
+            .map(|h| normalize_etag(h.value.as_str()));
+
+        // Serialise commits so two concurrent PUTs can't both race
+        // on the atomic rename. Held across body read + validate +
+        // rename, so a long upload blocks a second one.
+        let _guard = self
+            .commit_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        // Current ETag for the CAS check.
+        let (_file, id) = self.open_current()?;
+        let current_etag = normalize_etag(&id.etag());
+        if let Some(wanted) = if_match {
+            if wanted != current_etag {
+                return Ok(Reply::text(
+                    412,
+                    &format!(
+                        "s3-subset: If-Match {} doesn't match current \
+                         ETag {}\n",
+                        wanted, current_etag,
+                    ),
+                ));
+            }
+        }
+
+        // Stage body to a tempfile in the archive's parent dir so
+        // the atomic rename works on any POSIX filesystem.
+        let parent = self
+            .path
+            .parent()
+            .ok_or_else(|| anyhow!("archive has no parent dir"))?;
+        let mut staging = tempfile::NamedTempFile::new_in(parent)
+            .with_context(|| {
+                format!("stage body in {}", parent.display())
+            })?;
+        let mut body = req.as_reader();
+        std::io::copy(&mut body, staging.as_file_mut())
+            .context("read PUT body into staging file")?;
+        staging
+            .as_file_mut()
+            .sync_all()
+            .context("fsync staging file")?;
+
+        // Validate: the uploaded bytes must parse as a ZIP. Rejects
+        // a buggy client that uploaded non-ZIP data before we
+        // overwrite the live archive.
+        {
+            let f = File::open(staging.path())
+                .context("re-open staging to validate")?;
+            let _ = Archive::open_source(Box::new(f))
+                .context("validate uploaded bytes as a ZIP archive")?;
+        }
+
+        // Atomic swap. `persist` → `rename(2)`.
+        staging
+            .persist(&self.path)
+            .map_err(|e| e.error)
+            .with_context(|| {
+                format!("atomic rename over {}", self.path.display())
+            })?;
+
+        // Invalidate snapshot cache so the next GET re-stats + re-
+        // parses from the just-written file.
+        *self.snapshot.lock().unwrap() = None;
+
+        let (_, new_id) = self.open_current()?;
+        let new_etag = new_id.etag();
+        Ok(Reply::text(200, "").header("ETag", &new_etag))
     }
 
     fn serve_entry(
@@ -657,6 +833,33 @@ fn url_path_encode(s: &str) -> String {
         }
     }
     out
+}
+
+/// One-liner for the startup banner: "read-only" if no mutation
+/// protocols enabled or `--read-only` was set, otherwise a
+/// comma-list of protocol names in brackets.
+fn describe_mode(state: &ServeState) -> String {
+    if state.serve_protocols.is_empty() {
+        return "read-only".to_string();
+    }
+    let names: Vec<&str> = state
+        .serve_protocols
+        .iter()
+        .map(|p| match p {
+            ServeProtocol::S3Subset => "s3-subset",
+        })
+        .collect();
+    if state.read_only {
+        format!("read-only via [{}]", names.join(", "))
+    } else {
+        format!("read-write via [{}]", names.join(", "))
+    }
+}
+
+/// Normalise an ETag for comparison by stripping outer quotes.
+/// Used by the S3-subset PutObject If-Match check.
+fn normalize_etag(raw: &str) -> String {
+    raw.trim_matches('"').to_string()
 }
 
 #[cfg(test)]

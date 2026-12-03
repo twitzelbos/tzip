@@ -869,3 +869,90 @@ fn serve_s3_subset_mpu_disabled_without_protocol() {
         other => panic!("unexpected error: {other}"),
     }
 }
+
+// ── `tzip u http://…` client-side path (#160 Phase 3) ────────────────────
+
+/// `tzip u http://host:port/out.zip corpus/` against a live
+/// `tzip serve --serve-protocol s3-subset` must mutate the live
+/// server archive atomically.
+#[test]
+fn update_http_adds_new_entry_via_tzip_serve() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+    let orig_bytes = fs::read(&archive).unwrap();
+
+    let srv = Server::start(&archive, &["--serve-protocol", "s3-subset"]);
+
+    // Stage a NEW file to append.
+    let new_root = tmp.path().join("new_input");
+    fs::create_dir_all(&new_root).unwrap();
+    fs::write(new_root.join("appended.txt"), b"added over http\n").unwrap();
+
+    // `tzip u http://.../out.zip new_input/` — exercises the
+    // `update_http::run_update_http_serve` dispatch in main.rs.
+    let url = format!("{}/out.zip", srv.root());
+    let out = Command::new(tzip_bin())
+        .current_dir(tmp.path())
+        .args(["u", &url, "new_input", "-q"])
+        .output()
+        .expect("spawn tzip u");
+    assert!(
+        out.status.success(),
+        "tzip u failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Server archive must have grown and contain the new entry.
+    let after_bytes = fs::read(&archive).unwrap();
+    assert_ne!(after_bytes, orig_bytes, "archive bytes must change");
+
+    // Read the new entry back via tzip cat over HTTP.
+    let cat = tzip(
+        tmp.path(),
+        &["cat", &url, "new_input/appended.txt"],
+    );
+    assert_eq!(cat.stdout, b"added over http\n");
+
+    // Original corpus entries still readable.
+    let cat = tzip(tmp.path(), &["cat", &url, "corpus/a.txt"]);
+    assert_eq!(cat.stdout, b"hello a\n");
+}
+
+#[test]
+fn update_http_rejected_without_s3_subset() {
+    // tzip-v1 is read-only; `tzip u http://.../out.zip` must fail
+    // because the server refuses PUT.
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+    let orig = fs::read(&archive).unwrap();
+
+    let srv = Server::start_tzip_v1(&archive, &[]);
+
+    let new_root = tmp.path().join("new_input");
+    fs::create_dir_all(&new_root).unwrap();
+    fs::write(new_root.join("nope.txt"), b"x\n").unwrap();
+
+    let url = format!("{}/out.zip", srv.root());
+    let out = Command::new(tzip_bin())
+        .current_dir(tmp.path())
+        .args(["u", &url, "new_input", "-q"])
+        .output()
+        .expect("spawn tzip u");
+    assert!(
+        !out.status.success(),
+        "tzip u must fail when server is RO"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("405") || stderr.contains("Method Not Allowed"),
+        "error should mention 405; got: {stderr}"
+    );
+
+    // Archive on disk untouched.
+    let after = fs::read(&archive).unwrap();
+    assert_eq!(after, orig);
+}

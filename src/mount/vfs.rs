@@ -1178,12 +1178,17 @@ impl VirtualFs {
         //   * `s3://bucket/key.zip` → multipart-upload commit via
         //     the S3 writer (`CompleteMultipartUpload` + If-Match
         //     CAS gives atomic server-side swap).
+        //   * `http(s)://host/path.zip` → tzip-serve S3-subset
+        //     commit via `update_http::run_update_http_serve`
+        //     (download → local update → PUT with If-Match).
         //   * existing local file → `run_update` (truncate-append or
         //     rebuild-and-atomic-rename).
         //   * otherwise → `pipeline::run` (create).
         let run_result = crate::walker::with_empty_archive_prefix(|| {
             if opts.update && crate::update_s3::is_s3_archive(&opts.archive) {
                 crate::update_s3::run_update_s3(opts)
+            } else if opts.update && crate::update_http::is_http_archive(&opts.archive) {
+                crate::update_http::run_update_http_serve(opts)
             } else if opts.update && opts.archive.exists() {
                 crate::update::run_update(opts)
             } else {

@@ -23,6 +23,8 @@ pub mod sevenz;
 pub mod update;
 #[path = "update/s3.rs"]
 pub mod update_s3;
+#[path = "update/http.rs"]
+pub mod update_http;
 
 // ── OS / platform (`src/platform/mod.rs` is the base platform module) ─────
 pub mod platform;

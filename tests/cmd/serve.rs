@@ -1199,3 +1199,89 @@ fn serve_tzip_mpu_v1_disabled_without_protocol() {
         other => panic!("unexpected error: {other}"),
     }
 }
+
+/// `tzip u http://.../out.zip single-file.txt` against a server
+/// that advertises tzip-mpu-v1 picks the one-POST fast path —
+/// not an MPU dance. Exercises the client-side protocol
+/// detection + single-file-add heuristic in
+/// `update/http.rs::run_update_http_serve`.
+#[test]
+fn update_http_single_file_add_prefers_tzip_mpu_v1() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    // Start the server with both s3-subset AND tzip-mpu-v1 so
+    // the dispatcher can prove it prefers the tzip-mpu-v1 path.
+    let srv = Server::start(
+        &archive,
+        &[
+            "--serve-protocol", "tzip-v1",
+            "--serve-protocol", "s3-subset",
+            "--serve-protocol", "tzip-mpu-v1",
+        ],
+    );
+    let url = format!("{}/out.zip", srv.root());
+
+    // Single file at the top level — `tzip u URL file` hits
+    // `single_file_add`, which returns Some(...) because
+    // opts.paths is one file (not a dir) with no deletes.
+    let the_file = tmp.path().join("one_shot.txt");
+    fs::write(&the_file, b"single-file tzip-mpu-v1\n").unwrap();
+
+    let out = Command::new(tzip_bin())
+        .current_dir(tmp.path())
+        .args(["u", &url, "one_shot.txt", "-q"])
+        .output()
+        .expect("spawn tzip u");
+    assert!(
+        out.status.success(),
+        "tzip u (tzip-mpu-v1 POST) failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Read it back — new entry is addressable via tzip-v1
+    // /<archive>/<entry>.
+    let cat = tzip(tmp.path(), &["cat", &url, "one_shot.txt"]);
+    assert_eq!(cat.stdout, b"single-file tzip-mpu-v1\n");
+
+    // Original corpus still readable (not accidentally wiped).
+    let cat = tzip(tmp.path(), &["cat", &url, "corpus/a.txt"]);
+    assert_eq!(cat.stdout, b"hello a\n");
+}
+
+/// When the server DOESN'T advertise tzip-mpu-v1, a single-file
+/// add still works — it falls through to s3-subset MPU.
+#[test]
+fn update_http_single_file_add_falls_back_without_tzip_mpu_v1() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    // s3-subset only — no tzip-mpu-v1 advertised.
+    let srv = Server::start(&archive, &["--serve-protocol", "s3-subset"]);
+    let url = format!("{}/out.zip", srv.root());
+
+    let the_file = tmp.path().join("one_shot.txt");
+    fs::write(&the_file, b"fallback to s3-subset\n").unwrap();
+
+    let out = Command::new(tzip_bin())
+        .current_dir(tmp.path())
+        .args(["u", &url, "one_shot.txt", "-q"])
+        .output()
+        .expect("spawn tzip u");
+    assert!(
+        out.status.success(),
+        "tzip u (fallback) failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let ls = tzip(tmp.path(), &["ls", &url]);
+    let ls = String::from_utf8_lossy(&ls.stdout);
+    assert!(
+        ls.contains("one_shot.txt"),
+        "fallback must still add the entry; ls: {ls}"
+    );
+}

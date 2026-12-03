@@ -326,6 +326,13 @@ impl ServeState {
         !self.read_only && self.protocol_enabled(p)
     }
 
+    /// Comma-joined list for the `X-Tzip-Serve-Protocols`
+    /// response header. Client-side tzip-mpu-v1 adoption probes
+    /// this on HEAD to pick its wire protocol.
+    fn protocols_header_value(&self) -> String {
+        self.serve_protocols.iter().map(|p| p.name()).collect::<Vec<_>>().join(", ")
+    }
+
     /// Base staging directory for in-flight MPUs. Sibling to the
     /// archive so part files share the same filesystem (lets
     /// Complete rename from part → tempfile → live archive without
@@ -444,6 +451,7 @@ impl ServeState {
     fn handle(&self, mut req: tiny_http::Request) {
         let method = req.method().clone();
         let url = req.url().to_string();
+        let protos = self.protocols_header_value();
 
         // Route to tzip-mpu-v1 first — its paths live under the
         // reserved `/_entries/` namespace and would otherwise
@@ -453,10 +461,12 @@ impl ServeState {
             if let Some(reply_result) =
                 self.tzip_mpu_v1_dispatch(&method, &url, &mut req)
             {
-                let reply = reply_result.unwrap_or_else(|e| {
-                    log!("tzip serve: {} {} tzip-mpu-v1: {:#}", method, url, e);
-                    Reply::text(500, &format!("{:#}\n", e))
-                });
+                let reply = reply_result
+                    .unwrap_or_else(|e| {
+                        log!("tzip serve: {} {} tzip-mpu-v1: {:#}", method, url, e);
+                        Reply::text(500, &format!("{:#}\n", e))
+                    })
+                    .header("X-Tzip-Serve-Protocols", &protos);
                 if self.verbose {
                     log!(
                         "tzip serve: {} {} -> {} (tzip-mpu-v1)",
@@ -478,10 +488,12 @@ impl ServeState {
         // read-side dispatcher below takes over.
         if self.writes_enabled(ServeProtocol::S3Subset) {
             if let Some(reply_result) = self.s3_subset_dispatch(&method, &url, &mut req) {
-                let reply = reply_result.unwrap_or_else(|e| {
-                    log!("tzip serve: {} {} s3-subset: {:#}", method, url, e);
-                    Reply::text(500, &format!("{:#}\n", e))
-                });
+                let reply = reply_result
+                    .unwrap_or_else(|e| {
+                        log!("tzip serve: {} {} s3-subset: {:#}", method, url, e);
+                        Reply::text(500, &format!("{:#}\n", e))
+                    })
+                    .header("X-Tzip-Serve-Protocols", &protos);
                 if self.verbose {
                     log!(
                         "tzip serve: {} {} -> {} (s3-subset)",
@@ -497,10 +509,13 @@ impl ServeState {
             }
         }
 
-        let reply = self.build_reply(&req).unwrap_or_else(|e| {
-            log!("tzip serve: {} {}: {:#}", method, url, e);
-            Reply::text(500, &format!("{:#}\n", e))
-        });
+        let reply = self
+            .build_reply(&req)
+            .unwrap_or_else(|e| {
+                log!("tzip serve: {} {}: {:#}", method, url, e);
+                Reply::text(500, &format!("{:#}\n", e))
+            })
+            .header("X-Tzip-Serve-Protocols", &protos);
         if self.verbose {
             log!("tzip serve: {} {} -> {}", method, url, reply.status);
         }
@@ -546,19 +561,10 @@ impl ServeState {
         }
     }
 
-    /// Route a tzip-mpu-v1 request. Returns `Some(reply)` when the
-    /// URL path lives under `/<archive>/_entries/` (the tzip-native
-    /// entry namespace); returns `None` otherwise so the other
-    /// protocols can take a swing.
-    ///
-    /// Shapes:
-    ///
-    ///   * `POST   /<archive>/_entries/<name>` → add/replace one entry
-    ///   * `DELETE /<archive>/_entries/<name>` → remove one entry
-    ///
-    /// The bare `/_entries/<name>` form (without the archive prefix)
-    /// is also accepted, to match the `/<entry>` convenience in
-    /// tzip-v1 for prefix-stripping reverse proxies.
+    /// Route a tzip-mpu-v1 request (URL path under
+    /// `/<archive>/_entries/` or the bare `/_entries/` form for
+    /// prefix-stripping proxies). `POST` adds/replaces one entry;
+    /// `DELETE` removes one.
     fn tzip_mpu_v1_dispatch(
         &self,
         method: &tiny_http::Method,
@@ -596,19 +602,10 @@ impl ServeState {
         }
     }
 
-    /// `POST /<archive>/_entries/<name>` — add one entry.
-    ///
-    /// Body: raw entry bytes. The server compresses + (optionally)
-    /// encrypts them using the configured defaults (deflate; the
-    /// `--password` set at server start, if any).
-    ///
-    /// Headers:
-    /// - `If-Match: <etag>` — reject with 412 if the live archive's
-    ///   ETag doesn't match.
-    /// - `If-None-Match: *` — reject with 412 if the entry already
-    ///   exists in the archive.
-    ///
-    /// Response: 200 with `ETag: <new-archive-etag>`.
+    /// Add one entry. Body = raw bytes; server deflates and
+    /// (if `--password` is set) encrypts. Honors `If-Match`
+    /// (412 on ETag mismatch) and `If-None-Match: *` (412 if
+    /// the entry already exists). Response: 200 + new ETag.
     fn tzip_mpu_v1_put_entry(
         &self,
         req: &mut tiny_http::Request,

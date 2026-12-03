@@ -558,9 +558,15 @@ pub struct ServeArgs {
     ///     tzip's own HTTP readers (`ls`, `cat`, `x`, `grep`,
     ///     `mount`) rely on. Read-only.
     ///   * `s3-subset` — S3 REST subset: raw archive object with
-    ///     Range reads + `PutObject` with `If-Match` CAS for atomic
-    ///     replace. No per-entry endpoint. Phase 2 of #160 extends
-    ///     with multipart verbs.
+    ///     Range reads + `PutObject` / full multipart with
+    ///     `If-Match` CAS for atomic replace or large-archive
+    ///     edits. No per-entry endpoint.
+    ///   * `tzip-mpu-v1` — tzip-native entry verbs:
+    ///     `POST /<archive>/_entries/<name>` adds one entry,
+    ///     `DELETE /<archive>/_entries/<name>` removes one. Server
+    ///     handles the CDR work; clients doing small mount commits
+    ///     skip the CDR-parse-and-re-encode work s3-subset forces.
+    ///     Supports `If-Match` and `If-None-Match: *` CAS.
     ///
     /// For today's #159 read-only behaviour pass
     /// `--serve-protocol tzip-v1`. To stack them,

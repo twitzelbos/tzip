@@ -52,10 +52,89 @@ use std::sync::Arc;
 use crate::walker::{self, WalkOpts, WorkItem};
 use crate::options::Options;
 use crate::progress::Progress;
+use crate::sources::http::HttpSource;
 use crate::sources::s3::S3Source;
+use crate::sources::ReadSeek;
 use crate::sources::s3_write::{S3Target, CompletedPart, MAX_COPY_PART_SIZE, MIN_PART_SIZE};
 use crate::zipreader::Archive;
 use crate::zipwriter::ZipWriter;
+
+/// Which remote backend an MPU-based update targets.
+///
+/// `run_update_s3`/`run_update_http_serve_mpu` route every `S3Source`
+/// and `S3Target` open through this enum, so the orchestration code
+/// below stays scheme-agnostic. tzip serve's S3-subset wire protocol
+/// is close enough to real S3 that both backends use the same
+/// `S3Target` (the tzip-serve variant signs with placeholder
+/// credentials — the server ignores Authorization).
+pub enum RemoteBackend {
+    /// `spec` is the string after `s3://` (e.g. `bucket/key.zip`).
+    S3 { spec: String },
+    /// `url` is the full `http[s]://host[:port]/path...` URL of
+    /// the archive served by `tzip serve --serve-protocol s3-subset`.
+    TzipServe { url: String },
+}
+
+impl RemoteBackend {
+    /// Pick the right backend from an `opts.archive` path. Callers
+    /// that know the scheme can construct a variant directly.
+    pub fn from_archive_path(path: &Path) -> Result<Self> {
+        let s = path.to_string_lossy();
+        if let Some(rest) = s.strip_prefix("s3://") {
+            Ok(Self::S3 { spec: rest.to_string() })
+        } else if s.starts_with("http://") || s.starts_with("https://") {
+            Ok(Self::TzipServe { url: s.to_string() })
+        } else {
+            bail!(
+                "RemoteBackend requires an s3:// or http(s):// archive URL, got {}",
+                s
+            )
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::S3 { .. } => "s3",
+            Self::TzipServe { .. } => "tzip-serve",
+        }
+    }
+
+    /// Open the source for the initial CDR parse. Returns the
+    /// source (as a type-erased Read+Seek), its ETag/fingerprint,
+    /// and a URL-form string for logging.
+    fn open_source_initial(&self) -> Result<(Box<dyn ReadSeek>, Option<String>, String)> {
+        match self {
+            Self::S3 { spec } => {
+                let s = S3Source::open(spec)?;
+                let etag = s.fingerprint().map(|v| v.to_string());
+                let url = s.url();
+                Ok((Box::new(s), etag, url))
+            }
+            Self::TzipServe { url } => {
+                let s = HttpSource::open(url)?;
+                let etag = s.fingerprint().map(|v| v.to_string());
+                let u = s.url().to_string();
+                Ok((Box::new(s), etag, u))
+            }
+        }
+    }
+
+    /// Re-open the source with a pre-known length — skips the
+    /// HEAD probe that `open_source_initial` does.
+    fn open_source_with_len(&self, len: u64) -> Result<Box<dyn ReadSeek>> {
+        match self {
+            Self::S3 { spec } => Ok(Box::new(S3Source::open_with_len(spec, len)?)),
+            Self::TzipServe { url } => Ok(Box::new(HttpSource::open_with_len(url, len)?)),
+        }
+    }
+
+    fn open_target(&self) -> Result<S3Target> {
+        match self {
+            Self::S3 { spec } => S3Target::open(spec),
+            Self::TzipServe { url } => S3Target::open_tzip_serve(url),
+        }
+    }
+}
 
 /// How large an `UploadPart` body we send per round trip. 16 MiB is
 /// a middle ground: large enough to keep SigV4 signing amortised
@@ -87,54 +166,78 @@ pub fn is_s3_archive(archive: &Path) -> bool {
     archive.to_string_lossy().starts_with("s3://")
 }
 
-/// Append-mode update on an `s3://` archive. Mirrors the shape of
-/// `update::run_update_append` for the local case — the atomicity
-/// story differs but the ZIP-level invariants are the same:
-/// everything before the old CDR stays byte-identical, the new
-/// CDR lists both old and new entries with their original
-/// `lfh_offset`s, and AES envelopes on kept entries are
-/// server-side copied without touching plaintext.
+/// Append-mode update on an `s3://` archive. Thin public wrapper
+/// that builds the `RemoteBackend::S3` variant and delegates to
+/// `run_update_remote_mpu`.
 pub fn run_update_s3(opts: Options) -> Result<()> {
+    let backend = RemoteBackend::from_archive_path(&opts.archive)?;
+    run_update_remote_mpu(opts, backend)
+}
+
+/// Same orchestration pointed at a `tzip serve --serve-protocol
+/// s3-subset` HTTP(S) endpoint instead of real S3. Used by
+/// `update_http::run_update_http_serve` when MPU is applicable
+/// (no `--atomic`, no `--sort`) to avoid round-tripping the kept
+/// prefix bytes.
+pub fn run_update_http_serve_mpu(opts: Options) -> Result<()> {
+    let backend = RemoteBackend::from_archive_path(&opts.archive)?;
+    if !matches!(backend, RemoteBackend::TzipServe { .. }) {
+        bail!(
+            "run_update_http_serve_mpu requires an http(s):// archive URL, got {}",
+            opts.archive.display()
+        );
+    }
+    run_update_remote_mpu(opts, backend)
+}
+
+/// MPU-based append update on a remote archive. Mirrors the shape
+/// of `update::run_update_append` for the local case — the
+/// atomicity story differs but the ZIP-level invariants are the
+/// same: everything before the old CDR stays byte-identical, the
+/// new CDR lists both old and new entries with their original
+/// `lfh_offset`s, and AES envelopes on kept entries are server-
+/// side copied without touching plaintext.
+///
+/// Backend-agnostic between `s3://` (real S3) and `http(s)://`
+/// (tzip serve S3-subset) — see [`RemoteBackend`].
+fn run_update_remote_mpu(opts: Options, backend: RemoteBackend) -> Result<()> {
     let archive_url = opts.archive.to_string_lossy().to_string();
-    let spec = archive_url
-        .strip_prefix("s3://")
-        .ok_or_else(|| anyhow!("not an s3 URL: {}", archive_url))?;
 
     // ── Scope enforcement ─────────────────────────────────────
-    // --delete is now supported (this change). --atomic / --sort
-    // still aren't — see module-level docs.
+    // --delete is supported. --atomic / --sort are not — see
+    // module-level docs.
     if opts.atomic {
         bail!(
-            "tzip u on s3:// archives: --atomic is implicit (CompleteMultipartUpload \
-             is an atomic CAS) — drop the flag"
+            "tzip u on remote archives ({}): --atomic is implicit \
+             (CompleteMultipartUpload is an atomic CAS) — drop the flag",
+            backend.label()
         );
     }
     if opts.sort {
         bail!(
-            "tzip u on s3:// archives: --sort is not supported in v1 \
-             (would require rebuilding over the kept bytes)"
+            "tzip u on remote archives ({}): --sort is not supported in v1 \
+             (would require rebuilding over the kept bytes)",
+            backend.label()
         );
     }
 
     // ── 1. Open archive; capture ETag + cd_offset + tail ─────
-    let source = S3Source::open(spec)
-        .with_context(|| format!("open s3 archive {}", archive_url))?;
-    let source_etag = source
-        .fingerprint()
-        .ok_or_else(|| {
-            anyhow!(
-                "s3 object {} returned no ETag; If-Match conditional writes won't work. \
-                 MinIO / LocalStack with ETag stripped are not supported.",
-                archive_url
-            )
-        })?
-        .to_string();
-    let object_url = source.url();
+    let (source, maybe_etag, object_url) = backend
+        .open_source_initial()
+        .with_context(|| format!("open remote archive {}", archive_url))?;
+    let source_etag = maybe_etag.ok_or_else(|| {
+        anyhow!(
+            "remote object {} returned no ETag; If-Match conditional writes \
+             won't work. MinIO / LocalStack with ETag stripped are not \
+             supported; a proxy stripping ETag is also incompatible.",
+            archive_url
+        )
+    })?;
 
     // `Archive::open_source` consumes the source, so we reopen for
     // the tail snapshot. Alternative: open once, snapshot while we
     // still own it. Do the single-open form.
-    let mut arch = Archive::open_source(Box::new(source))
+    let mut arch = Archive::open_source(source)
         .with_context(|| format!("parse CDR of {}", archive_url))?;
 
     let cd_offset = arch.cd_offset();
@@ -234,14 +337,15 @@ pub fn run_update_s3(opts: Options) -> Result<()> {
 
     // ── Delete path — takes over whenever at least one entry matched ──
     if !delete_matches.is_empty() {
-        let target = S3Target::open(spec)
-            .with_context(|| format!("open s3 target for {}", archive_url))?;
+        let target = backend
+            .open_target()
+            .with_context(|| format!("open remote target for {}", archive_url))?;
         return run_update_s3_delete(
             &opts,
             &target,
             &object_url,
             &source_etag,
-            spec,
+            &backend,
             orig_file_size,
             cd_offset,
             &existing,
@@ -297,8 +401,9 @@ pub fn run_update_s3(opts: Options) -> Result<()> {
     //   * `cd_offset >= MIN_PART_SIZE`
     //     → standard multipart with server-side `UploadPartCopy`
     //       for the kept prefix (zero bytes cross the client).
-    let target = S3Target::open(spec)
-        .with_context(|| format!("open s3 target for {}", archive_url))?;
+    let target = backend
+        .open_target()
+        .with_context(|| format!("open remote target for {}", archive_url))?;
 
     let est_total = cd_offset + tail_len;
 
@@ -322,7 +427,7 @@ pub fn run_update_s3(opts: Options) -> Result<()> {
             &object_url,
             &source_etag,
             cd_offset,
-            spec,
+            &backend,
             orig_file_size,
             temp.path(),
             tail_len,
@@ -334,7 +439,7 @@ pub fn run_update_s3(opts: Options) -> Result<()> {
             &object_url,
             &source_etag,
             cd_offset,
-            spec,
+            &backend,
             orig_file_size,
             temp.as_file_mut(),
             tail_len,
@@ -846,7 +951,7 @@ fn multipart_append_small_prefix(
     object_url: &str,
     source_etag: &str,
     cd_offset: u64,
-    spec: &str,
+    backend: &RemoteBackend,
     orig_file_size: u64,
     temp: &mut File,
     tail_len: u64,
@@ -862,11 +967,12 @@ fn multipart_append_small_prefix(
     // Phase A: fetch the small prefix client-side. Same open-pattern
     // as `single_put_fallback`; capped at `cd_offset < MIN_PART_SIZE`
     // so the buffer is at most ~5 MiB.
-    let mut src = S3Source::open_with_len(spec, orig_file_size)
-        .with_context(|| format!("re-open s3 source for prefix fetch of {}", object_url))?;
+    let mut src = backend
+        .open_source_with_len(orig_file_size)
+        .with_context(|| format!("re-open remote source for prefix fetch of {}", object_url))?;
     let mut prefix = vec![0u8; cd_offset as usize];
     src.seek(SeekFrom::Start(0))
-        .context("seek s3 source to 0")?;
+        .context("seek remote source to 0")?;
     src.read_exact(&mut prefix)
         .context("read prefix bytes from s3 source")?;
 
@@ -989,7 +1095,7 @@ fn single_put_fallback(
     object_url: &str,
     source_etag: &str,
     cd_offset: u64,
-    spec: &str,
+    backend: &RemoteBackend,
     orig_file_size: u64,
     temp_path: &Path,
     tail_len: u64,
@@ -1003,14 +1109,15 @@ fn single_put_fallback(
         );
     }
     // Re-open the source for a single Range GET; cheaper than
-    // threading the original S3Source through every function.
-    let mut src = S3Source::open_with_len(spec, orig_file_size)
-        .with_context(|| format!("re-open s3 source for prefix fetch of {}", object_url))?;
+    // threading the original source through every function.
+    let mut src = backend
+        .open_source_with_len(orig_file_size)
+        .with_context(|| format!("re-open remote source for prefix fetch of {}", object_url))?;
     let mut prefix = vec![0u8; cd_offset as usize];
     src.seek(SeekFrom::Start(0))
-        .context("seek s3 source to 0")?;
+        .context("seek remote source to 0")?;
     src.read_exact(&mut prefix)
-        .context("read prefix bytes from s3 source")?;
+        .context("read prefix bytes from remote source")?;
     // Concatenate prefix + temp tail into a single buffer. The
     // caller ensures `cd_offset + tail_len <= SINGLE_PUT_MAX_TOTAL`
     // (32 MiB) so this request body stays well under the point
@@ -1088,7 +1195,7 @@ fn run_update_s3_delete(
     target: &S3Target,
     object_url: &str,
     source_etag: &str,
-    spec: &str,
+    backend: &RemoteBackend,
     orig_file_size: u64,
     cd_offset: u64,
     existing: &[crate::zipreader::ReadEntry],
@@ -1183,7 +1290,7 @@ fn run_update_s3_delete(
         target,
         object_url,
         source_etag,
-        spec,
+        backend,
         orig_file_size,
         &keep_ranges,
         temp.as_file_mut(),
@@ -1308,7 +1415,7 @@ fn multipart_rebuild_with_deletes(
     target: &S3Target,
     object_url: &str,
     source_etag: &str,
-    spec: &str,
+    backend: &RemoteBackend,
     orig_file_size: u64,
     keep_ranges: &[(u64, u64)],
     temp: &mut File,
@@ -1325,14 +1432,15 @@ fn multipart_rebuild_with_deletes(
         let mut part_number: u32 = 1;
         let mut client_buffer: Vec<u8> = Vec::new();
 
-        // S3Source for client-side GETs of small keep-ranges.
+        // Source for client-side GETs of small keep-ranges.
         // Open eagerly — `open_with_len` takes a precomputed length
         // so it doesn't do a HEAD; just initializes the HTTP client.
         // In pure-UploadPartCopy flows the first read_exact never
         // fires, so this costs essentially nothing.
-        let mut client_src = S3Source::open_with_len(spec, orig_file_size)
+        let mut client_src = backend
+            .open_source_with_len(orig_file_size)
             .with_context(|| {
-                format!("re-open s3 source for keep-range fetch of {}", object_url)
+                format!("re-open remote source for keep-range fetch of {}", object_url)
             })?;
 
         // Helper closure to emit a part from the client buffer,

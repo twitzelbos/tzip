@@ -96,6 +96,40 @@ impl S3Target {
         })
     }
 
+    /// Open a target pointing at a `tzip serve --serve-protocol
+    /// s3-subset` endpoint instead of real S3. The server ignores
+    /// `Authorization` entirely, so we sign with placeholder
+    /// credentials — the signature is garbage but the request is
+    /// accepted. `copy_source` is also ignored by tzip serve
+    /// (one archive per server, the source is always the live
+    /// object), so we fill it with a diagnostic placeholder.
+    ///
+    /// URL shape: `http[s]://host[:port]/<any/path/>archive.zip`.
+    /// The full URL path becomes the S3 "key"; MPU verbs hit the
+    /// same URL with the appropriate query string (`?uploads`,
+    /// `?partNumber=N&uploadId=U`, etc.).
+    pub fn open_tzip_serve(url: &str) -> Result<Self> {
+        let parsed = parse_http_url(url)?;
+        Ok(Self {
+            agent: super::shared_agent(),
+            scheme: parsed.scheme,
+            host: parsed.host,
+            uri_path: parsed.path.clone(),
+            // Any value works — tzip serve ignores copy_source.
+            copy_source: format!("tzip-serve{}", parsed.path),
+            creds: Credentials {
+                access_key: "AKIATZIPSERVEDUMMY".to_string(),
+                secret_key: "tzipServeDummySecretKeyForUnsignedEndpoint".to_string(),
+                session_token: None,
+            },
+            region: "us-east-1".to_string(),
+            // Leave None so `uses_custom_endpoint()` returns false
+            // and `CompleteMultipartUpload` keeps its `If-Match`
+            // CAS guard (tzip serve honors it).
+            endpoint_override: None,
+        })
+    }
+
     fn sigv4<'a>(&'a self) -> SigV4Credentials<'a> {
         SigV4Credentials {
             access_key: &self.creds.access_key,
@@ -710,6 +744,47 @@ fn split_bucket_key(spec: &str) -> Result<(String, String)> {
         bail!("empty key in s3://{}", spec);
     }
     Ok((bucket.to_string(), key.to_string()))
+}
+
+/// Parsed pieces of an `http[s]://host[:port]/path...` URL.
+struct ParsedHttpUrl {
+    scheme: String,
+    host: String,
+    path: String,
+}
+
+/// Parse `http://host[:port]/path...` or `https://...` into
+/// (scheme, host-with-port, path-starting-with-slash). Fails on
+/// missing scheme, empty host, or missing path.
+fn parse_http_url(url: &str) -> Result<ParsedHttpUrl> {
+    let (scheme, rest) = if let Some(r) = url.strip_prefix("http://") {
+        ("http", r)
+    } else if let Some(r) = url.strip_prefix("https://") {
+        ("https", r)
+    } else {
+        bail!("not an http(s) URL: {}", url);
+    };
+    let (host, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => bail!(
+            "URL {} is missing a path component (expected .../<archive>)",
+            url
+        ),
+    };
+    if host.is_empty() {
+        bail!("URL {} has an empty host", url);
+    }
+    if path == "/" || path.is_empty() {
+        bail!(
+            "URL {} is missing an archive name in the path",
+            url
+        );
+    }
+    Ok(ParsedHttpUrl {
+        scheme: scheme.to_string(),
+        host: host.to_string(),
+        path: path.to_string(),
+    })
 }
 
 #[cfg(test)]

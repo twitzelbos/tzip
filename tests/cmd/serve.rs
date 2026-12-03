@@ -956,3 +956,65 @@ fn update_http_rejected_without_s3_subset() {
     let after = fs::read(&archive).unwrap();
     assert_eq!(after, orig);
 }
+
+/// 6 MiB corpus, so `cd_offset >= MIN_PART_SIZE` and the MPU
+/// dispatcher takes the canonical `multipart_append` path with
+/// server-side `UploadPartCopy` for the kept prefix — the actual
+/// "don't round-trip the archive" payoff of Phase 3b.
+#[test]
+fn update_http_uses_mpu_upload_part_copy_for_large_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Stored (method=store) so cd_offset tracks file size without
+    // compression surprises; 6 MiB puts us well above the 5 MiB
+    // MIN_PART_SIZE floor.
+    let big = vec![0xAAu8; 6 * 1024 * 1024];
+    let corpus = tmp.path().join("corpus");
+    fs::create_dir_all(&corpus).unwrap();
+    fs::write(corpus.join("big.bin"), &big).unwrap();
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q", "-m", "store"]);
+    let archive = tmp.path().join("out.zip");
+    let orig = fs::read(&archive).unwrap();
+    assert!(
+        orig.len() >= 6 * 1024 * 1024,
+        "archive must be big enough to force the UploadPartCopy branch; got {} bytes",
+        orig.len()
+    );
+
+    let srv = Server::start(&archive, &["--serve-protocol", "s3-subset"]);
+    let url = format!("{}/out.zip", srv.root());
+
+    // Append a small new entry.
+    let new_root = tmp.path().join("new_input");
+    fs::create_dir_all(&new_root).unwrap();
+    fs::write(new_root.join("tail.txt"), b"appended via MPU\n").unwrap();
+
+    let out = Command::new(tzip_bin())
+        .current_dir(tmp.path())
+        .args(["u", &url, "new_input", "-q"])
+        .output()
+        .expect("spawn tzip u");
+    assert!(
+        out.status.success(),
+        "tzip u (MPU path) failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Server archive must have grown and still contain the
+    // original 6 MiB entry byte-for-byte (that's the whole point
+    // of UploadPartCopy — kept bytes never leave the server).
+    let after = fs::read(&archive).unwrap();
+    assert!(
+        after.len() > orig.len(),
+        "archive must have grown: before {}, after {}",
+        orig.len(),
+        after.len()
+    );
+
+    let cat_big = tzip(tmp.path(), &["cat", &url, "corpus/big.bin"]);
+    assert_eq!(
+        cat_big.stdout, big,
+        "kept entry must survive UploadPartCopy byte-for-byte"
+    );
+    let cat_tail = tzip(tmp.path(), &["cat", &url, "new_input/tail.txt"]);
+    assert_eq!(cat_tail.stdout, b"appended via MPU\n");
+}

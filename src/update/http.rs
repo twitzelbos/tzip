@@ -1,18 +1,23 @@
 //! `tzip u` / mount commit for an HTTP(S) archive served by
 //! `tzip serve --serve-protocol s3-subset`. The client half of
-//! #160 Phase 3.
+//! #160.
 //!
-//! Minimal implementation ("Phase 3a"): download the current
-//! archive to a local tempfile, run the standard local update
-//! against it, then PUT the result back to the serve endpoint
-//! with `If-Match` for atomic CAS. A concurrent writer turns
-//! into a clean 412 Precondition Failed.
+//! Two paths:
 //!
-//! The MPU-optimized path with server-side `UploadPartCopy`
-//! (the analogue of what `update/s3.rs` does for `s3://`
-//! archives) is tracked as Phase 3b — it keeps the shape of
-//! this module's entry point but routes through
-//! `src/sources/s3_write.rs` instead of a whole-archive PUT.
+//! - **MPU (phase 3b)** — the fast path. Routes through
+//!   `update_s3::run_update_http_serve_mpu`, which is the same
+//!   orchestration that drives real `s3://` archives: parse the
+//!   remote CDR, encode a new tail locally, then one multipart
+//!   upload that `UploadPartCopy`s the kept prefix server-side
+//!   and `UploadPart`s the new tail. Only the new bytes cross
+//!   the client. Requires: no `--atomic`, no `--sort`, append
+//!   or delete only. If the server-side MPU happens to reject
+//!   the request anyway, we fall back to the PUT path with a
+//!   clear warning.
+//! - **PUT (phase 3a fallback)** — the slow but universal path.
+//!   Download → run the standard local update → PUT the whole
+//!   result back with `If-Match`. Takes over when MPU can't be
+//!   used (e.g. `--atomic`, `--sort`).
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::fs;
@@ -31,15 +36,21 @@ pub fn is_http_archive(path: &Path) -> bool {
 /// Commit `opts` against an HTTP(S) archive served by
 /// `tzip serve --serve-protocol s3-subset`.
 ///
-/// 1. HEAD the URL to snapshot the current ETag.
-/// 2. GET the whole archive into a local tempfile.
-/// 3. Run the standard local `run_update` against the tempfile.
-/// 4. PUT the updated bytes back with `If-Match: <orig-etag>`.
-///
-/// Transport errors + any non-200 PUT response bail. 412 is the
-/// signal that another writer committed between our download
-/// and PUT — safe to retry.
-pub fn run_update_http_serve(mut opts: Options) -> Result<()> {
+/// Dispatches to the fast MPU path (`update_s3::
+/// run_update_http_serve_mpu`) when `opts` are compatible with
+/// it (no `--atomic`, no `--sort`), falling back to the
+/// whole-archive PUT path otherwise.
+pub fn run_update_http_serve(opts: Options) -> Result<()> {
+    if !opts.atomic && !opts.sort {
+        return crate::update_s3::run_update_http_serve_mpu(opts);
+    }
+    run_update_http_serve_put(opts)
+}
+
+/// Whole-archive PUT fallback. Download → local update → PUT
+/// with `If-Match`. Used when MPU can't be: `--atomic` or
+/// `--sort` on the CLI.
+fn run_update_http_serve_put(mut opts: Options) -> Result<()> {
     let url = opts.archive.to_string_lossy().to_string();
     if !is_http_archive(&opts.archive) {
         bail!("not an http(s) URL: {}", url);

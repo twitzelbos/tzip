@@ -1,40 +1,20 @@
 //! `tzip serve` — HTTP server for one local archive (#126 reads,
-//! #160 writes).
+//! #160 writes). See README for the `--serve-protocol` matrix
+//! covering `tzip-v1`, `s3-subset`, and `tzip-mpu-v1`.
 //!
-//! The server speaks ONE OR MORE wire protocols, opted in via the
-//! repeatable `--serve-protocol` flag. Each protocol gates BOTH
-//! the read and write verbs it defines:
+//! Each protocol gates BOTH its read and write verbs; stacking is
+//! allowed and the raw-archive read path is shared across them.
+//! `--read-only` downgrades every write-capable protocol to RO
+//! (no-op for tzip-v1).
 //!
-//! - **`tzip-v1`**: the #159 shape. Raw archive bytes at `/` and
-//!   `/<archive-basename>` with `Accept-Ranges: bytes`, a strong
-//!   `ETag`, and `If-Match` / `If-None-Match` / `If-Range`
-//!   handling. PLUS decompressed per-entry bodies at
-//!   `/<archive-basename>/<entry>` (and the bare `/<entry>` form
-//!   for prefix-stripping proxies like `tailscale serve
-//!   --set-path`). Read-only.
-//! - **`s3-subset`** (#160): S3-REST subset. Raw archive bytes at
-//!   `/` and `/<archive-basename>` under identical GET/HEAD
-//!   semantics as tzip-v1 (good enough for any HttpSource client).
-//!   Writes via `PutObject` with `If-Match` CAS. NO per-entry
-//!   endpoint — S3 clients address the archive as a single object.
-//!
-//! Stacking is allowed: `--serve-protocol tzip-v1 --serve-protocol
-//! s3-subset` runs both adapters against the same archive. Overlap
-//! on the raw-archive-bytes read path is harmless — both route to
-//! the same handler.
-//!
-//! `--read-only` downgrades every enabled write-capable protocol to
-//! RO (a no-op for tzip-v1, which has no writes).
-//!
-//! The file is re-`stat`ed on every request. When it changes (e.g. a
-//! `tzip u` atomic rename or an s3-subset PUT), the ETag changes
-//! with it and the central directory is re-parsed from the same fd
-//! the request reads, so the entry offsets and the bytes served
+//! The file is re-`stat`ed on every request. When it changes (via
+//! `tzip u` atomic rename, s3-subset PUT, or tzip-mpu-v1 add/
+//! delete) the ETag changes with it and the CDR is re-parsed from
+//! the same fd the request reads, so the offsets and bytes served
 //! always describe one snapshot.
 //!
-//! Deliberately out of scope for v1: auth (put Tailscale / Caddy /
-//! nginx in front), directory listings, multi-range responses (a
-//! multi-range request gets a plain 200 — allowed by RFC 9110).
+//! Out of scope: auth (put Tailscale / Caddy / nginx in front),
+//! directory listings, multi-range responses.
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::{BTreeMap, HashMap};
@@ -531,18 +511,11 @@ impl ServeState {
         }
     }
 
-    /// Route an s3-subset request. Returns `Some(reply)` when the
-    /// verb+query shape belongs to s3-subset (claim the request);
-    /// returns `None` to let the read-side dispatcher handle it.
-    ///
-    /// Shapes (matching real S3):
-    ///
-    ///   * `POST  /<key>?uploads`              → CreateMultipartUpload
-    ///   * `POST  /<key>?uploadId=U`           → CompleteMultipartUpload
-    ///   * `PUT   /<key>?partNumber=N&uploadId=U` → Upload{Part,PartCopy}
-    ///   * `PUT   /<key>`                      → PutObject
-    ///   * `DELETE /<key>?uploadId=U`          → AbortMultipartUpload
-    ///   * `GET   /<key>?uploadId=U`           → ListParts
+    /// Route an s3-subset request. `Some(reply)` when the
+    /// verb+query shape belongs to s3-subset; `None` to fall
+    /// through. Shapes match real S3: `POST ?uploads`,
+    /// `POST ?uploadId`, `PUT ?partNumber&uploadId`, `PUT`,
+    /// `DELETE ?uploadId`, `GET ?uploadId`.
     fn s3_subset_dispatch(
         &self,
         method: &tiny_http::Method,

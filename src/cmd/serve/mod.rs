@@ -101,6 +101,14 @@ pub enum ServeProtocol {
     /// Supports `If-Match` CAS and `If-None-Match: *` for
     /// "fail-if-exists" semantics on add.
     TzipMpuV1,
+    /// Read-only WebDAV (#160 phase 5a). `OPTIONS` advertises
+    /// `DAV: 1`; `PROPFIND` returns a Multi-Status (207) XML
+    /// listing of archive entries. GET/HEAD continue to serve
+    /// decompressed entry bodies (the tzip-v1 handler), so
+    /// WebDAV clients like Finder / davfs2 / Cyberduck can
+    /// mount a tzip archive and browse it. Writes (PUT/DELETE/
+    /// MKCOL) are deferred to Phase 5b.
+    WebDavV1,
 }
 
 impl ServeProtocol {
@@ -112,9 +120,10 @@ impl ServeProtocol {
             "tzip-mpu-v1" | "tzip_mpu_v1" | "tzip-mpu" | "mpu-v1" => {
                 Ok(Self::TzipMpuV1)
             }
+            "webdav-v1" | "webdav_v1" | "webdav" | "dav" => Ok(Self::WebDavV1),
             other => bail!(
                 "unknown --serve-protocol {:?}; known protocols: \
-                 tzip-v1, s3-subset, tzip-mpu-v1",
+                 tzip-v1, s3-subset, tzip-mpu-v1, webdav-v1",
                 other
             ),
         }
@@ -125,6 +134,7 @@ impl ServeProtocol {
             Self::TzipV1 => "tzip-v1",
             Self::S3Subset => "s3-subset",
             Self::TzipMpuV1 => "tzip-mpu-v1",
+            Self::WebDavV1 => "webdav-v1",
         }
     }
 }
@@ -253,12 +263,12 @@ impl FileId {
     }
 }
 
-struct Snapshot {
+pub(super) struct Snapshot {
     id: FileId,
     /// Parsed central directory. Behind a mutex because the lazy
     /// LFH-size probe (`lfh_total_size_of`) needs `&mut`; held only
     /// for the O(1) lookup + probe, never while streaming a body.
-    archive: Mutex<Archive>,
+    pub(super) archive: Mutex<Archive>,
 }
 
 struct ServeState {
@@ -452,6 +462,27 @@ impl ServeState {
         let method = req.method().clone();
         let url = req.url().to_string();
         let protos = self.protocols_header_value();
+
+        // Route WebDAV-specific verbs first — OPTIONS and
+        // PROPFIND belong to WebDAV when the protocol is enabled
+        // and would otherwise fall through to the 405 path.
+        if self.protocol_enabled(ServeProtocol::WebDavV1) {
+            if let Some(reply_result) = self.webdav_dispatch(&method, &url, &mut req) {
+                let reply = reply_result
+                    .unwrap_or_else(|e| {
+                        log!("tzip serve: {} {} webdav-v1: {:#}", method, url, e);
+                        Reply::text(500, &format!("{:#}\n", e))
+                    })
+                    .header("X-Tzip-Serve-Protocols", &protos);
+                if self.verbose {
+                    log!("tzip serve: {} {} -> {} (webdav-v1)", method, url, reply.status);
+                }
+                if let Err(e) = reply.send(req) {
+                    log!("tzip serve: send {} {} failed: {}", method, url, e);
+                }
+                return;
+            }
+        }
 
         // Route to tzip-mpu-v1 first — its paths live under the
         // reserved `/_entries/` namespace and would otherwise
@@ -782,6 +813,88 @@ impl ServeState {
         }
     }
 
+    /// Route a WebDAV-specific verb. `Some(reply)` for OPTIONS
+    /// and PROPFIND; `None` for GET/HEAD (handled by the
+    /// existing read-side path, which also serves entry bodies
+    /// to WebDAV clients). Write verbs (PUT/DELETE/MKCOL) are
+    /// Phase 5b and return `None` here too so the normal dispatch
+    /// takes them (tzip-mpu-v1's POST adds + DELETE under
+    /// `/_entries/`, or a 405 for a native PUT/DELETE on an
+    /// entry path).
+    fn webdav_dispatch(
+        &self,
+        method: &tiny_http::Method,
+        url: &str,
+        req: &mut tiny_http::Request,
+    ) -> Option<Result<Reply>> {
+        use tiny_http::Method;
+        match method {
+            Method::Options => Some(self.webdav_options()),
+            Method::NonStandard(s) if s.as_str().eq_ignore_ascii_case("PROPFIND") => {
+                Some(self.webdav_propfind(url, req))
+            }
+            _ => None,
+        }
+    }
+
+    /// `OPTIONS` response advertising `DAV: 1` + the methods
+    /// WebDAV clients probe for. Keeps the `Allow` header
+    /// coherent with what we actually serve.
+    fn webdav_options(&self) -> Result<Reply> {
+        let allow = "OPTIONS, GET, HEAD, PROPFIND";
+        Ok(Reply::text(200, "")
+            .header("DAV", "1")
+            .header("MS-Author-Via", "DAV")
+            .header("Allow", allow))
+    }
+
+    /// `PROPFIND` → Multi-Status (207) XML listing resources
+    /// under `url`. Honors the `Depth` header: `0` lists only
+    /// the target resource, `1` lists the target plus its
+    /// immediate children (default), `infinity` is NOT supported
+    /// and is rejected with 403 per RFC 4918 §9.1.
+    fn webdav_propfind(
+        &self,
+        url: &str,
+        req: &tiny_http::Request,
+    ) -> Result<Reply> {
+        let depth = header_value(req, "depth").unwrap_or_else(|| "1".to_string());
+        let depth = depth.trim().to_ascii_lowercase();
+        if depth == "infinity" {
+            return Ok(Reply::text(
+                403,
+                "Depth: infinity not supported by tzip serve\n",
+            ));
+        }
+        let include_children = depth != "0";
+
+        // Resolve the URL to an archive-relative path.
+        let raw = url
+            .split(['?', '#'])
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('/');
+        let after = raw
+            .strip_prefix(&self.basename)
+            .map(|r| r.trim_start_matches('/'))
+            .unwrap_or(raw);
+        let path = percent_decode(after).unwrap_or_default();
+
+        let (file, id) = self.open_current()?;
+        let snap = self.snapshot_for(&file, &id)?;
+        let archive_etag = id.etag();
+        let xml = build_propfind_xml(
+            &snap,
+            &self.basename,
+            &path,
+            &archive_etag,
+            include_children,
+        )?;
+        Ok(Reply::bytes(207, xml.into_bytes())
+            .header("Content-Type", "application/xml; charset=utf-8")
+            .header("DAV", "1"))
+    }
+
     fn build_reply(&self, req: &tiny_http::Request) -> Result<Reply> {
         use tiny_http::Method;
         // Allow-list the verbs any enabled protocol uses for reads
@@ -824,11 +937,13 @@ impl ServeState {
                 serve_file_slice(file, 0, id.len, plan, &archive_etag)
             }
             Target::Entry(re) => {
-                // Per-entry decompressed body is a tzip-v1 feature.
-                // If tzip-v1 isn't enabled, pretend the endpoint
-                // doesn't exist — s3-subset clients should hit the
-                // raw archive object, not a sub-path.
-                if !self.protocol_enabled(ServeProtocol::TzipV1) {
+                // Per-entry decompressed body is a tzip-v1 feature
+                // AND a webdav-v1 feature (WebDAV clients do GET
+                // on `/<archive>/<entry>` for reads). If neither
+                // is enabled, hide the endpoint.
+                if !self.protocol_enabled(ServeProtocol::TzipV1)
+                    && !self.protocol_enabled(ServeProtocol::WebDavV1)
+                {
                     return Ok(Reply::text(404, "no such entry\n"));
                 }
                 // Entry ETags change whenever the archive does; the
@@ -1752,170 +1867,11 @@ fn normalize_etag(raw: &str) -> String {
 /// Guards against a malicious client escaping the per-request
 /// tempdir via the URL. Not a ZIP-level security check (ZIP
 /// readers handle slips at extract time).
-fn is_safe_entry_name(name: &str) -> bool {
-    if name.starts_with('/') {
-        return false;
-    }
-    for seg in name.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
-            return false;
-        }
-    }
-    true
-}
-
-/// Open `archive_path`, parse CDR, return whether `entry_name`
-/// exists. Used by tzip-mpu-v1 for `If-None-Match: *` and
-/// pre-delete 404 checks. Not cached against the snapshot cache
-/// because this is on the write path — the commit_lock already
-/// serialises callers, so a fresh parse is cheap by comparison.
-fn entry_exists(archive_path: &std::path::Path, entry_name: &str) -> Result<bool> {
-    let f = File::open(archive_path)
-        .with_context(|| format!("open {}", archive_path.display()))?;
-    let arch = Archive::open_source(Box::new(f))
-        .with_context(|| format!("parse {}", archive_path.display()))?;
-    Ok(arch.lookup_entry_idx(entry_name).is_some())
-}
-
-
-/// XML-escape a string value we're interpolating into a response
-/// body. Covers only the five predefined entities — enough for
-/// ETags, UploadIds, and basenames.
-fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-/// Lower-case hex of a digest.
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push_str(&format!("{:02x}", b));
-    }
-    out
-}
-
-/// Case-insensitive header lookup — tiny_http stores the original
-/// casing, callers use the lower-case canonical name.
-fn header_value(req: &tiny_http::Request, name: &str) -> Option<String> {
-    req.headers()
-        .iter()
-        .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
-        .map(|h| h.value.as_str().to_string())
-}
-
-/// Parse an `x-amz-copy-source-range` header: `bytes=START-END`
-/// (inclusive, as in HTTP Range).
-fn parse_copy_source_range(raw: &str) -> Result<(u64, u64)> {
-    let rest = raw
-        .trim()
-        .strip_prefix("bytes=")
-        .ok_or_else(|| anyhow!("copy-source-range must start with bytes=, got {:?}", raw))?;
-    let (s, e) = rest
-        .split_once('-')
-        .ok_or_else(|| anyhow!("copy-source-range missing '-': {:?}", raw))?;
-    let start: u64 = s
-        .parse()
-        .with_context(|| format!("bad copy-source-range start {:?}", s))?;
-    let end: u64 = e
-        .parse()
-        .with_context(|| format!("bad copy-source-range end {:?}", e))?;
-    Ok((start, end))
-}
-
-/// One `<Part>` entry a client lists in a CompleteMultipartUpload
-/// XML body. The wire format is:
-///
-///     <CompleteMultipartUpload>
-///       <Part><PartNumber>N</PartNumber><ETag>"abc"</ETag></Part>
-///       ...
-///     </CompleteMultipartUpload>
-#[derive(Debug, PartialEq, Eq)]
-struct RequestedPart {
-    number: u32,
-    etag: String,
-}
-
-/// Parse a CompleteMultipartUpload XML body into the ordered part
-/// list. Rejects out-of-order partNumbers (S3 requires strictly
-/// ascending) and duplicate partNumbers.
-fn parse_complete_mpu_body(xml: &str) -> Result<Vec<RequestedPart>> {
-    use quick_xml::events::Event;
-    use quick_xml::reader::Reader;
-
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
-    let mut buf = Vec::new();
-    let mut parts = Vec::<RequestedPart>::new();
-    let mut in_part = false;
-    let mut in_part_number = false;
-    let mut in_etag = false;
-    let mut cur_number: Option<u32> = None;
-    let mut cur_etag: Option<String> = None;
-
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => match e.name().as_ref() {
-                b"Part" => {
-                    in_part = true;
-                    cur_number = None;
-                    cur_etag = None;
-                }
-                b"PartNumber" if in_part => in_part_number = true,
-                b"ETag" if in_part => in_etag = true,
-                _ => {}
-            },
-            Ok(Event::End(e)) => match e.name().as_ref() {
-                b"Part" => {
-                    in_part = false;
-                    let n = cur_number
-                        .ok_or_else(|| anyhow!("<Part> missing <PartNumber>"))?;
-                    let et = cur_etag
-                        .take()
-                        .ok_or_else(|| anyhow!("<Part> missing <ETag>"))?;
-                    if let Some(prev) = parts.last() {
-                        if n <= prev.number {
-                            bail!(
-                                "CompleteMultipartUpload parts must be strictly ascending (got {} after {})",
-                                n,
-                                prev.number,
-                            );
-                        }
-                    }
-                    parts.push(RequestedPart { number: n, etag: et });
-                }
-                b"PartNumber" => in_part_number = false,
-                b"ETag" => in_etag = false,
-                _ => {}
-            },
-            Ok(Event::Text(e)) => {
-                let s = e.unescape().unwrap_or_default().into_owned();
-                if in_part_number {
-                    cur_number = Some(s.trim().parse().with_context(|| {
-                        format!("CompleteMultipartUpload <PartNumber>{}</>", s)
-                    })?);
-                } else if in_etag {
-                    cur_etag = Some(s);
-                }
-            }
-            Ok(Event::Eof) => break,
-            Err(e) => bail!("CompleteMultipartUpload XML parse: {}", e),
-            _ => {}
-        }
-        buf.clear();
-    }
-    Ok(parts)
-}
+mod helpers;
+use helpers::{
+    build_propfind_xml, entry_exists, header_value, hex_lower, is_safe_entry_name,
+    parse_complete_mpu_body, parse_copy_source_range, xml_escape,
+};
 
 #[cfg(test)]
 mod tests {
@@ -1957,22 +1913,6 @@ mod tests {
         assert_eq!(percent_decode("bad%2"), None);
         assert_eq!(percent_decode("bad%zz"), None);
         assert_eq!(url_path_encode("my archive.zip"), "my%20archive.zip");
-    }
-
-    #[test]
-    fn is_safe_entry_name_rejects_traversal() {
-        // Accepted
-        assert!(is_safe_entry_name("file.txt"));
-        assert!(is_safe_entry_name("sub/dir/file.txt"));
-        assert!(is_safe_entry_name("..foo"));
-        assert!(is_safe_entry_name("foo.."));
-        // Rejected
-        assert!(!is_safe_entry_name(""));
-        assert!(!is_safe_entry_name("/absolute"));
-        assert!(!is_safe_entry_name("a/../b"));
-        assert!(!is_safe_entry_name("a//b"));
-        assert!(!is_safe_entry_name(".."));
-        assert!(!is_safe_entry_name("./a"));
     }
 
     #[test]

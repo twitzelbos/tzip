@@ -567,6 +567,11 @@ pub struct ServeArgs {
     ///     handles the CDR work; clients doing small mount commits
     ///     skip the CDR-parse-and-re-encode work s3-subset forces.
     ///     Supports `If-Match` and `If-None-Match: *` CAS.
+    ///   * `webdav-v1` — read-only WebDAV. `OPTIONS` advertises
+    ///     `DAV: 1`; `PROPFIND` returns Multi-Status XML listings
+    ///     (Depth: 0 and 1). GET continues to serve entry bodies,
+    ///     so Finder / davfs2 / Cyberduck can mount a tzip archive
+    ///     and browse it. Writes are Phase 5b.
     ///
     /// For today's #159 read-only behaviour pass
     /// `--serve-protocol tzip-v1`. To stack them,

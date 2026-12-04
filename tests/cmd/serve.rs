@@ -1333,3 +1333,176 @@ fn update_http_single_file_add_falls_back_without_tzip_mpu_v1() {
         "fallback must still add the entry; ls: {ls}"
     );
 }
+
+// ── WebDAV v1 adapter (#160 phase 5a) ────────────────────────────────────
+
+/// `OPTIONS` on a webdav-v1-enabled server must advertise
+/// `DAV: 1` and the WebDAV methods clients probe for. This is
+/// what Finder / davfs2 / Cyberduck look at first.
+#[test]
+fn serve_webdav_options_advertises_dav_1() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(
+        &archive,
+        &["--serve-protocol", "webdav-v1", "--serve-protocol", "tzip-v1"],
+    );
+
+    let resp = agent()
+        .request("OPTIONS", &srv.url)
+        .call()
+        .expect("OPTIONS must succeed");
+    assert_eq!(resp.status(), 200);
+    let dav = resp.header("DAV").unwrap_or_default();
+    assert!(dav.contains('1'), "DAV header must contain '1', got {dav:?}");
+    let allow = resp.header("Allow").unwrap_or_default();
+    assert!(allow.contains("PROPFIND"), "Allow must list PROPFIND, got {allow:?}");
+}
+
+/// A root `PROPFIND` with Depth: 1 returns a Multi-Status (207)
+/// body containing the archive root as a collection + its
+/// immediate children. We check for a known top-level dir and
+/// a top-level file from the test corpus.
+#[test]
+fn serve_webdav_propfind_root_lists_immediate_children() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(
+        &archive,
+        &["--serve-protocol", "webdav-v1", "--serve-protocol", "tzip-v1"],
+    );
+
+    let resp = agent()
+        .request("PROPFIND", &srv.url)
+        .set("Depth", "1")
+        .call()
+        .expect("PROPFIND must succeed");
+    assert_eq!(resp.status(), 207);
+    let ct = resp.header("content-type").unwrap_or_default();
+    assert!(ct.contains("xml"), "content-type must be xml, got {ct:?}");
+    let body = body(resp);
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("<D:multistatus"), "body: {body}");
+    // Root collection and the `corpus` child dir both appear.
+    assert!(body.contains("<D:collection/>"), "no collection marker: {body}");
+    assert!(body.contains("corpus"), "no corpus child: {body}");
+}
+
+/// PROPFIND into a subdirectory lists files contained there.
+#[test]
+fn serve_webdav_propfind_subdir_lists_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(
+        &archive,
+        &["--serve-protocol", "webdav-v1", "--serve-protocol", "tzip-v1"],
+    );
+
+    let url = format!("{}/corpus/", srv.url);
+    let resp = agent()
+        .request("PROPFIND", &url)
+        .set("Depth", "1")
+        .call()
+        .expect("PROPFIND /corpus/ must succeed");
+    assert_eq!(resp.status(), 207);
+    let body = body(resp);
+    let body = String::from_utf8_lossy(&body);
+    // `a.txt` and `big.bin` are at corpus root; `sub` is a subdir.
+    assert!(body.contains("a.txt"), "corpus/a.txt missing: {body}");
+    assert!(body.contains("big.bin"), "corpus/big.bin missing: {body}");
+}
+
+/// Depth: 0 lists only the target, no children.
+#[test]
+fn serve_webdav_propfind_depth_0_target_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(
+        &archive,
+        &["--serve-protocol", "webdav-v1", "--serve-protocol", "tzip-v1"],
+    );
+    let resp = agent()
+        .request("PROPFIND", &srv.url)
+        .set("Depth", "0")
+        .call()
+        .expect("PROPFIND Depth: 0 must succeed");
+    assert_eq!(resp.status(), 207);
+    let body = body(resp);
+    let body = String::from_utf8_lossy(&body);
+    // Depth 0 means the target only — must NOT list children.
+    assert!(!body.contains("a.txt"), "Depth 0 must not list children: {body}");
+    assert!(!body.contains("corpus/"), "Depth 0 must not list children: {body}");
+}
+
+/// Depth: infinity is deliberately rejected — walking an entire
+/// archive via PROPFIND would be a DoS vector on big archives.
+#[test]
+fn serve_webdav_propfind_depth_infinity_forbidden() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(
+        &archive,
+        &["--serve-protocol", "webdav-v1", "--serve-protocol", "tzip-v1"],
+    );
+    let err = agent()
+        .request("PROPFIND", &srv.url)
+        .set("Depth", "infinity")
+        .call()
+        .expect_err("Depth: infinity must 403");
+    match err {
+        ureq::Error::Status(code, _) => assert_eq!(code, 403),
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+/// With webdav-v1 (and NOT tzip-v1) enabled, GET of an entry
+/// path must still work — WebDAV clients fetch bodies via GET.
+#[test]
+fn serve_webdav_get_entry_body() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(&archive, &["--serve-protocol", "webdav-v1"]);
+
+    let url = format!("{}/corpus/a.txt", srv.url);
+    let (code, r) = fetch(agent().get(&url));
+    assert_eq!(code, 200);
+    assert_eq!(body(r), b"hello a\n");
+}
+
+/// Without webdav-v1 enabled, PROPFIND is rejected (falls through
+/// to the read-side dispatcher's 405).
+#[test]
+fn serve_webdav_propfind_disabled_without_protocol() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start_tzip_v1(&archive, &[]);
+    let err = agent()
+        .request("PROPFIND", &srv.url)
+        .call()
+        .expect_err("PROPFIND without webdav-v1 must fail");
+    match err {
+        ureq::Error::Status(code, _) => assert_eq!(code, 405),
+        other => panic!("unexpected error: {other}"),
+    }
+}

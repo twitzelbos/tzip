@@ -154,14 +154,16 @@ pub fn run(opts: ServeOptions) -> Result<()> {
         read_only: opts.read_only,
         commit_lock: Mutex::new(()),
         mpu: Mutex::new(HashMap::new()),
+        resumable: Mutex::new(HashMap::new()),
     });
-    // Discard any leftover MPU staging directory from a prior
-    // crashed run. Clients would have seen their uploads fail
-    // with a connection error; re-doing them against a fresh
-    // server is the right recovery.
+    // Discard leftover staging dirs from any prior crashed run.
+    // Clients saw their uploads fail with a connection error;
+    // redoing against the fresh server is the right recovery.
     if state.writes_enabled(ServeProtocol::S3Subset) {
-        let mpu_dir = state.mpu_dir();
-        let _ = fs::remove_dir_all(&mpu_dir);
+        let _ = fs::remove_dir_all(state.mpu_dir());
+    }
+    if state.writes_enabled(ServeProtocol::TzipMpuV1) {
+        let _ = fs::remove_dir_all(state.resumable_dir());
     }
     // Parse the CDR up front so a corrupt / multi-disk / missing
     // archive fails at startup instead of on the first request.
@@ -264,6 +266,8 @@ struct ServeState {
     commit_lock: Mutex<()>,
     /// In-flight s3-subset MPUs; parts on disk under `mpu_dir()`.
     mpu: Mutex<HashMap<String, MpuUpload>>,
+    /// In-flight tzip-mpu-v1 resumable sessions; body on disk.
+    pub(super) resumable: ResumableRegistry,
 }
 
 /// One in-flight multipart upload. Parts are keyed by partNumber
@@ -560,10 +564,8 @@ impl ServeState {
         }
     }
 
-    /// Route a tzip-mpu-v1 request (URL path under
-    /// `/<archive>/_entries/` or the bare `/_entries/` form for
-    /// prefix-stripping proxies). `POST` adds/replaces one entry;
-    /// `DELETE` removes one.
+    /// Route a tzip-mpu-v1 request. Two sub-namespaces:
+    /// `/_entries/<name>` and `/_resumable[/<id>[/complete]]`.
     fn tzip_mpu_v1_dispatch(
         &self,
         method: &tiny_http::Method,
@@ -572,6 +574,15 @@ impl ServeState {
     ) -> Option<Result<Reply>> {
         use tiny_http::Method;
         let raw_path = url.split(['?', '#']).next().unwrap_or("").trim_start_matches('/');
+
+        // `/_resumable[/…]` — Phase 4b chunked upload sessions.
+        let resumable_rest = raw_path
+            .strip_prefix(&format!("{}/_resumable", self.basename))
+            .or_else(|| raw_path.strip_prefix("_resumable"));
+        if let Some(rest) = resumable_rest {
+            return Some(self.tzip_mpu_v1_resumable_dispatch(method, rest, req));
+        }
+
         let after = if let Some(rest) = raw_path.strip_prefix(&format!("{}/_entries/", self.basename)) {
             rest
         } else if let Some(rest) = raw_path.strip_prefix("_entries/") {
@@ -600,6 +611,7 @@ impl ServeState {
             _ => None,
         }
     }
+
 
     /// Add one entry. Body = raw bytes; server deflates and
     /// (if `--password` is set) encrypts. Honors `If-Match`
@@ -789,12 +801,10 @@ impl ServeState {
         use tiny_http::Method;
         match method {
             Method::Options => Some(self.webdav_options()),
-            Method::NonStandard(s) if s.as_str().eq_ignore_ascii_case("PROPFIND") => {
-                Some(self.webdav_propfind(url, req))
-            }
-            Method::NonStandard(s) if s.as_str().eq_ignore_ascii_case("MKCOL") => {
-                Some(self.webdav_mkcol(url))
-            }
+            Method::NonStandard(s) if s.as_str().eq_ignore_ascii_case("PROPFIND") =>
+                Some(self.webdav_propfind(url, req)),
+            Method::NonStandard(s) if s.as_str().eq_ignore_ascii_case("MKCOL") =>
+                Some(self.webdav_mkcol(url)),
             Method::NonStandard(s)
                 if matches!(
                     s.as_str().to_ascii_uppercase().as_str(),
@@ -835,12 +845,10 @@ impl ServeState {
         Some(trimmed.to_string())
     }
 
-    /// `OPTIONS` response advertising `DAV: 1` + the methods
-    /// WebDAV clients probe for. The `Allow` list grows with
-    /// write-side verbs once `writes_enabled(WebDavV1)`.
+    /// `OPTIONS` — `DAV: 1` + Allow list. Grows with write verbs
+    /// once `writes_enabled(WebDavV1)`.
     fn webdav_options(&self) -> Result<Reply> {
-        let mut verbs: Vec<&str> =
-            vec!["OPTIONS", "GET", "HEAD", "PROPFIND"];
+        let mut verbs: Vec<&str> = vec!["OPTIONS", "GET", "HEAD", "PROPFIND"];
         if self.writes_enabled(ServeProtocol::WebDavV1) {
             verbs.push("PUT");
             verbs.push("DELETE");
@@ -852,9 +860,7 @@ impl ServeState {
             .header("Allow", &verbs.join(", ")))
     }
 
-    /// `PUT /<archive>/<entry>` — add/replace one entry via the
-    /// tzip-mpu-v1 add path. Always returns 201 on success (clients
-    /// tolerate either 201/204).
+    /// `PUT /<archive>/<entry>` — tzip-mpu-v1 add; 201 on success.
     fn webdav_put(&self, req: &mut tiny_http::Request, name: &str) -> Result<Reply> {
         if !self.writes_enabled(ServeProtocol::WebDavV1) {
             return Ok(Reply::text(405, "tzip serve: webdav-v1 is read-only\n"));
@@ -869,9 +875,7 @@ impl ServeState {
         }
     }
 
-    /// `DELETE /<archive>/<entry>` — remove one entry via the
-    /// tzip-mpu-v1 delete infrastructure. WebDAV expects 204 No
-    /// Content on success (no body).
+    /// `DELETE /<archive>/<entry>` — tzip-mpu-v1 delete; 204.
     fn webdav_delete(&self, req: &mut tiny_http::Request, name: &str) -> Result<Reply> {
         if !self.writes_enabled(ServeProtocol::WebDavV1) {
             return Ok(Reply::text(405, "tzip serve: webdav-v1 is read-only\n"));
@@ -884,10 +888,8 @@ impl ServeState {
         }
     }
 
-    /// `MKCOL /<archive>/<dir>/` — accepted as 201 no-op. ZIP
-    /// dirs are inferred from entry-name prefixes, so a
-    /// subsequent PUT makes the dir visible. Empty dirs don't
-    /// persist across sessions (follow-up: real dir markers).
+    /// `MKCOL /<archive>/<dir>/` — 201 no-op; dirs inferred from
+    /// prefixes on next PUT. Empty dirs don't persist.
     fn webdav_mkcol(&self, url: &str) -> Result<Reply> {
         if !self.writes_enabled(ServeProtocol::WebDavV1) {
             return Ok(Reply::text(405, "tzip serve: webdav-v1 is read-only\n"));
@@ -1768,10 +1770,8 @@ impl Reply {
         self
     }
 
-    /// Replace this reply's headers with those from `other`.
-    /// Used by WebDAV PUT/DELETE to inherit the ETag header
-    /// the tzip-mpu-v1 handler attached, while swapping body +
-    /// status to WebDAV conventions (201/204, no body).
+    /// Replace headers with `other`'s — WebDAV PUT/DELETE
+    /// inherit the ETag from the inner tzip-mpu-v1 handler.
     fn adopt_headers_from(mut self, other: Reply) -> Self {
         self.headers = other.headers;
         self
@@ -1930,6 +1930,8 @@ fn normalize_etag(raw: &str) -> String {
 /// tempdir via the URL. Not a ZIP-level security check (ZIP
 /// readers handle slips at extract time).
 mod helpers;
+mod resumable;
+use resumable::ResumableRegistry;
 use helpers::{
     build_propfind_xml, entry_exists, header_value, hex_lower, is_safe_entry_name,
     parse_complete_mpu_body, parse_copy_source_range, xml_escape,

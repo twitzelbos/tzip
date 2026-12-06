@@ -567,6 +567,11 @@ pub struct ServeArgs {
     ///     handles the CDR work; clients doing small mount commits
     ///     skip the CDR-parse-and-re-encode work s3-subset forces.
     ///     Supports `If-Match` and `If-None-Match: *` CAS.
+    ///     ALSO adds a resumable chunked-upload endpoint under
+    ///     `/<archive>/_resumable[/<id>[/complete]]` (POST start,
+    ///     PATCH append with `Content-Range`, GET committed-offset,
+    ///     DELETE abort, POST /complete with `X-Tzip-Entry-Name`).
+    ///     Useful for large entries over flaky networks.
     ///   * `webdav-v1` — WebDAV. `OPTIONS` advertises `DAV: 1`;
     ///     `PROPFIND` returns Multi-Status XML listings (Depth: 0
     ///     and 1); PUT adds/replaces an entry, DELETE removes one,

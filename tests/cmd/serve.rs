@@ -1506,3 +1506,154 @@ fn serve_webdav_propfind_disabled_without_protocol() {
         other => panic!("unexpected error: {other}"),
     }
 }
+
+// ── WebDAV v1 writes (#160 phase 5b) ─────────────────────────────────────
+
+/// PUT /<archive>/<entry> adds a new entry. WebDAV conventions:
+/// 201 Created on success; subsequent GET returns the body.
+#[test]
+fn serve_webdav_put_adds_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(
+        &archive,
+        &["--serve-protocol", "webdav-v1", "--serve-protocol", "tzip-v1"],
+    );
+    let url = format!("{}/new/via-dav.txt", srv.url);
+    let resp = agent()
+        .put(&url)
+        .send_bytes(b"created via WebDAV\n")
+        .expect("PUT must succeed");
+    assert_eq!(resp.status(), 201);
+
+    let (code, r) = fetch(agent().get(&url));
+    assert_eq!(code, 200);
+    assert_eq!(body(r), b"created via WebDAV\n");
+}
+
+/// DELETE /<archive>/<entry> removes an existing entry. Returns
+/// 204 No Content; subsequent GET 404s.
+#[test]
+fn serve_webdav_delete_removes_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(
+        &archive,
+        &["--serve-protocol", "webdav-v1", "--serve-protocol", "tzip-v1"],
+    );
+    let url = format!("{}/corpus/a.txt", srv.url);
+    let resp = agent().delete(&url).call().expect("DELETE must succeed");
+    assert_eq!(resp.status(), 204);
+
+    let (code, _) = fetch(agent().get(&url));
+    assert_eq!(code, 404);
+}
+
+/// MKCOL on an archive path returns 201 (no-op in v1 — dirs get
+/// inferred from prefixes on next PUT).
+#[test]
+fn serve_webdav_mkcol_accepted_as_noop() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(
+        &archive,
+        &["--serve-protocol", "webdav-v1", "--serve-protocol", "tzip-v1"],
+    );
+    let url = format!("{}/new_dir/", srv.url);
+    let resp = agent()
+        .request("MKCOL", &url)
+        .call()
+        .expect("MKCOL must succeed");
+    assert_eq!(resp.status(), 201);
+
+    // Subsequent PUT under that prefix makes the dir visible in
+    // PROPFIND.
+    let put_url = format!("{}/new_dir/inside.txt", srv.url);
+    let put_resp = agent().put(&put_url).send_bytes(b"after mkcol\n").unwrap();
+    assert_eq!(put_resp.status(), 201);
+    let propfind = agent()
+        .request("PROPFIND", &srv.url)
+        .set("Depth", "1")
+        .call()
+        .unwrap();
+    let xml = body(propfind);
+    let xml = String::from_utf8_lossy(&xml);
+    assert!(xml.contains("new_dir"), "new_dir must appear after PUT: {xml}");
+}
+
+/// OPTIONS on a writable WebDAV server advertises the write
+/// verbs in `Allow`.
+#[test]
+fn serve_webdav_options_advertises_writes_when_enabled() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(&archive, &["--serve-protocol", "webdav-v1"]);
+    let resp = agent().request("OPTIONS", &srv.url).call().unwrap();
+    let allow = resp.header("Allow").unwrap_or_default();
+    assert!(allow.contains("PUT"), "Allow must list PUT: {allow:?}");
+    assert!(allow.contains("DELETE"), "Allow must list DELETE: {allow:?}");
+    assert!(allow.contains("MKCOL"), "Allow must list MKCOL: {allow:?}");
+}
+
+/// Under --read-only, WebDAV OPTIONS omits the write verbs from
+/// Allow and PUT returns 405.
+#[test]
+fn serve_webdav_read_only_rejects_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(
+        &archive,
+        &["--serve-protocol", "webdav-v1", "--read-only"],
+    );
+    let resp = agent().request("OPTIONS", &srv.url).call().unwrap();
+    let allow = resp.header("Allow").unwrap_or_default();
+    assert!(
+        !allow.contains("PUT"),
+        "Allow must NOT list PUT under --read-only: {allow:?}"
+    );
+
+    let err = agent()
+        .put(&format!("{}/nope.txt", srv.url))
+        .send_bytes(b"x\n")
+        .expect_err("PUT against --read-only must fail");
+    match err {
+        ureq::Error::Status(code, _) => assert_eq!(code, 405),
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+/// COPY / MOVE / LOCK / UNLOCK are 501 Not Implemented for v1.
+#[test]
+fn serve_webdav_rejects_copy_move_lock_as_501() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(&archive, &["--serve-protocol", "webdav-v1"]);
+    for verb in ["COPY", "MOVE", "LOCK", "UNLOCK"] {
+        let err = agent()
+            .request(verb, &srv.url)
+            .call()
+            .expect_err(&format!("{verb} must 501"));
+        match err {
+            ureq::Error::Status(code, _) => assert_eq!(code, 501, "{verb}"),
+            other => panic!("unexpected error on {verb}: {other}"),
+        }
+    }
+}

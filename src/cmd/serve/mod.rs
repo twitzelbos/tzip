@@ -1,20 +1,12 @@
 //! `tzip serve` — HTTP server for one local archive (#126 reads,
-//! #160 writes). See README for the `--serve-protocol` matrix
-//! covering `tzip-v1`, `s3-subset`, and `tzip-mpu-v1`.
+//! #160 writes). See README for the `--serve-protocol` matrix;
+//! `--read-only` downgrades write-capable protocols to RO.
 //!
-//! Each protocol gates BOTH its read and write verbs; stacking is
-//! allowed and the raw-archive read path is shared across them.
-//! `--read-only` downgrades every write-capable protocol to RO
-//! (no-op for tzip-v1).
-//!
-//! The file is re-`stat`ed on every request. When it changes (via
-//! `tzip u` atomic rename, s3-subset PUT, or tzip-mpu-v1 add/
-//! delete) the ETag changes with it and the CDR is re-parsed from
-//! the same fd the request reads, so the offsets and bytes served
-//! always describe one snapshot.
-//!
-//! Out of scope: auth (put Tailscale / Caddy / nginx in front),
-//! directory listings, multi-range responses.
+//! The file is re-`stat`ed on every request; when it changes the
+//! ETag changes with it and the CDR is re-parsed from the same
+//! fd so served bytes always describe one snapshot. Auth, dir
+//! listings, multi-range are out of scope — put a reverse proxy
+//! in front for auth/TLS.
 
 use anyhow::{anyhow, bail, Context, Result};
 use std::collections::{BTreeMap, HashMap};
@@ -80,34 +72,18 @@ pub struct ServeOptions {
 /// follow-up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServeProtocol {
-    /// The #159 shape: raw archive bytes at `/` and
-    /// `/<archive-basename>` with Range/If-Match/If-None-Match
-    /// support, PLUS the decompressed per-entry endpoint at
-    /// `/<archive-basename>/<entry>` (and the bare `/<entry>`
-    /// form for prefix-stripping proxies). Read-only.
+    /// #159 shape: raw archive bytes + the decompressed per-entry
+    /// endpoint that tzip's own HTTP readers rely on. RO.
     TzipV1,
-    /// Minimum S3 REST verbs for an atomic archive replace +
-    /// multipart commit. Reads expose the archive as a single S3
-    /// object (GET/HEAD /<key> with Range + If-Match); writes
-    /// land via `PutObject` with `If-Match` CAS. No per-entry
-    /// decompression endpoint — that's a tzip-v1 convenience.
+    /// S3 REST subset: raw archive as one object (GET/HEAD/PUT)
+    /// + multipart verbs (#160 phases 1-3).
     S3Subset,
-    /// Tzip-native MPU v1 (#160 phase 4). Entry-level verbs:
-    /// `POST /<archive>/_entries/<name>` adds one entry,
-    /// `DELETE /<archive>/_entries/<name>` removes one. The server
-    /// handles CDR parsing, LFH encoding, and the atomic rewrite
-    /// — a client doing a small mount commit (add 1-2 files)
-    /// skips the CDR-parse-and-re-encode work s3-subset forces.
-    /// Supports `If-Match` CAS and `If-None-Match: *` for
-    /// "fail-if-exists" semantics on add.
+    /// Tzip-native entry verbs: POST/DELETE under
+    /// `/<archive>/_entries/<name>` (#160 phase 4). Lets small
+    /// commits skip the CDR-parse work s3-subset forces.
     TzipMpuV1,
-    /// Read-only WebDAV (#160 phase 5a). `OPTIONS` advertises
-    /// `DAV: 1`; `PROPFIND` returns a Multi-Status (207) XML
-    /// listing of archive entries. GET/HEAD continue to serve
-    /// decompressed entry bodies (the tzip-v1 handler), so
-    /// WebDAV clients like Finder / davfs2 / Cyberduck can
-    /// mount a tzip archive and browse it. Writes (PUT/DELETE/
-    /// MKCOL) are deferred to Phase 5b.
+    /// WebDAV: OPTIONS, PROPFIND, PUT, DELETE, MKCOL (#160 phase 5).
+    /// Lets Finder / davfs2 / Cyberduck mount a tzip archive.
     WebDavV1,
 }
 
@@ -281,15 +257,12 @@ struct ServeState {
     /// flags. MUST be non-empty (enforced in `run()`). Each
     /// protocol gates BOTH its read and write verbs.
     serve_protocols: Vec<ServeProtocol>,
-    /// Force every enabled protocol into RO mode.
     read_only: bool,
-    /// Serialises archive-commit operations so two concurrent
-    /// mutators can't race on the atomic rename. The lock is
-    /// held across request-body read + validate + rename, so a
-    /// long upload blocks a second one until the first finishes.
+    /// Serialises commits so concurrent mutators can't race on
+    /// the atomic rename. Held across body read + validate +
+    /// rename, so a long upload blocks a second one.
     commit_lock: Mutex<()>,
-    /// In-flight S3-subset multipart uploads, keyed by upload id.
-    /// Part bytes live on disk under `mpu_dir()/<upload-id>/`.
+    /// In-flight s3-subset MPUs; parts on disk under `mpu_dir()`.
     mpu: Mutex<HashMap<String, MpuUpload>>,
 }
 
@@ -463,9 +436,8 @@ impl ServeState {
         let url = req.url().to_string();
         let protos = self.protocols_header_value();
 
-        // Route WebDAV-specific verbs first — OPTIONS and
-        // PROPFIND belong to WebDAV when the protocol is enabled
-        // and would otherwise fall through to the 405 path.
+        // WebDAV-specific verbs go first — PROPFIND/MKCOL would
+        // otherwise fall through to the 405 path.
         if self.protocol_enabled(ServeProtocol::WebDavV1) {
             if let Some(reply_result) = self.webdav_dispatch(&method, &url, &mut req) {
                 let reply = reply_result
@@ -484,10 +456,8 @@ impl ServeState {
             }
         }
 
-        // Route to tzip-mpu-v1 first — its paths live under the
-        // reserved `/_entries/` namespace and would otherwise
-        // collide with s3-subset's `PUT /<key>` or tzip-v1's
-        // `/<archive>/<entry>` read-side handling.
+        // tzip-mpu-v1 paths live under the reserved `/_entries/`
+        // namespace; route them before s3-subset / tzip-v1.
         if self.writes_enabled(ServeProtocol::TzipMpuV1) {
             if let Some(reply_result) =
                 self.tzip_mpu_v1_dispatch(&method, &url, &mut req)
@@ -513,10 +483,8 @@ impl ServeState {
             }
         }
 
-        // Route to the s3-subset handler when it's enabled and
-        // the request shape matches one of its verbs. The handler
-        // returns `None` if the shape isn't ours — then the
-        // read-side dispatcher below takes over.
+        // s3-subset claims PUT/POST/DELETE/GET when their query
+        // shape matches real S3; else falls through.
         if self.writes_enabled(ServeProtocol::S3Subset) {
             if let Some(reply_result) = self.s3_subset_dispatch(&method, &url, &mut req) {
                 let reply = reply_result
@@ -705,13 +673,9 @@ impl ServeState {
         Ok(Reply::text(200, &format!("added {:?}\n", name)).header("ETag", &new_etag))
     }
 
-    /// `DELETE /<archive>/_entries/<name>` — remove one entry.
-    ///
-    /// Headers:
-    /// - `If-Match: <etag>` — reject with 412 on ETag mismatch.
-    ///
-    /// Response: 200 with `ETag: <new-archive-etag>` on success;
-    /// 404 when the entry doesn't exist.
+    /// Remove one entry. Honors `If-Match` (412 on mismatch).
+    /// Returns 200 + new ETag on success; 404 when the entry
+    /// doesn't exist.
     fn tzip_mpu_v1_delete_entry(
         &self,
         req: &mut tiny_http::Request,
@@ -813,14 +777,9 @@ impl ServeState {
         }
     }
 
-    /// Route a WebDAV-specific verb. `Some(reply)` for OPTIONS
-    /// and PROPFIND; `None` for GET/HEAD (handled by the
-    /// existing read-side path, which also serves entry bodies
-    /// to WebDAV clients). Write verbs (PUT/DELETE/MKCOL) are
-    /// Phase 5b and return `None` here too so the normal dispatch
-    /// takes them (tzip-mpu-v1's POST adds + DELETE under
-    /// `/_entries/`, or a 405 for a native PUT/DELETE on an
-    /// entry path).
+    /// Route a WebDAV-specific verb. Returns `None` for GET/HEAD
+    /// and the archive-level PUT/DELETE so s3-subset can claim
+    /// `PUT /<archive>` as PutObject.
     fn webdav_dispatch(
         &self,
         method: &tiny_http::Method,
@@ -833,19 +792,117 @@ impl ServeState {
             Method::NonStandard(s) if s.as_str().eq_ignore_ascii_case("PROPFIND") => {
                 Some(self.webdav_propfind(url, req))
             }
+            Method::NonStandard(s) if s.as_str().eq_ignore_ascii_case("MKCOL") => {
+                Some(self.webdav_mkcol(url))
+            }
+            Method::NonStandard(s)
+                if matches!(
+                    s.as_str().to_ascii_uppercase().as_str(),
+                    "COPY" | "MOVE" | "LOCK" | "UNLOCK"
+                ) =>
+            {
+                Some(Ok(Reply::text(
+                    501,
+                    &format!("tzip serve webdav-v1: {} is not implemented\n", s.as_str()),
+                )))
+            }
+            Method::Put => {
+                let name = self.webdav_entry_name(url)?;
+                Some(self.webdav_put(req, &name))
+            }
+            Method::Delete => {
+                let name = self.webdav_entry_name(url)?;
+                Some(self.webdav_delete(req, &name))
+            }
             _ => None,
         }
     }
 
+    /// Resolve `url` to an archive-relative entry name. `None`
+    /// for the archive root (caller falls through so s3-subset
+    /// claims `PUT /<archive>`) or a traversal-shaped name.
+    fn webdav_entry_name(&self, url: &str) -> Option<String> {
+        let raw = url.split(['?', '#']).next().unwrap_or("").trim_start_matches('/');
+        let rest = raw.strip_prefix(&self.basename).map(|r| r.trim_start_matches('/')).unwrap_or(raw);
+        if rest.is_empty() || rest == "/" {
+            return None;
+        }
+        let decoded = percent_decode(rest)?;
+        let trimmed = decoded.trim_end_matches('/');
+        if trimmed.is_empty() || !is_safe_entry_name(trimmed) {
+            return None;
+        }
+        Some(trimmed.to_string())
+    }
+
     /// `OPTIONS` response advertising `DAV: 1` + the methods
-    /// WebDAV clients probe for. Keeps the `Allow` header
-    /// coherent with what we actually serve.
+    /// WebDAV clients probe for. The `Allow` list grows with
+    /// write-side verbs once `writes_enabled(WebDavV1)`.
     fn webdav_options(&self) -> Result<Reply> {
-        let allow = "OPTIONS, GET, HEAD, PROPFIND";
+        let mut verbs: Vec<&str> =
+            vec!["OPTIONS", "GET", "HEAD", "PROPFIND"];
+        if self.writes_enabled(ServeProtocol::WebDavV1) {
+            verbs.push("PUT");
+            verbs.push("DELETE");
+            verbs.push("MKCOL");
+        }
         Ok(Reply::text(200, "")
             .header("DAV", "1")
             .header("MS-Author-Via", "DAV")
-            .header("Allow", allow))
+            .header("Allow", &verbs.join(", ")))
+    }
+
+    /// `PUT /<archive>/<entry>` — add/replace one entry via the
+    /// tzip-mpu-v1 add path. Always returns 201 on success (clients
+    /// tolerate either 201/204).
+    fn webdav_put(&self, req: &mut tiny_http::Request, name: &str) -> Result<Reply> {
+        if !self.writes_enabled(ServeProtocol::WebDavV1) {
+            return Ok(Reply::text(405, "tzip serve: webdav-v1 is read-only\n"));
+        }
+        let reply = self.tzip_mpu_v1_put_entry(req, name)?;
+        // On success, strip the body + relabel 200→201 (WebDAV
+        // convention). On error, pass through as-is.
+        if reply.status == 200 {
+            let mut empty = Reply::empty(201);
+            empty.headers = reply.headers;
+            Ok(empty)
+        } else {
+            Ok(reply)
+        }
+    }
+
+    /// `DELETE /<archive>/<entry>` — remove one entry via the
+    /// tzip-mpu-v1 delete infrastructure. WebDAV expects 204 No
+    /// Content on success (no body).
+    fn webdav_delete(&self, req: &mut tiny_http::Request, name: &str) -> Result<Reply> {
+        if !self.writes_enabled(ServeProtocol::WebDavV1) {
+            return Ok(Reply::text(405, "tzip serve: webdav-v1 is read-only\n"));
+        }
+        let reply = self.tzip_mpu_v1_delete_entry(req, name)?;
+        if reply.status == 200 {
+            let mut empty = Reply::empty(204);
+            empty.headers = reply.headers;
+            Ok(empty)
+        } else {
+            Ok(reply)
+        }
+    }
+
+    /// `MKCOL /<archive>/<dir>/` — accepted as 201 no-op. ZIP
+    /// dirs are inferred from entry-name prefixes, so a
+    /// subsequent PUT makes the dir visible. Empty dirs don't
+    /// persist across sessions (follow-up: real dir markers).
+    fn webdav_mkcol(&self, url: &str) -> Result<Reply> {
+        if !self.writes_enabled(ServeProtocol::WebDavV1) {
+            return Ok(Reply::text(405, "tzip serve: webdav-v1 is read-only\n"));
+        }
+        let name = match self.webdav_entry_name(url) {
+            Some(n) => n,
+            None => {
+                return Ok(Reply::text(400, "MKCOL: missing directory name in URL\n"));
+            }
+        };
+        Ok(Reply::text(201, &format!("mkcol (no-op): {}\n", name)))
     }
 
     /// `PROPFIND` → Multi-Status (207) XML listing resources

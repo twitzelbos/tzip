@@ -1657,3 +1657,167 @@ fn serve_webdav_rejects_copy_move_lock_as_501() {
         }
     }
 }
+
+// ── tzip-mpu-v1 resumable chunked upload (#160 phase 4b) ─────────────────
+
+fn resumable_start(server_url: &str, archive_basename: &str) -> String {
+    let url = format!(
+        "{}/{}/_resumable",
+        server_url.trim_end_matches('/'),
+        archive_basename,
+    );
+    let resp = agent()
+        .post(&url)
+        .send_bytes(&[])
+        .expect("resumable start must succeed");
+    assert_eq!(resp.status(), 201);
+    resp.header("X-Tzip-Session-Id").unwrap().to_string()
+}
+
+#[test]
+fn serve_resumable_full_roundtrip_two_chunks() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(
+        &archive,
+        &["--serve-protocol", "tzip-v1", "--serve-protocol", "tzip-mpu-v1"],
+    );
+    let session = resumable_start(srv.root(), "out.zip");
+
+    // Upload a body in two chunks: "hello " + "resumable\n".
+    let chunk1 = b"hello ";
+    let chunk2 = b"resumable\n";
+
+    let base = format!("{}/out.zip/_resumable/{}", srv.root(), session);
+
+    let r1 = agent()
+        .request("PATCH", &base)
+        .set("Content-Range", "bytes 0-5/*")
+        .send_bytes(chunk1)
+        .expect("first PATCH");
+    assert_eq!(r1.status(), 200);
+    assert_eq!(r1.header("X-Tzip-Committed-Offset").unwrap(), "6");
+
+    let r2 = agent()
+        .request("PATCH", &base)
+        .set("Content-Range", "bytes 6-15/*")
+        .send_bytes(chunk2)
+        .expect("second PATCH");
+    assert_eq!(r2.status(), 200);
+    assert_eq!(r2.header("X-Tzip-Committed-Offset").unwrap(), "16");
+
+    // GET should report the same committed offset.
+    let rget = agent().get(&base).call().expect("GET committed offset");
+    assert_eq!(rget.header("X-Tzip-Committed-Offset").unwrap(), "16");
+
+    // Complete.
+    let complete_url = format!("{}/complete", base);
+    let rc = agent()
+        .post(&complete_url)
+        .set("X-Tzip-Entry-Name", "resume/hello.txt")
+        .send_bytes(&[])
+        .expect("complete");
+    assert_eq!(rc.status(), 200);
+    assert!(rc.header("etag").is_some());
+
+    // The new entry reads back via tzip-v1 /<entry>.
+    let cat = tzip(tmp.path(), &["cat", &format!("{}/out.zip", srv.root()), "resume/hello.txt"]);
+    assert_eq!(cat.stdout, b"hello resumable\n");
+}
+
+#[test]
+fn serve_resumable_patch_rejects_wrong_offset() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+    let srv = Server::start(&archive, &["--serve-protocol", "tzip-mpu-v1"]);
+    let session = resumable_start(srv.root(), "out.zip");
+    let base = format!("{}/out.zip/_resumable/{}", srv.root(), session);
+
+    // Try to PATCH starting at offset 10 when nothing committed.
+    let err = agent()
+        .request("PATCH", &base)
+        .set("Content-Range", "bytes 10-19/*")
+        .send_bytes(b"out-of-order")
+        .expect_err("out-of-order PATCH must 409");
+    match err {
+        ureq::Error::Status(code, resp) => {
+            assert_eq!(code, 409);
+            // Server surfaces its actual committed offset so the
+            // client knows where to resume.
+            assert_eq!(resp.header("X-Tzip-Committed-Offset").unwrap(), "0");
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn serve_resumable_abort_removes_session() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+    let srv = Server::start(&archive, &["--serve-protocol", "tzip-mpu-v1"]);
+    let session = resumable_start(srv.root(), "out.zip");
+    let base = format!("{}/out.zip/_resumable/{}", srv.root(), session);
+
+    let resp = agent().delete(&base).call().expect("DELETE must succeed");
+    assert_eq!(resp.status(), 204);
+
+    // A subsequent GET must 404.
+    let err = agent().get(&base).call().expect_err("GET after abort must 404");
+    match err {
+        ureq::Error::Status(code, _) => assert_eq!(code, 404),
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn serve_resumable_rejected_without_tzip_mpu_v1() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start_tzip_v1(&archive, &[]);
+    let url = format!("{}/out.zip/_resumable", srv.root());
+    let err = agent()
+        .post(&url)
+        .send_bytes(&[])
+        .expect_err("resumable without tzip-mpu-v1 must fail");
+    match err {
+        ureq::Error::Status(code, _) => assert_eq!(code, 405),
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[test]
+fn serve_resumable_complete_rejects_missing_entry_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+    let srv = Server::start(&archive, &["--serve-protocol", "tzip-mpu-v1"]);
+    let session = resumable_start(srv.root(), "out.zip");
+    let base = format!("{}/out.zip/_resumable/{}", srv.root(), session);
+
+    let _ = agent()
+        .request("PATCH", &base)
+        .set("Content-Range", "bytes 0-2/*")
+        .send_bytes(b"abc")
+        .expect("PATCH");
+
+    let complete_url = format!("{}/complete", base);
+    let err = agent()
+        .post(&complete_url)
+        .send_bytes(&[])
+        .expect_err("complete without X-Tzip-Entry-Name must 400");
+    match err {
+        ureq::Error::Status(code, _) => assert_eq!(code, 400),
+        other => panic!("unexpected error: {other}"),
+    }
+}

@@ -863,9 +863,7 @@ impl ServeState {
         // On success, strip the body + relabel 200→201 (WebDAV
         // convention). On error, pass through as-is.
         if reply.status == 200 {
-            let mut empty = Reply::empty(201);
-            empty.headers = reply.headers;
-            Ok(empty)
+            Ok(Reply::empty(201).adopt_headers_from(reply))
         } else {
             Ok(reply)
         }
@@ -880,9 +878,7 @@ impl ServeState {
         }
         let reply = self.tzip_mpu_v1_delete_entry(req, name)?;
         if reply.status == 200 {
-            let mut empty = Reply::empty(204);
-            empty.headers = reply.headers;
-            Ok(empty)
+            Ok(Reply::empty(204).adopt_headers_from(reply))
         } else {
             Ok(reply)
         }
@@ -1769,6 +1765,15 @@ impl Reply {
         if let Ok(h) = tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()) {
             self.headers.push(h);
         }
+        self
+    }
+
+    /// Replace this reply's headers with those from `other`.
+    /// Used by WebDAV PUT/DELETE to inherit the ETag header
+    /// the tzip-mpu-v1 handler attached, while swapping body +
+    /// status to WebDAV conventions (201/204, no body).
+    fn adopt_headers_from(mut self, other: Reply) -> Self {
+        self.headers = other.headers;
         self
     }
 

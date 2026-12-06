@@ -1821,3 +1821,144 @@ fn serve_resumable_complete_rejects_missing_entry_name() {
         other => panic!("unexpected error: {other}"),
     }
 }
+
+// ── Stale-session GC (follow-up to #171) ─────────────────────────────────
+
+/// Server with `TZIP_SERVE_GC_MAX_AGE_SECS=0` reaps every existing
+/// resumable session the next time a new one starts.
+#[test]
+fn serve_resumable_stale_sessions_reaped_on_next_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let mut child = Command::new(tzip_bin())
+        .arg("serve")
+        .arg(&archive)
+        .args(["--serve-protocol", "tzip-mpu-v1"])
+        .env("TZIP_SERVE_GC_MAX_AGE_SECS", "0")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tzip serve");
+    let mut line = String::new();
+    BufReader::new(child.stderr.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let base_url = line
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap()
+        .to_string();
+    let srv_root = {
+        let after = &base_url["http://".len()..];
+        let slash = after.find('/').unwrap();
+        base_url[..("http://".len() + slash)].to_string()
+    };
+
+    let start_url = format!("{}/out.zip/_resumable", srv_root);
+    let r1 = agent().post(&start_url).send_bytes(&[]).unwrap();
+    let session_id = r1.header("X-Tzip-Session-Id").unwrap().to_string();
+    let stage_dir = tmp.path().join(".tzip-serve-resumable").join(&session_id);
+    assert!(stage_dir.exists(), "session staging dir should exist");
+
+    // Start a second session. With GC_MAX_AGE_SECS=0 the first gets
+    // reaped (it's >0 seconds old).
+    let _ = agent().post(&start_url).send_bytes(&[]).unwrap();
+
+    assert!(
+        !stage_dir.exists(),
+        "stale session staging dir must be reaped on next start"
+    );
+
+    // And the registry entry is gone.
+    let err = agent()
+        .get(&format!("{}/out.zip/_resumable/{}", srv_root, session_id))
+        .call()
+        .expect_err("GET on reaped session must 404");
+    match err {
+        ureq::Error::Status(code, _) => assert_eq!(code, 404),
+        other => panic!("unexpected error: {other}"),
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Default 24h window — a fresh second session must NOT reap the
+/// first. Regression guard for the "don't nuke live uploads" story.
+#[test]
+fn serve_resumable_live_sessions_not_reaped_under_default() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(&archive, &["--serve-protocol", "tzip-mpu-v1"]);
+    let start_url = format!("{}/out.zip/_resumable", srv.root());
+    let r1 = agent().post(&start_url).send_bytes(&[]).unwrap();
+    let session_id = r1.header("X-Tzip-Session-Id").unwrap().to_string();
+
+    let _ = agent().post(&start_url).send_bytes(&[]).unwrap();
+
+    let r = agent()
+        .get(&format!("{}/out.zip/_resumable/{}", srv.root(), session_id))
+        .call()
+        .expect("GET on fresh session must still succeed");
+    assert_eq!(r.status(), 200);
+}
+
+/// Same GC story for s3-subset CreateMultipartUpload.
+#[test]
+fn serve_s3_subset_stale_uploads_reaped_on_next_create() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let mut child = Command::new(tzip_bin())
+        .arg("serve")
+        .arg(&archive)
+        .args(["--serve-protocol", "s3-subset"])
+        .env("TZIP_SERVE_GC_MAX_AGE_SECS", "0")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tzip serve");
+    let mut line = String::new();
+    BufReader::new(child.stderr.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let base_url = line
+        .split_whitespace()
+        .find(|w| w.starts_with("http://"))
+        .unwrap()
+        .to_string();
+    let srv_root = {
+        let after = &base_url["http://".len()..];
+        let slash = after.find('/').unwrap();
+        base_url[..("http://".len() + slash)].to_string()
+    };
+
+    let create_url = format!("{}/out.zip?uploads", srv_root);
+    let r1 = agent().post(&create_url).send_bytes(&[]).unwrap();
+    let body1 = {
+        let mut v = String::new();
+        r1.into_reader().read_to_string(&mut v).unwrap();
+        v
+    };
+    let upload_id = xml_value(&body1, "UploadId");
+    let stage_dir = tmp.path().join(".tzip-serve-mpu").join(&upload_id);
+    assert!(stage_dir.exists(), "mpu staging dir should exist");
+
+    let _ = agent().post(&create_url).send_bytes(&[]).unwrap();
+
+    assert!(
+        !stage_dir.exists(),
+        "stale s3-subset upload staging dir must be reaped"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
+}

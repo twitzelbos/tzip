@@ -260,9 +260,7 @@ struct ServeState {
     /// protocol gates BOTH its read and write verbs.
     serve_protocols: Vec<ServeProtocol>,
     read_only: bool,
-    /// Serialises commits so concurrent mutators can't race on
-    /// the atomic rename. Held across body read + validate +
-    /// rename, so a long upload blocks a second one.
+    /// Serialises commits; held across body + validate + rename.
     commit_lock: Mutex<()>,
     /// In-flight s3-subset MPUs; parts on disk under `mpu_dir()`.
     mpu: Mutex<HashMap<String, MpuUpload>>,
@@ -1028,6 +1026,7 @@ impl ServeState {
     /// a fresh opaque upload id in the standard
     /// `<InitiateMultipartUploadResult>` XML body.
     fn s3_subset_create_mpu(&self, _req: &mut tiny_http::Request) -> Result<Reply> {
+        self.gc_stale_mpu_uploads();
         let (_f, id) = self.open_current()?;
         let initial_etag = normalize_etag(&id.etag());
         let upload_id = fresh_upload_id();

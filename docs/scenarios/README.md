@@ -15,7 +15,11 @@ today — and in published cloud pricing / disk-level numbers.
 - [Writable mounts: editing an archive over a long session](writable-mount-crash-safe.md) (Phase-3 crash safety)
 - [Resuming an interrupted `tzip u s3://` over a flaky network](s3-resume-flaky-upload.md) (`--resume-upload-id` + `--verify-resume`)
 - [Editing an S3-hosted archive like a local filesystem](s3-writable-mount.md) (`tzip mount s3:// --write`)
-- [Tailscale cookbook: `tzip serve` behind `tailscale serve` / `drive` / `funnel`](tailscale.md)
+- [Tailscale cookbook: `tzip serve` behind `tailscale serve` / `drive` / `funnel`](tailscale.md) — reference cookbook
+- [Field researcher syncing a 50 GB archive between laptop and lab](tailscale-field-lab-sync.md) (Pattern 1 RW)
+- [Sharing an S3 dataset with analysts who shouldn't see AWS keys](tailscale-s3-analyst-reshare.md) (Pattern 2)
+- [OSS maintainer distributing release artifacts at zero egress cost](tailscale-funnel-oss-release.md) (Pattern 3)
+- [Two orgs collaborating on a shared archive for a day](tailscale-tailcat-adhoc.md) (Pattern 4, tailcat)
 
 Each story covers:
 - What the pain looks like without tzip (specific syscalls / API calls /

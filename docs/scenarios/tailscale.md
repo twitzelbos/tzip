@@ -154,6 +154,79 @@ curl -r 0-1023 https://host.your-tailnet.ts.net/release-v4.zip/CHANGELOG.md
   tailscale.com — check those against your expected download rate
   before wiring it up for a big public release.
 
+## Pattern 4 — no tailnet at all via `tailcat`
+
+**Shape**: [tailcat](https://github.com/tailscale/tailcat) gives
+you Tailscale's WireGuard data plane without the control plane —
+no `tailscaled`, no Tailscale account, no TUN device, no tailnet
+to be part of. Peers exchange a short bearer `tc…` address out of
+band and connect via Tailscale's free DERP relays. Pair it with
+`tzip serve` for ad-hoc cross-org archive sharing where neither
+side has a tailnet (or where you don't want to add each other to
+one).
+
+On the host (has the archive):
+
+```sh
+tzip serve ./huge.zip --listen 127.0.0.1:8080 \
+    --serve-protocol tzip-v1 &
+
+tailcat serve 8080
+# → tc1qv...abc (bearer address — share over Signal / in person)
+```
+
+On the reader (has only the `tc…` address):
+
+```sh
+tailcat forward tc1qv...abc 18080:8080 &
+
+tzip ls    http://127.0.0.1:18080/huge.zip
+tzip cat   http://127.0.0.1:18080/huge.zip some/entry.txt
+tzip mount http://127.0.0.1:18080/huge.zip /mnt/huge
+```
+
+**Why**:
+- **tzip's Range-GET economy preserved.** Pulling one 1 KiB entry
+  out of a 9 GiB archive costs ~1 KiB over the tunnel (plus a
+  cached CDR fetch). The naive alternative — `tailcat cp` of the
+  whole archive — downloads all 9 GiB and throws tzip's design
+  away. This matters: it's the whole point of the integration.
+- **End-to-end WireGuard** without root, VPN install, or TUN
+  device.
+- **Bearer-secret auth**: the `tc…` address is ephemeral by
+  default (new one per `tailcat serve` run), so there's no
+  long-lived secret to rotate. For sticky deployments, pass
+  `--allow=<nodekey>` to restrict incoming connections to one
+  specific peer.
+- **NAT traversal for free**: direct UDP where possible, DERP
+  fallback when not. Neither side needs port-forward config.
+
+**SSH co-tenant**: the same `tailcat serve --allow=<nodekey>` →
+`tailcat forward … 22022:22` pattern also works for ad-hoc SSH
+over WireGuard, which some people prefer for running `tzip x`
+directly on the far side. Pick whichever matches your workflow;
+they don't conflict.
+
+**When NOT to use the naive `tailcat cp` path**: `tailcat`'s
+built-in `cp` / `ls` subcommands transfer whole objects.
+Downloading `huge.zip` with `tailcat cp` is correct but wastes
+tzip's entire value prop. Always pair `tzip serve` + `tailcat
+forward` + a tzip HTTP client instead.
+
+### tailcat vs tailscale serve/drive/funnel
+
+| Pattern | Host infra | Reader infra | Auth |
+|---|---|---|---|
+| 1 (`tailscale serve`) | `tailscaled` + Tailscale account | `tailscaled` + Tailscale account | Tailnet ACLs |
+| 2 (`tailscale drive`) | same | same | same |
+| 3 (`tailscale funnel`) | same | — | Public; Tailscale Funnel's per-user limits apply |
+| 4 (`tailcat`) | `tailcat` binary only | `tailcat` binary only | Bearer `tc…` address + optional `--allow=<nodekey>` |
+
+tailcat sacrifices the named-tailnet UX (no MagicDNS, no
+`host.your-tailnet.ts.net`) in exchange for zero control-plane
+dependencies. Best for one-off / ad-hoc / cross-org sharing;
+for persistent tailnet-internal workflows stick with Patterns 1–3.
+
 ## Which pattern fits what
 
 | Audience | Best fit |
@@ -163,6 +236,7 @@ curl -r 0-1023 https://host.your-tailnet.ts.net/release-v4.zip/CHANGELOG.md
 | Tailnet-internal, drag-drop from Finder / Windows | Pattern 1 with `webdav-v1` added |
 | S3-backed archive, shared with people who shouldn't see creds | Pattern 2 (`tailscale drive share` the mount) |
 | Occasional public downloads from a small-audience OSS release | Pattern 3 (`tailscale funnel`) |
+| Ad-hoc / cross-org, neither side has a tailnet | Pattern 4 (`tailcat forward`) |
 
 ## See also
 

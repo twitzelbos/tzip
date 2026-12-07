@@ -785,7 +785,8 @@ Behaviour worth knowing:
   from anywhere on your tailnet — see
   [docs/scenarios/tailscale.md](docs/scenarios/tailscale.md) for
   patterns covering public distribution (`tailscale funnel`),
-  stacked RW protocols, and mount-and-reshare via `tailscale drive`.
+  stacked RW protocols, mount-and-reshare via `tailscale drive`,
+  and a no-tailnet-at-all `tailcat` variant.
 
 | Flag | Default | Meaning |
 |---|---|---|

@@ -782,7 +782,10 @@ Behaviour worth knowing:
   (they get a plain `200`). For auth and TLS, put something in front,
   e.g. `tailscale serve --https=443 http://localhost:8080` makes the
   archive reachable as `https://<machine>.<tailnet>.ts.net/huge.zip`
-  from anywhere on your tailnet.
+  from anywhere on your tailnet — see
+  [docs/scenarios/tailscale.md](docs/scenarios/tailscale.md) for
+  patterns covering public distribution (`tailscale funnel`),
+  stacked RW protocols, and mount-and-reshare via `tailscale drive`.
 
 | Flag | Default | Meaning |
 |---|---|---|

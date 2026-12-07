@@ -46,21 +46,10 @@ pub struct ServeOptions {
     pub threads: usize,
     pub quiet: bool,
     pub verbose: bool,
-    /// Protocols the server speaks. MUST be non-empty — the server
-    /// refuses to start otherwise. Each protocol gates BOTH the
-    /// read and write verbs it defines: s3-subset enables S3-shaped
-    /// GET/HEAD/PUT on the archive; tzip-v1 enables #159's raw-
-    /// archive + `/<archive>/<entry>` endpoints (RO only).
-    ///
-    /// Stacking is allowed — `tzip-v1 + s3-subset` runs both
-    /// adapters against the same archive. Overlap on the raw-
-    /// archive-bytes read path is harmless: both route to the
-    /// same handler.
+    /// Protocols the server speaks (must be non-empty). Each
+    /// gates its own read + write verbs; stacking is allowed.
     pub serve_protocols: Vec<ServeProtocol>,
-    /// Force every enabled protocol into read-only mode. Useful
-    /// when a protocol is enabled for its READs but writes should
-    /// be rejected (staging / demos). A no-op for protocols that
-    /// are RO-only (like tzip-v1).
+    /// Force every enabled protocol into read-only mode.
     pub read_only: bool,
 }
 
@@ -155,6 +144,7 @@ pub fn run(opts: ServeOptions) -> Result<()> {
         commit_lock: Mutex::new(()),
         mpu: Mutex::new(HashMap::new()),
         resumable: Mutex::new(HashMap::new()),
+        webdav_locks: Mutex::new(HashMap::new()),
     });
     // Discard leftover staging dirs from any prior crashed run.
     // Clients saw their uploads fail with a connection error;
@@ -243,9 +233,8 @@ impl FileId {
 
 pub(super) struct Snapshot {
     id: FileId,
-    /// Parsed central directory. Behind a mutex because the lazy
-    /// LFH-size probe (`lfh_total_size_of`) needs `&mut`; held only
-    /// for the O(1) lookup + probe, never while streaming a body.
+    /// Parsed CDR. Mutex: lazy LFH-size probe needs `&mut`,
+    /// held only for O(1) lookup + probe, never while streaming.
     pub(super) archive: Mutex<Archive>,
 }
 
@@ -255,9 +244,8 @@ struct ServeState {
     password: Option<String>,
     verbose: bool,
     snapshot: Mutex<Option<Arc<Snapshot>>>,
-    /// Enabled protocols — populated from `--serve-protocol` CLI
-    /// flags. MUST be non-empty (enforced in `run()`). Each
-    /// protocol gates BOTH its read and write verbs.
+    /// Enabled protocols (non-empty; enforced in run()). Each
+    /// gates BOTH its read and write verbs.
     serve_protocols: Vec<ServeProtocol>,
     read_only: bool,
     /// Serialises commits; held across body + validate + rename.
@@ -266,6 +254,8 @@ struct ServeState {
     mpu: Mutex<HashMap<String, MpuUpload>>,
     /// In-flight tzip-mpu-v1 resumable sessions; body on disk.
     pub(super) resumable: ResumableRegistry,
+    /// Live WebDAV advisory locks, keyed by opaque token.
+    pub(super) webdav_locks: LockRegistry,
 }
 
 /// One in-flight multipart upload. Parts are keyed by partNumber
@@ -276,14 +266,10 @@ struct ServeState {
 /// the registry only tracks metadata needed to validate Complete.
 #[derive(Debug)]
 struct MpuUpload {
-    /// ETag of the archive at CreateMultipartUpload time. Used as
-    /// the default `x-amz-copy-source-if-match` guard when the
-    /// client doesn't send one, so a UploadPartCopy can't silently
-    /// copy from a racing writer's output.
+    /// ETag at CreateMultipartUpload time — default
+    /// `x-amz-copy-source-if-match` guard when the client omits.
     initial_archive_etag: String,
-    /// Wall-clock creation time — recorded for a future stale-
-    /// upload cleanup pass (not yet wired, but part of the
-    /// debug output when the operator inspects state).
+    /// Wall-clock creation time — used by stale-upload GC.
     #[allow(dead_code)]
     created_at: SystemTime,
     parts: BTreeMap<u32, MpuPart>,
@@ -291,22 +277,18 @@ struct MpuUpload {
 
 #[derive(Debug, Clone)]
 struct MpuPart {
-    /// Hex-encoded MD5 of the part bytes — matches S3's ETag
-    /// shape for non-MPU parts, and what our own S3 writer sends
-    /// back in the CompleteMultipartUpload XML.
+    /// Hex MD5 — matches S3's ETag shape for non-MPU parts.
     md5_hex: String,
     size: u64,
 }
 
 impl ServeState {
-    /// True when protocol `p` is enabled at all. Reads flow
-    /// regardless of `read_only`; write verbs additionally check
-    /// `!self.read_only`.
+    /// True when protocol `p` is enabled at all (reads always).
     fn protocol_enabled(&self, p: ServeProtocol) -> bool {
         self.serve_protocols.contains(&p)
     }
 
-    /// True when protocol `p` is enabled AND writes are allowed.
+    /// True when `p` is enabled AND writes aren't forced off.
     fn writes_enabled(&self, p: ServeProtocol) -> bool {
         !self.read_only && self.protocol_enabled(p)
     }
@@ -318,10 +300,8 @@ impl ServeState {
         self.serve_protocols.iter().map(|p| p.name()).collect::<Vec<_>>().join(", ")
     }
 
-    /// Base staging directory for in-flight MPUs. Sibling to the
-    /// archive so part files share the same filesystem (lets
-    /// Complete rename from part → tempfile → live archive without
-    /// cross-FS copies on filesystems where rename is atomic).
+    /// Base staging dir for in-flight MPUs (sibling to archive
+    /// so Complete rename stays on one FS).
     fn mpu_dir(&self) -> PathBuf {
         let parent = self
             .path
@@ -331,9 +311,7 @@ impl ServeState {
         parent.join(".tzip-serve-mpu")
     }
 
-    /// Per-upload staging directory. Created lazily on first
-    /// UploadPart / UploadPartCopy. Not removed on error paths
-    /// mid-upload — Abort or the next server restart clears it.
+    /// Per-upload staging dir; cleared on Abort or server restart.
     fn mpu_upload_dir(&self, upload_id: &str) -> PathBuf {
         self.mpu_dir().join(upload_id)
     }
@@ -802,11 +780,19 @@ impl ServeState {
             Method::NonStandard(s) if s.as_str().eq_ignore_ascii_case("PROPFIND") =>
                 Some(self.webdav_propfind(url, req)),
             Method::NonStandard(s) if s.as_str().eq_ignore_ascii_case("MKCOL") =>
-                Some(self.webdav_mkcol(url)),
+                Some(self.webdav_mkcol(url, req)),
+            Method::NonStandard(s) if s.as_str().eq_ignore_ascii_case("LOCK") => {
+                let name = self.webdav_entry_name(url)?;
+                Some(self.webdav_lock(req, &name))
+            }
+            Method::NonStandard(s) if s.as_str().eq_ignore_ascii_case("UNLOCK") => {
+                let name = self.webdav_entry_name(url)?;
+                Some(self.webdav_unlock(req, &name))
+            }
             Method::NonStandard(s)
                 if matches!(
                     s.as_str().to_ascii_uppercase().as_str(),
-                    "COPY" | "MOVE" | "LOCK" | "UNLOCK"
+                    "COPY" | "MOVE"
                 ) =>
             {
                 Some(Ok(Reply::text(
@@ -843,17 +829,15 @@ impl ServeState {
         Some(trimmed.to_string())
     }
 
-    /// `OPTIONS` — `DAV: 1` + Allow list. Grows with write verbs
-    /// once `writes_enabled(WebDavV1)`.
+    /// `OPTIONS` — `DAV: 1, 2` + Allow list. Grows with write
+    /// verbs once `writes_enabled(WebDavV1)`.
     fn webdav_options(&self) -> Result<Reply> {
         let mut verbs: Vec<&str> = vec!["OPTIONS", "GET", "HEAD", "PROPFIND"];
         if self.writes_enabled(ServeProtocol::WebDavV1) {
-            verbs.push("PUT");
-            verbs.push("DELETE");
-            verbs.push("MKCOL");
+            verbs.extend_from_slice(&["PUT", "DELETE", "MKCOL", "LOCK", "UNLOCK"]);
         }
         Ok(Reply::text(200, "")
-            .header("DAV", "1")
+            .header("DAV", "1, 2")
             .header("MS-Author-Via", "DAV")
             .header("Allow", &verbs.join(", ")))
     }
@@ -862,6 +846,10 @@ impl ServeState {
     fn webdav_put(&self, req: &mut tiny_http::Request, name: &str) -> Result<Reply> {
         if !self.writes_enabled(ServeProtocol::WebDavV1) {
             return Ok(Reply::text(405, "tzip serve: webdav-v1 is read-only\n"));
+        }
+        let if_hdr = header_value(req, "if");
+        if self.webdav_locked_by_other(name, if_hdr.as_deref()) {
+            return Ok(Reply::text(423, "423 Locked\n"));
         }
         let reply = self.tzip_mpu_v1_put_entry(req, name)?;
         // On success, strip the body + relabel 200→201 (WebDAV
@@ -878,6 +866,10 @@ impl ServeState {
         if !self.writes_enabled(ServeProtocol::WebDavV1) {
             return Ok(Reply::text(405, "tzip serve: webdav-v1 is read-only\n"));
         }
+        let if_hdr = header_value(req, "if");
+        if self.webdav_locked_by_other(name, if_hdr.as_deref()) {
+            return Ok(Reply::text(423, "423 Locked\n"));
+        }
         let reply = self.tzip_mpu_v1_delete_entry(req, name)?;
         if reply.status == 200 {
             Ok(Reply::empty(204).adopt_headers_from(reply))
@@ -888,7 +880,7 @@ impl ServeState {
 
     /// `MKCOL /<archive>/<dir>/` — writes a zero-body ZIP
     /// directory-marker entry so empty collections persist.
-    fn webdav_mkcol(&self, url: &str) -> Result<Reply> {
+    fn webdav_mkcol(&self, url: &str, req: &tiny_http::Request) -> Result<Reply> {
         if !self.writes_enabled(ServeProtocol::WebDavV1) {
             return Ok(Reply::text(405, "tzip serve: webdav-v1 is read-only\n"));
         }
@@ -898,6 +890,10 @@ impl ServeState {
                 return Ok(Reply::text(400, "MKCOL: missing directory name in URL\n"));
             }
         };
+        let if_hdr = header_value(req, "if");
+        if self.webdav_locked_by_other(&name, if_hdr.as_deref()) {
+            return Ok(Reply::text(423, "423 Locked\n"));
+        }
         self.webdav_mkcol_write_marker(&name)
     }
 
@@ -1930,8 +1926,10 @@ fn normalize_etag(raw: &str) -> String {
 /// readers handle slips at extract time).
 mod helpers;
 mod resumable;
+mod webdav_lock;
 mod webdav_mkcol;
 use resumable::ResumableRegistry;
+use webdav_lock::LockRegistry;
 use helpers::{
     build_propfind_xml, entry_exists, header_value, hex_lower, is_safe_entry_name,
     parse_complete_mpu_body, parse_copy_source_range, xml_escape,

@@ -281,6 +281,9 @@ path = "tests/cmd/serve.rs"
 name = "serve_resumable_client"
 path = "tests/cmd/serve_resumable_client.rs"
 [[test]]
+name = "serve_webdav_lock"
+path = "tests/cmd/serve_webdav_lock.rs"
+[[test]]
 name = "grep"
 path = "tests/cmd/grep.rs"
 [[test]]

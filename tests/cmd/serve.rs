@@ -1671,16 +1671,16 @@ fn serve_webdav_read_only_rejects_writes() {
     }
 }
 
-/// COPY / MOVE / LOCK / UNLOCK are 501 Not Implemented for v1.
+/// COPY / MOVE are 501 (LOCK/UNLOCK live in serve_webdav_lock).
 #[test]
-fn serve_webdav_rejects_copy_move_lock_as_501() {
+fn serve_webdav_rejects_copy_move_as_501() {
     let tmp = tempfile::tempdir().unwrap();
     make_corpus(tmp.path());
     tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
     let archive = tmp.path().join("out.zip");
 
     let srv = Server::start(&archive, &["--serve-protocol", "webdav-v1"]);
-    for verb in ["COPY", "MOVE", "LOCK", "UNLOCK"] {
+    for verb in ["COPY", "MOVE"] {
         let err = agent()
             .request(verb, &srv.url)
             .call()

@@ -278,6 +278,9 @@ path = "tests/cmd/tail.rs"
 name = "serve"
 path = "tests/cmd/serve.rs"
 [[test]]
+name = "serve_resumable_client"
+path = "tests/cmd/serve_resumable_client.rs"
+[[test]]
 name = "grep"
 path = "tests/cmd/grep.rs"
 [[test]]

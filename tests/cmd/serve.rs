@@ -337,8 +337,7 @@ fn serve_without_protocol_fails_at_startup() {
 
 // ── S3-subset PutObject tests (#160 Phase 1) ─────────────────────────────
 
-/// Build a trivially different replacement archive at `path`.
-/// Returns the raw bytes.
+/// Build a trivially different replacement archive; returns bytes.
 fn make_replacement_archive(tmp: &Path, entry_name: &str, body: &[u8]) -> Vec<u8> {
     let src = tmp.join("src_for_put");
     fs::create_dir_all(&src).unwrap();
@@ -1997,3 +1996,4 @@ fn serve_s3_subset_stale_uploads_reaped_on_next_create() {
     let _ = child.kill();
     let _ = child.wait();
 }
+

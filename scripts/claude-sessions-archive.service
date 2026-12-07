@@ -1,0 +1,22 @@
+[Unit]
+Description=Append Claude Code session logs into a tzip archive
+# Needs network only if your archive lives on s3:// (in which case
+# set CLAUDE_ARCHIVE in Environment= below). For a local file,
+# the default below with no network dep is correct.
+After=default.target
+
+[Service]
+Type=oneshot
+# Override any of these in a drop-in at
+# ~/.config/systemd/user/claude-sessions-archive.service.d/local.conf
+# if you want a different tzip binary, source dir, or archive path.
+Environment=TZIP_BIN=%h/.local/bin/tzip
+Environment=CLAUDE_PROJECTS_DIR=%h/.claude/projects
+Environment=CLAUDE_ARCHIVE=%h/claude-sessions-archive.zip
+Environment=CLAUDE_ARCHIVE_MAX_BYTES=2147483648
+ExecStart=%h/.local/bin/claude-sessions-archive.sh
+# A session archival run is bounded by the size of changed
+# session files, not the whole tree. 30 min is a generous
+# ceiling; it should normally finish in seconds.
+TimeoutStartSec=30min
+Nice=10

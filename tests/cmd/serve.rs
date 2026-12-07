@@ -563,9 +563,7 @@ fn serve_both_protocols_serve_reads_and_writes() {
 
 // ── S3-subset multipart upload tests (#160 Phase 2) ──────────────────────
 
-/// Pull a `<Tag>text</Tag>` out of an S3 XML response body. A
-/// deliberately minimal parser — enough to grab the one field
-/// each test cares about.
+/// Pull a `<Tag>text</Tag>` out of an S3 XML response body.
 fn xml_value(body: &str, tag: &str) -> String {
     let open = format!("<{}>", tag);
     let close = format!("</{}>", tag);
@@ -872,9 +870,8 @@ fn serve_s3_subset_mpu_disabled_without_protocol() {
 
 // ── `tzip u http://…` client-side path (#160 Phase 3) ────────────────────
 
-/// `tzip u http://host:port/out.zip corpus/` against a live
-/// `tzip serve --serve-protocol s3-subset` must mutate the live
-/// server archive atomically.
+/// `tzip u URL corpus/` against a live s3-subset server mutates
+/// the server archive atomically.
 #[test]
 fn update_http_adds_new_entry_via_tzip_serve() {
     let tmp = tempfile::tempdir().unwrap();
@@ -957,10 +954,8 @@ fn update_http_rejected_without_s3_subset() {
     assert_eq!(after, orig);
 }
 
-/// 6 MiB corpus, so `cd_offset >= MIN_PART_SIZE` and the MPU
-/// dispatcher takes the canonical `multipart_append` path with
-/// server-side `UploadPartCopy` for the kept prefix — the actual
-/// "don't round-trip the archive" payoff of Phase 3b.
+/// 6 MiB corpus forces `cd_offset >= MIN_PART_SIZE` so the MPU
+/// dispatcher takes the canonical UploadPartCopy branch.
 #[test]
 fn update_http_uses_mpu_upload_part_copy_for_large_prefix() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1200,11 +1195,8 @@ fn serve_tzip_mpu_v1_disabled_without_protocol() {
     }
 }
 
-/// `tzip u http://.../out.zip single-file.txt` against a server
-/// that advertises tzip-mpu-v1 picks the one-POST fast path —
-/// not an MPU dance. Exercises the client-side protocol
-/// detection + single-file-add heuristic in
-/// `update/http.rs::run_update_http_serve`.
+/// `tzip u URL single-file` against a server advertising
+/// tzip-mpu-v1 picks the one-POST fast path.
 #[test]
 fn update_http_single_file_add_prefers_tzip_mpu_v1() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1251,10 +1243,8 @@ fn update_http_single_file_add_prefers_tzip_mpu_v1() {
     assert_eq!(cat.stdout, b"hello a\n");
 }
 
-/// `tzip u URL staging-dir` where the staging dir has one file
-/// at a nested path (mirrors the shape mount commits take) also
-/// picks the tzip-mpu-v1 POST path. Entry name = the file's path
-/// relative to the staging dir root, preserving `/`.
+/// Staging dir with one nested file (mount-commit shape) also
+/// picks tzip-mpu-v1; entry name is the relative path.
 #[test]
 fn update_http_single_file_in_staging_dir_prefers_tzip_mpu_v1() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1299,8 +1289,8 @@ fn update_http_single_file_in_staging_dir_prefers_tzip_mpu_v1() {
     assert_eq!(cat.stdout, b"hello a\n");
 }
 
-/// When the server DOESN'T advertise tzip-mpu-v1, a single-file
-/// add still works — it falls through to s3-subset MPU.
+/// Without tzip-mpu-v1 advertised, single-file add still works
+/// via the s3-subset MPU fallback.
 #[test]
 fn update_http_single_file_add_falls_back_without_tzip_mpu_v1() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1336,9 +1326,7 @@ fn update_http_single_file_add_falls_back_without_tzip_mpu_v1() {
 
 // ── WebDAV v1 adapter (#160 phase 5a) ────────────────────────────────────
 
-/// `OPTIONS` on a webdav-v1-enabled server must advertise
-/// `DAV: 1` and the WebDAV methods clients probe for. This is
-/// what Finder / davfs2 / Cyberduck look at first.
+/// `OPTIONS` on webdav-v1 advertises `DAV: 1` + method list.
 #[test]
 fn serve_webdav_options_advertises_dav_1() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1362,10 +1350,7 @@ fn serve_webdav_options_advertises_dav_1() {
     assert!(allow.contains("PROPFIND"), "Allow must list PROPFIND, got {allow:?}");
 }
 
-/// A root `PROPFIND` with Depth: 1 returns a Multi-Status (207)
-/// body containing the archive root as a collection + its
-/// immediate children. We check for a known top-level dir and
-/// a top-level file from the test corpus.
+/// Root PROPFIND Depth: 1 lists the root collection + children.
 #[test]
 fn serve_webdav_propfind_root_lists_immediate_children() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1446,8 +1431,7 @@ fn serve_webdav_propfind_depth_0_target_only() {
     assert!(!body.contains("corpus/"), "Depth 0 must not list children: {body}");
 }
 
-/// Depth: infinity is deliberately rejected — walking an entire
-/// archive via PROPFIND would be a DoS vector on big archives.
+/// Depth: infinity rejected (DoS vector on big archives).
 #[test]
 fn serve_webdav_propfind_depth_infinity_forbidden() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1470,8 +1454,7 @@ fn serve_webdav_propfind_depth_infinity_forbidden() {
     }
 }
 
-/// With webdav-v1 (and NOT tzip-v1) enabled, GET of an entry
-/// path must still work — WebDAV clients fetch bodies via GET.
+/// webdav-v1 alone (no tzip-v1) still serves entry GETs.
 #[test]
 fn serve_webdav_get_entry_body() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1487,8 +1470,7 @@ fn serve_webdav_get_entry_body() {
     assert_eq!(body(r), b"hello a\n");
 }
 
-/// Without webdav-v1 enabled, PROPFIND is rejected (falls through
-/// to the read-side dispatcher's 405).
+/// Without webdav-v1 enabled, PROPFIND falls through to 405.
 #[test]
 fn serve_webdav_propfind_disabled_without_protocol() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1509,8 +1491,7 @@ fn serve_webdav_propfind_disabled_without_protocol() {
 
 // ── WebDAV v1 writes (#160 phase 5b) ─────────────────────────────────────
 
-/// PUT /<archive>/<entry> adds a new entry. WebDAV conventions:
-/// 201 Created on success; subsequent GET returns the body.
+/// PUT adds an entry: 201 Created, subsequent GET returns body.
 #[test]
 fn serve_webdav_put_adds_entry() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1534,8 +1515,7 @@ fn serve_webdav_put_adds_entry() {
     assert_eq!(body(r), b"created via WebDAV\n");
 }
 
-/// DELETE /<archive>/<entry> removes an existing entry. Returns
-/// 204 No Content; subsequent GET 404s.
+/// DELETE removes an entry: 204; subsequent GET 404s.
 #[test]
 fn serve_webdav_delete_removes_entry() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1555,10 +1535,10 @@ fn serve_webdav_delete_removes_entry() {
     assert_eq!(code, 404);
 }
 
-/// MKCOL on an archive path returns 201 (no-op in v1 — dirs get
-/// inferred from prefixes on next PUT).
+/// MKCOL writes a persistent dir-marker entry; dir shows up in
+/// PROPFIND immediately and in the archive CDR.
 #[test]
-fn serve_webdav_mkcol_accepted_as_noop() {
+fn serve_webdav_mkcol_creates_persistent_dir_marker() {
     let tmp = tempfile::tempdir().unwrap();
     make_corpus(tmp.path());
     tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
@@ -1568,18 +1548,12 @@ fn serve_webdav_mkcol_accepted_as_noop() {
         &archive,
         &["--serve-protocol", "webdav-v1", "--serve-protocol", "tzip-v1"],
     );
-    let url = format!("{}/new_dir/", srv.url);
-    let resp = agent()
-        .request("MKCOL", &url)
-        .call()
-        .expect("MKCOL must succeed");
+    let url = format!("{}/empty_dir/", srv.url);
+    let resp = agent().request("MKCOL", &url).call().expect("MKCOL must succeed");
     assert_eq!(resp.status(), 201);
+    assert!(resp.header("etag").is_some(), "MKCOL must return new ETag");
 
-    // Subsequent PUT under that prefix makes the dir visible in
-    // PROPFIND.
-    let put_url = format!("{}/new_dir/inside.txt", srv.url);
-    let put_resp = agent().put(&put_url).send_bytes(b"after mkcol\n").unwrap();
-    assert_eq!(put_resp.status(), 201);
+    // Without a follow-up PUT, PROPFIND at root must list the dir.
     let propfind = agent()
         .request("PROPFIND", &srv.url)
         .set("Depth", "1")
@@ -1587,7 +1561,68 @@ fn serve_webdav_mkcol_accepted_as_noop() {
         .unwrap();
     let xml = body(propfind);
     let xml = String::from_utf8_lossy(&xml);
-    assert!(xml.contains("new_dir"), "new_dir must appear after PUT: {xml}");
+    assert!(
+        xml.contains("empty_dir"),
+        "empty_dir must be in PROPFIND immediately: {xml}"
+    );
+    // And the ZIP CDR literally contains an `empty_dir/` entry —
+    // confirms it's a real dir marker, not just path-inference.
+    let ls = tzip(tmp.path(), &["ls", &srv.url]);
+    let ls = String::from_utf8_lossy(&ls.stdout);
+    assert!(
+        ls.contains("empty_dir/"),
+        "archive CDR must list empty_dir/: {ls}"
+    );
+}
+
+/// MKCOL on an existing dir → 405 (RFC 4918 §9.3).
+#[test]
+fn serve_webdav_mkcol_rejects_existing_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(
+        &archive,
+        &["--serve-protocol", "webdav-v1", "--serve-protocol", "tzip-v1"],
+    );
+    let url = format!("{}/once_dir/", srv.url);
+
+    let r1 = agent().request("MKCOL", &url).call().expect("first MKCOL");
+    assert_eq!(r1.status(), 201);
+
+    let err = agent()
+        .request("MKCOL", &url)
+        .call()
+        .expect_err("second MKCOL on same dir must 405");
+    match err {
+        ureq::Error::Status(code, _) => assert_eq!(code, 405),
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+/// Existing entries survive a MKCOL rewrite byte-for-byte.
+#[test]
+fn serve_webdav_mkcol_preserves_existing_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(
+        &archive,
+        &["--serve-protocol", "webdav-v1", "--serve-protocol", "tzip-v1"],
+    );
+
+    let before = tzip(tmp.path(), &["cat", &srv.url, "corpus/a.txt"]);
+    assert_eq!(before.stdout, b"hello a\n");
+
+    let mkcol_url = format!("{}/fresh/", srv.url);
+    let _ = agent().request("MKCOL", &mkcol_url).call().unwrap();
+
+    let after = tzip(tmp.path(), &["cat", &srv.url, "corpus/a.txt"]);
+    assert_eq!(after.stdout, b"hello a\n", "corpus/a.txt must survive MKCOL");
 }
 
 /// OPTIONS on a writable WebDAV server advertises the write

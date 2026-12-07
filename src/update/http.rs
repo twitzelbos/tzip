@@ -45,15 +45,41 @@ pub fn run_update_http_serve(opts: Options) -> Result<()> {
         // Universal fallback — MPU can't handle these.
         return run_update_http_serve_put(opts);
     }
-    // Try tzip-mpu-v1 single-entry POST when applicable; fall
+    // Try tzip-mpu-v1 single-entry fast paths when applicable; fall
     // through to s3-subset MPU otherwise.
     if let Some(single) = single_file_add(&opts) {
         if server_advertises_tzip_mpu_v1(&opts).unwrap_or(false) {
+            // Large single-file add → resumable chunked upload
+            // (less memory for the client + crash-resumable on
+            // the server). Below the threshold, the one-POST
+            // path is lower-overhead.
+            let size = std::fs::metadata(&single.abs_path).map(|m| m.len()).unwrap_or(0);
+            if size >= resumable_min_file_size() {
+                return run_update_http_serve_tzip_mpu_v1_resumable(opts, single);
+            }
             return run_update_http_serve_tzip_mpu_v1_post(opts, single);
         }
     }
     crate::update_s3::run_update_http_serve_mpu(opts)
 }
+
+/// Single-file size at or above which the client prefers the
+/// resumable chunked-upload path over a one-shot POST. 16 MiB
+/// is small enough that short-network losses matter but big
+/// enough that the per-POST overhead dominates below it.
+/// Overridable via `TZIP_CLIENT_RESUMABLE_MIN_BYTES` so tests
+/// can force the chunked path on tiny files.
+fn resumable_min_file_size() -> u64 {
+    std::env::var("TZIP_CLIENT_RESUMABLE_MIN_BYTES")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(16 * 1024 * 1024)
+}
+
+/// Chunk size the resumable client PATCHes per round-trip. 4 MiB
+/// amortises request overhead while keeping lost-chunk retries
+/// cheap.
+const RESUMABLE_CHUNK_SIZE: u64 = 4 * 1024 * 1024;
 
 /// One staged file to add via the tzip-mpu-v1 POST fast path.
 /// `abs_path` is the file on disk; `entry_name` is its name
@@ -227,6 +253,151 @@ fn run_update_http_serve_tzip_mpu_v1_post(
             post_url
         ),
         Err(e) => bail!("POST {}: {}", post_url, e),
+    }
+}
+
+/// Resumable chunked upload — picked for single-file adds whose
+/// size is at or above `resumable_min_file_size()`. Sequence:
+///
+/// 1. HEAD to snapshot the current archive ETag.
+/// 2. POST `_resumable` to start a session (returns session id).
+/// 3. Loop: read next CHUNK bytes from the file, PATCH with
+///    `Content-Range: bytes OFFSET-END/*`. If the server ever
+///    reports back a different offset (crash resume), seek the
+///    local file to that offset and continue.
+/// 4. POST `.../<id>/complete` with `X-Tzip-Entry-Name` + the
+///    original `If-Match`. On 412, bail with resume guidance.
+/// 5. On any mid-stream error, attempt to DELETE the session so
+///    the server doesn't leak the staging dir (the server's own
+///    GC will catch it eventually anyway).
+fn run_update_http_serve_tzip_mpu_v1_resumable(
+    opts: Options,
+    single: SingleFileAdd,
+) -> Result<()> {
+    let url = opts.archive.to_string_lossy().to_string();
+    let name = single.entry_name;
+    if name.is_empty() || name.starts_with('/') {
+        bail!("tzip-mpu-v1 resumable upload: refusing suspicious entry name {:?}", name);
+    }
+
+    let agent = ureq::AgentBuilder::new().build();
+    let head = agent
+        .head(&url)
+        .call()
+        .with_context(|| format!("HEAD {}", url))?;
+    let etag = head
+        .header("ETag")
+        .map(|s| s.to_string())
+        .ok_or_else(|| {
+            anyhow!(
+                "HTTP archive {} returned no ETag on HEAD; cannot do \
+                 conditional resumable upload.",
+                url
+            )
+        })?;
+
+    let base = format!("{}/_resumable", url.trim_end_matches('/'));
+    let start_resp = agent
+        .post(&base)
+        .send_bytes(&[])
+        .with_context(|| format!("POST {} (start resumable)", base))?;
+    if start_resp.status() != 201 {
+        bail!("start resumable: unexpected status {}", start_resp.status());
+    }
+    let session_id = start_resp
+        .header("X-Tzip-Session-Id")
+        .ok_or_else(|| anyhow!("start resumable: no X-Tzip-Session-Id in response"))?
+        .to_string();
+    let session_url = format!("{}/{}", base, session_id);
+
+    // PATCH chunks with cleanup-on-error. The cleanup block
+    // triggers whenever the main loop returns Err.
+    let upload = (|| -> Result<()> {
+        let mut file = std::fs::File::open(&single.abs_path).with_context(|| {
+            format!("open {} for resumable upload", single.abs_path.display())
+        })?;
+        let total = std::fs::metadata(&single.abs_path).map(|m| m.len()).unwrap_or(0);
+        let mut offset: u64 = 0;
+        let mut buf = vec![0u8; RESUMABLE_CHUNK_SIZE as usize];
+        while offset < total {
+            let want = (total - offset).min(RESUMABLE_CHUNK_SIZE) as usize;
+            use std::io::{Read, Seek, SeekFrom};
+            file.seek(SeekFrom::Start(offset))
+                .with_context(|| format!("seek {} to {}", single.abs_path.display(), offset))?;
+            file.read_exact(&mut buf[..want])
+                .with_context(|| format!("read {} bytes at offset {}", want, offset))?;
+            let end = offset + want as u64 - 1;
+            let range_hdr = format!("bytes {}-{}/*", offset, end);
+            let patch_resp = agent
+                .request("PATCH", &session_url)
+                .set("Content-Range", &range_hdr)
+                .send_bytes(&buf[..want]);
+            match patch_resp {
+                Ok(r) if r.status() == 200 => {
+                    let committed = r
+                        .header("X-Tzip-Committed-Offset")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(end + 1);
+                    offset = committed;
+                }
+                Ok(r) => bail!(
+                    "PATCH {} returned status {}",
+                    session_url,
+                    r.status()
+                ),
+                Err(ureq::Error::Status(409, resp)) => {
+                    // Server rejected — out-of-order chunk.
+                    // Re-sync from its advertised committed offset.
+                    let actual = resp
+                        .header("X-Tzip-Committed-Offset")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "PATCH {} 409 with no X-Tzip-Committed-Offset header",
+                                session_url
+                            )
+                        })?;
+                    offset = actual;
+                }
+                Err(e) => bail!("PATCH {}: {}", session_url, e),
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = upload {
+        // Best-effort cleanup of the server-side staging dir.
+        let _ = agent.delete(&session_url).call();
+        return Err(e);
+    }
+
+    // Complete. The entry-name header is verbatim, not URL-encoded:
+    // the server's resumable_complete reads it as a plain string.
+    let complete_url = format!("{}/complete", session_url);
+    let complete_resp = agent
+        .post(&complete_url)
+        .set("X-Tzip-Entry-Name", &name)
+        .set("If-Match", &etag)
+        .send_bytes(&[]);
+    match complete_resp {
+        Ok(r) if r.status() == 200 => Ok(()),
+        Ok(r) => bail!(
+            "POST {} returned status {}",
+            complete_url,
+            r.status(),
+        ),
+        Err(ureq::Error::Status(412, _)) => {
+            let _ = agent.delete(&session_url).call();
+            bail!(
+                "POST {} returned 412 — archive replaced between our HEAD and Complete. \
+                 Re-run the commit.",
+                complete_url
+            )
+        }
+        Err(e) => {
+            let _ = agent.delete(&session_url).call();
+            bail!("POST {}: {}", complete_url, e)
+        }
     }
 }
 

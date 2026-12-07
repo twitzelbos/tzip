@@ -886,8 +886,8 @@ impl ServeState {
         }
     }
 
-    /// `MKCOL /<archive>/<dir>/` — 201 no-op; dirs inferred from
-    /// prefixes on next PUT. Empty dirs don't persist.
+    /// `MKCOL /<archive>/<dir>/` — writes a zero-body ZIP
+    /// directory-marker entry so empty collections persist.
     fn webdav_mkcol(&self, url: &str) -> Result<Reply> {
         if !self.writes_enabled(ServeProtocol::WebDavV1) {
             return Ok(Reply::text(405, "tzip serve: webdav-v1 is read-only\n"));
@@ -898,7 +898,7 @@ impl ServeState {
                 return Ok(Reply::text(400, "MKCOL: missing directory name in URL\n"));
             }
         };
-        Ok(Reply::text(201, &format!("mkcol (no-op): {}\n", name)))
+        self.webdav_mkcol_write_marker(&name)
     }
 
     /// `PROPFIND` → Multi-Status (207) XML listing resources
@@ -1930,6 +1930,7 @@ fn normalize_etag(raw: &str) -> String {
 /// readers handle slips at extract time).
 mod helpers;
 mod resumable;
+mod webdav_mkcol;
 use resumable::ResumableRegistry;
 use helpers::{
     build_propfind_xml, entry_exists, header_value, hex_lower, is_safe_entry_name,

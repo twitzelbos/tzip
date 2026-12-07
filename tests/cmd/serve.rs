@@ -1555,10 +1555,11 @@ fn serve_webdav_delete_removes_entry() {
     assert_eq!(code, 404);
 }
 
-/// MKCOL on an archive path returns 201 (no-op in v1 — dirs get
-/// inferred from prefixes on next PUT).
+/// MKCOL writes a persistent directory-marker entry — the dir
+/// shows up in PROPFIND immediately, with no follow-up PUT
+/// needed. New `ETag` is returned so clients can chain operations.
 #[test]
-fn serve_webdav_mkcol_accepted_as_noop() {
+fn serve_webdav_mkcol_creates_persistent_dir_marker() {
     let tmp = tempfile::tempdir().unwrap();
     make_corpus(tmp.path());
     tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
@@ -1568,18 +1569,12 @@ fn serve_webdav_mkcol_accepted_as_noop() {
         &archive,
         &["--serve-protocol", "webdav-v1", "--serve-protocol", "tzip-v1"],
     );
-    let url = format!("{}/new_dir/", srv.url);
-    let resp = agent()
-        .request("MKCOL", &url)
-        .call()
-        .expect("MKCOL must succeed");
+    let url = format!("{}/empty_dir/", srv.url);
+    let resp = agent().request("MKCOL", &url).call().expect("MKCOL must succeed");
     assert_eq!(resp.status(), 201);
+    assert!(resp.header("etag").is_some(), "MKCOL must return new ETag");
 
-    // Subsequent PUT under that prefix makes the dir visible in
-    // PROPFIND.
-    let put_url = format!("{}/new_dir/inside.txt", srv.url);
-    let put_resp = agent().put(&put_url).send_bytes(b"after mkcol\n").unwrap();
-    assert_eq!(put_resp.status(), 201);
+    // Without a follow-up PUT, PROPFIND at root must list the dir.
     let propfind = agent()
         .request("PROPFIND", &srv.url)
         .set("Depth", "1")
@@ -1587,7 +1582,71 @@ fn serve_webdav_mkcol_accepted_as_noop() {
         .unwrap();
     let xml = body(propfind);
     let xml = String::from_utf8_lossy(&xml);
-    assert!(xml.contains("new_dir"), "new_dir must appear after PUT: {xml}");
+    assert!(
+        xml.contains("empty_dir"),
+        "empty_dir must be in PROPFIND immediately: {xml}"
+    );
+    // And the ZIP CDR literally contains an `empty_dir/` entry —
+    // confirms it's a real dir marker, not just path-inference.
+    let ls = tzip(tmp.path(), &["ls", &srv.url]);
+    let ls = String::from_utf8_lossy(&ls.stdout);
+    assert!(
+        ls.contains("empty_dir/"),
+        "archive CDR must list empty_dir/: {ls}"
+    );
+}
+
+/// MKCOL on an already-existing directory is a 405 per RFC 4918
+/// §9.3 — "the collection already exists".
+#[test]
+fn serve_webdav_mkcol_rejects_existing_dir() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(
+        &archive,
+        &["--serve-protocol", "webdav-v1", "--serve-protocol", "tzip-v1"],
+    );
+    let url = format!("{}/once_dir/", srv.url);
+
+    let r1 = agent().request("MKCOL", &url).call().expect("first MKCOL");
+    assert_eq!(r1.status(), 201);
+
+    let err = agent()
+        .request("MKCOL", &url)
+        .call()
+        .expect_err("second MKCOL on same dir must 405");
+    match err {
+        ureq::Error::Status(code, _) => assert_eq!(code, 405),
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+/// Existing archive entries survive a MKCOL rewrite byte-for-byte
+/// (via `carry_existing_entry`) — a kept text file reads back
+/// identical.
+#[test]
+fn serve_webdav_mkcol_preserves_existing_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(tmp.path());
+    tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive = tmp.path().join("out.zip");
+
+    let srv = Server::start(
+        &archive,
+        &["--serve-protocol", "webdav-v1", "--serve-protocol", "tzip-v1"],
+    );
+
+    let before = tzip(tmp.path(), &["cat", &srv.url, "corpus/a.txt"]);
+    assert_eq!(before.stdout, b"hello a\n");
+
+    let mkcol_url = format!("{}/fresh/", srv.url);
+    let _ = agent().request("MKCOL", &mkcol_url).call().unwrap();
+
+    let after = tzip(tmp.path(), &["cat", &srv.url, "corpus/a.txt"]);
+    assert_eq!(after.stdout, b"hello a\n", "corpus/a.txt must survive MKCOL");
 }
 
 /// OPTIONS on a writable WebDAV server advertises the write

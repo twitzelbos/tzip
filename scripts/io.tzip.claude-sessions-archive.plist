@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  LaunchAgent for daily Claude Code session log archival on macOS.
+  Install to ~/Library/LaunchAgents/io.tzip.claude-sessions-archive.plist
+  then: launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.tzip.claude-sessions-archive.plist
+  See docs/scenarios/claude-sessions.md for the full install flow.
+
+  Replace /Users/YOU with your actual home path. launchd does not
+  expand $HOME here.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.tzip.claude-sessions-archive</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/YOU/.local/bin/claude-sessions-archive.sh</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>TZIP_BIN</key>
+        <string>/Users/YOU/.local/bin/tzip</string>
+        <key>CLAUDE_PROJECTS_DIR</key>
+        <string>/Users/YOU/.claude/projects</string>
+        <key>CLAUDE_ARCHIVE</key>
+        <string>/Users/YOU/claude-sessions-archive.zip</string>
+        <key>CLAUDE_ARCHIVE_MAX_BYTES</key>
+        <string>2147483648</string>
+    </dict>
+
+    <!--
+      Fire once a day at 03:30 local. StartCalendarInterval runs
+      the job at wake if the laptop was asleep at the scheduled
+      time, which matches the systemd Persistent=true behaviour.
+    -->
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>3</integer>
+        <key>Minute</key>
+        <integer>30</integer>
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>/Users/YOU/Library/Logs/claude-sessions-archive.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/YOU/Library/Logs/claude-sessions-archive.log</string>
+
+    <!--
+      Nice=10 keeps the archive run off the foreground priority
+      band. ProcessType=Background hints launchd to coalesce with
+      other low-priority work.
+    -->
+    <key>Nice</key>
+    <integer>10</integer>
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>

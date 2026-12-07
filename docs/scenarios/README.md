@@ -20,6 +20,7 @@ today — and in published cloud pricing / disk-level numbers.
 - [Sharing an S3 dataset with analysts who shouldn't see AWS keys](tailscale-s3-analyst-reshare.md) (Pattern 2)
 - [OSS maintainer distributing release artifacts at zero egress cost](tailscale-funnel-oss-release.md) (Pattern 3)
 - [Two orgs collaborating on a shared archive for a day](tailscale-tailcat-adhoc.md) (Pattern 4, tailcat)
+- [Archiving Claude Code session logs before pruning](claude-sessions-archival.md) — scripts + systemd/launchd units
 
 Each story covers:
 - What the pain looks like without tzip (specific syscalls / API calls /

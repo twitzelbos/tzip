@@ -1,0 +1,13 @@
+[Unit]
+Description=Daily Claude Code session log archive
+
+[Timer]
+# Fire once a day at 03:30 local time. Persistent=true means a
+# missed fire (laptop asleep) runs at wake.
+OnCalendar=*-*-* 03:30:00
+Persistent=true
+RandomizedDelaySec=15min
+Unit=claude-sessions-archive.service
+
+[Install]
+WantedBy=timers.target

@@ -23,7 +23,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use rand::RngCore;
 
@@ -47,6 +47,21 @@ pub(super) struct ResumableSession {
 
 /// Mutex-guarded registry keyed by opaque session id.
 pub(super) type ResumableRegistry = Mutex<HashMap<String, ResumableSession>>;
+
+/// Default max in-flight session age — 24h, matching the
+/// conventional S3 MPU abandonment window.
+const DEFAULT_MAX_SESSION_AGE_SECS: u64 = 24 * 3600;
+
+/// Env-var `TZIP_SERVE_GC_MAX_AGE_SECS` lets operators (and
+/// integration tests) override the default. Tests set it to `0`
+/// to force immediate reap of every in-flight session.
+pub(super) fn max_session_age() -> Duration {
+    let secs = std::env::var("TZIP_SERVE_GC_MAX_AGE_SECS")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_MAX_SESSION_AGE_SECS);
+    Duration::from_secs(secs)
+}
 
 /// Generate a 32-char hex session id. Same shape as the
 /// s3-subset upload ids so logging looks consistent.
@@ -122,7 +137,71 @@ impl ServeState {
         self.resumable_session_dir(id).join("body")
     }
 
+    /// Reap s3-subset MPUs whose `created_at` is older than
+    /// `max_session_age()` — shared threshold with resumable
+    /// sessions. Called opportunistically on every
+    /// CreateMultipartUpload.
+    pub(super) fn gc_stale_mpu_uploads(&self) {
+        let cutoff = match SystemTime::now().checked_sub(max_session_age()) {
+            Some(t) => t,
+            None => return,
+        };
+        let stale_ids: Vec<String> = {
+            let map = self.mpu.lock().unwrap_or_else(|e| e.into_inner());
+            map.iter()
+                .filter(|(_, u)| u.created_at < cutoff)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        if stale_ids.is_empty() {
+            return;
+        }
+        let mut map = self.mpu.lock().unwrap_or_else(|e| e.into_inner());
+        for id in &stale_ids {
+            map.remove(id);
+        }
+        drop(map);
+        for id in &stale_ids {
+            let _ = fs::remove_dir_all(self.mpu_upload_dir(id));
+        }
+    }
+
+    /// Walk the in-flight session registry + drop any whose
+    /// `created_at` is older than `max_session_age()`. Called
+    /// opportunistically on every `resumable_start`; a long-
+    /// running server that accrues abandoned uploads would
+    /// otherwise leak staging dirs forever.
+    pub(super) fn gc_stale_resumable_sessions(&self) {
+        let cutoff = match SystemTime::now().checked_sub(max_session_age()) {
+            Some(t) => t,
+            None => return,
+        };
+        let stale_ids: Vec<String> = {
+            let reg = self.resumable.lock().unwrap_or_else(|e| e.into_inner());
+            reg.iter()
+                .filter(|(_, s)| s.created_at < cutoff)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        if stale_ids.is_empty() {
+            return;
+        }
+        let mut reg = self.resumable.lock().unwrap_or_else(|e| e.into_inner());
+        for id in &stale_ids {
+            reg.remove(id);
+        }
+        drop(reg);
+        for id in &stale_ids {
+            let _ = fs::remove_dir_all(self.resumable_session_dir(id));
+        }
+    }
+
     /// `POST /<archive>/_resumable` — start a new session.
+    ///
+    /// Also opportunistically GCs resumable sessions older than
+    /// `max_session_age()`. A long-running server that accrues
+    /// abandoned uploads otherwise would leak staging dirs
+    /// forever; this keeps disk usage bounded.
     pub(super) fn resumable_start(
         &self,
         _req: &mut tiny_http::Request,
@@ -130,6 +209,8 @@ impl ServeState {
         if !self.writes_enabled(ServeProtocol::TzipMpuV1) {
             return Ok(Reply::text(405, "tzip serve: tzip-mpu-v1 is read-only\n"));
         }
+        self.gc_stale_resumable_sessions();
+
         let id = fresh_session_id();
         let dir = self.resumable_session_dir(&id);
         fs::create_dir_all(&dir)

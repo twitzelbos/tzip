@@ -58,11 +58,11 @@ pub enum Cmd {
     #[command(alias = "extract")]
     X(ExtractArgs),
 
-    /// Search for a regex pattern across many archives in parallel.
-    /// Works against local paths, http(s):// URLs, or s3://bucket/key
-    /// URLs. S3 bucket-globbing (`s3://bucket/prefix/*.zip`) is
-    /// expanded via ListObjectsV2. See `tzip grep --help` for all
-    /// fan-out, filter, and checkpoint flags.
+    /// Search a regex pattern across many archives in parallel.
+    /// Local paths, http(s):// URLs, or s3://bucket/key URLs; bucket
+    /// globs are expanded via ListObjectsV2. On archives built with
+    /// `--index-terms`, hits are identical to the unindexed scan
+    /// (entries outside the glob full-scan); divergence is a bug.
     #[command(alias = "g")]
     Grep(GrepArgs),
 

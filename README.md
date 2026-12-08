@@ -865,6 +865,25 @@ Defaults are tuned for S3's documented per-prefix soft limits
 | `--cache-size-mb <MB>` | Disk-cache byte cap (default 256). |
 | `--cache-ram-mb <MB>` | Phase-6b RAM-tier cap (`0` = disk-only; omitted = 64 MB default). |
 
+### Grep correctness: indexed vs. unindexed equivalence
+
+`tzip grep` on an archive built with `--index-terms` returns the
+**same hit set** as grep on the same archive without an index. The
+term index is a narrowing optimization, never a filter that can
+silently drop matches.
+
+The guarantee has one explicit carve-out: if you indexed only a
+glob (`--index-terms '*.json'`), entries that don't match that glob
+weren't fed to the index and are handled via full body scan. That's
+the only reason the two paths can diverge, and it's deliberate.
+
+What this costs: a query token like `errBad` that doesn't appear as
+a whole-word token in any body still has to narrow against every
+index term whose bytes *contain* `errBad` as a substring, so the
+posting-list lookup is O(n_terms · query_len) rather than O(1).
+On corpora up to millions of terms this is still microseconds; it
+is not the dominant cost in any realistic grep. See `#185`.
+
 ### CDR-side filters
 
 All applied at the central directory before any body fetch — on S3,

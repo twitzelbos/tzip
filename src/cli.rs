@@ -267,15 +267,10 @@ pub struct CreateArgs {
     #[arg(long, value_name = "GLOB")]
     pub index_terms: Vec<String>,
 
-    /// Build a per-field facet index over JSON entries whose name
-    /// matches `--index-terms` (repeatable). Spec is a jq-style
-    /// dot-path, e.g. `.status_code` or `.event.kind`. Stored as
-    /// `.tzip/facets.v1/<leaf>` inside the archive. Later
-    /// `tzip aggregate --by <leaf> --count archive.zip` returns a
-    /// sorted count-by-value table in milliseconds, with no body
-    /// decode. String / number / bool values are counted as-is;
-    /// missing or non-scalar fields fall into a `__missing__`
-    /// bucket so totals always equal entry counts.
+    /// Facet index (`.tzip/facets.v1/<leaf>`) over JSON entries
+    /// matching `--index-terms`. jq-style dot-path (e.g.
+    /// `.status`). `tzip aggregate --by <leaf>` reads it back;
+    /// missing / non-scalar values fall into `__missing__`.
     #[arg(long, value_name = "PATH")]
     pub facet: Vec<String>,
 
@@ -345,15 +340,10 @@ pub struct UpdateArgs {
     #[arg(long, value_name = "UPLOAD_ID")]
     pub resume_upload_id: Option<String>,
 
-    /// Spot-check every part being resumed by regenerating its
-    /// bytes locally and comparing MD5 against the ETag `ListParts`
-    /// returned. Any mismatch aborts before `Complete`, so a resume
-    /// against drifted inputs (edited new-entry file, different
-    /// compression flags) fails loudly instead of writing a corrupt
-    /// composed object. Costs one re-hash per resumed tail part;
-    /// Phase-A UploadPartCopy parts are already covered by the
-    /// source-ETag If-Match guard that runs first. Requires
-    /// `--resume-upload-id`.
+    /// Spot-check every resumed part by regenerating its bytes
+    /// locally and comparing MD5 against what `ListParts` returned.
+    /// Fails loudly on drifted inputs so a resume can't write a
+    /// corrupt composed object. Requires `--resume-upload-id`.
     #[arg(long, requires = "resume_upload_id")]
     pub verify_resume: bool,
 
@@ -553,32 +543,20 @@ pub struct ServeArgs {
     ///
     /// Current protocols:
     ///
-    ///   * `tzip-v1` — #159 shape: raw archive bytes + the
-    ///     `/<archive>/<entry>` decompressed-entry endpoint that
-    ///     tzip's own HTTP readers (`ls`, `cat`, `x`, `grep`,
-    ///     `mount`) rely on. Read-only.
-    ///   * `s3-subset` — S3 REST subset: raw archive object with
-    ///     Range reads + `PutObject` / full multipart with
-    ///     `If-Match` CAS for atomic replace or large-archive
-    ///     edits. No per-entry endpoint.
-    ///   * `tzip-mpu-v1` — tzip-native entry verbs:
-    ///     `POST /<archive>/_entries/<name>` adds one entry,
-    ///     `DELETE /<archive>/_entries/<name>` removes one. Server
-    ///     handles the CDR work; clients doing small mount commits
-    ///     skip the CDR-parse-and-re-encode work s3-subset forces.
-    ///     Supports `If-Match` and `If-None-Match: *` CAS.
-    ///     ALSO adds a resumable chunked-upload endpoint under
-    ///     `/<archive>/_resumable[/<id>[/complete]]` (POST start,
-    ///     PATCH append with `Content-Range`, GET committed-offset,
-    ///     DELETE abort, POST /complete with `X-Tzip-Entry-Name`).
-    ///     Useful for large entries over flaky networks.
-    ///   * `webdav-v1` — WebDAV. `OPTIONS` advertises `DAV: 1`;
-    ///     `PROPFIND` returns Multi-Status XML listings (Depth: 0
-    ///     and 1); PUT adds/replaces an entry, DELETE removes one,
-    ///     MKCOL is accepted as a no-op (ZIP dirs inferred from
-    ///     prefixes). GET continues to serve entry bodies, so
-    ///     Finder / davfs2 / Cyberduck can mount a tzip archive
-    ///     end-to-end. Pair with `--read-only` to disable writes.
+    ///   * `tzip-v1` — raw archive bytes + `/<archive>/<entry>`
+    ///     decompressed-entry endpoint. RO. What tzip's own HTTP
+    ///     readers consume.
+    ///   * `s3-subset` — S3 REST subset: PutObject + full MPU
+    ///     with If-Match CAS. No per-entry endpoint.
+    ///   * `tzip-mpu-v1` — tzip-native entry verbs under
+    ///     `/<archive>/_entries/<name>` (POST add, DELETE remove)
+    ///     plus a resumable chunked-upload endpoint under
+    ///     `/<archive>/_resumable/…`. Server handles CDR work.
+    ///   * `webdav-v1` — WebDAV (DAV: 1, 2). Finder / davfs2 /
+    ///     Cyberduck can mount a tzip archive end-to-end.
+    ///
+    /// See README `## Serving an archive over HTTP` for the full
+    /// matrix including the stacking + `--read-only` story.
     ///
     /// For today's #159 read-only behaviour pass
     /// `--serve-protocol tzip-v1`. To stack them,
@@ -773,6 +751,11 @@ pub struct BenchArgs {
     /// Restrict to a comma-separated subset: `create`, `extract`, `list`.
     #[arg(long, value_delimiter = ',')]
     pub only: Vec<String>,
+
+    /// Compare tzip's methods (store / deflate / zstd) against
+    /// each other; external-tool rows suppressed.
+    #[arg(long, value_delimiter = ',')]
+    pub methods: Vec<String>,
 
     #[arg(short = 'q', long)]
     pub quiet: bool,
@@ -1127,6 +1110,10 @@ pub struct BenchOptions {
     pub quick: bool,
     pub json: bool,
     pub only: Vec<String>,
+    /// Compression methods to compare tzip against itself. When
+    /// non-empty, external-tool rows are suppressed and tzip
+    /// runs once per method in this list.
+    pub methods: Vec<String>,
     pub quiet: bool,
     pub verbose: bool,
 }
@@ -1382,12 +1369,29 @@ impl DiffArgs {
 impl BenchArgs {
     pub fn into_options(self) -> Result<BenchOptions> {
         let iterations = if self.quick { 1 } else { self.iterations.max(1) };
+        // Normalise method names: lowercase + strip whitespace.
+        // Accept the obvious synonyms clap wouldn't otherwise let through.
+        let methods: Vec<String> = self
+            .methods
+            .into_iter()
+            .map(|m| m.trim().to_ascii_lowercase())
+            .filter(|m| !m.is_empty())
+            .collect();
+        for m in &methods {
+            if !matches!(m.as_str(), "store" | "deflate" | "zstd") {
+                anyhow::bail!(
+                    "unknown --methods value {:?}; known: store, deflate, zstd",
+                    m
+                );
+            }
+        }
         Ok(BenchOptions {
             corpus: self.corpus,
             iterations,
             quick: self.quick,
             json: self.json,
             only: self.only,
+            methods,
             quiet: self.quiet,
             verbose: self.verbose,
         })

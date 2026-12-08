@@ -67,3 +67,28 @@ fn bench_only_filter_restricts_sections() {
     assert!(!stdout.contains("=== create ==="), "unexpected create section: {stdout}");
     assert!(!stdout.contains("=== extract ==="), "unexpected extract section: {stdout}");
 }
+
+/// `--methods` mode runs tzip against itself per method and
+/// suppresses external-tool rows.
+#[test]
+fn bench_methods_mode_runs_per_method() {
+    let (ok, stdout, stderr) = run(&["bench", "--quick", "--methods", "store,deflate,zstd"]);
+    assert!(ok, "methods bench failed: {stderr}");
+    for method in ["store", "deflate", "zstd"] {
+        assert!(
+            stdout.contains(&format!("tzip ({})", method)),
+            "missing tzip ({}) row in:\n{}", method, stdout
+        );
+    }
+    // Exterior tools (zip / 7z) must NOT show up in methods mode.
+    assert!(!stdout.contains("zip (Info-ZIP)"), "unexpected Info-ZIP row in methods output: {stdout}");
+    assert!(!stdout.contains("7z (zip)"), "unexpected 7z row in methods output: {stdout}");
+}
+
+/// Unknown method value is rejected at parse time.
+#[test]
+fn bench_methods_rejects_unknown_method() {
+    let (ok, _, stderr) = run(&["bench", "--quick", "--methods", "store,bogus"]);
+    assert!(!ok, "expected failure on unknown method");
+    assert!(stderr.contains("bogus"), "error should name the bad method: {stderr}");
+}

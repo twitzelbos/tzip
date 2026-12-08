@@ -51,21 +51,59 @@ pub fn run(opts: BenchOptions) -> Result<()> {
     // for the lifetime of the run.
     let scratch = tempfile::tempdir().context("create scratch tempdir")?;
 
-    // Create always runs — it produces the archives extract and list
-    // consume. `--only extract` / `--only list` still need those
-    // archives to exist. The create row only appears in the output
-    // when `create` is in the include set (or the set is empty).
-    let create_results = bench_create(&corpus_dir, corpus_bytes, opts.iterations, &tools, scratch.path())?;
-
     let mut results: Vec<BenchResult> = Vec::new();
-    if include("create") {
-        results.extend(create_results);
-    }
-    if include("extract") {
-        results.extend(bench_extract(opts.iterations, &tools, scratch.path())?);
-    }
-    if include("list") {
-        results.extend(bench_list(opts.iterations, &tools, scratch.path())?);
+
+    if !opts.methods.is_empty() {
+        // Methods mode: compare tzip against itself with each
+        // listed compression method. External-tool rows suppressed.
+        if !opts.quiet {
+            eprintln!(
+                "tzip bench: methods mode — comparing {}",
+                opts.methods.join(", ")
+            );
+        }
+        let create_results = bench_methods_create(
+            &corpus_dir,
+            corpus_bytes,
+            opts.iterations,
+            &tools,
+            scratch.path(),
+            &opts.methods,
+        )?;
+        if include("create") {
+            results.extend(create_results);
+        }
+        if include("extract") {
+            results.extend(bench_methods_extract(
+                opts.iterations,
+                &tools,
+                scratch.path(),
+                &opts.methods,
+            )?);
+        }
+        if include("list") {
+            results.extend(bench_methods_list(
+                opts.iterations,
+                &tools,
+                scratch.path(),
+                &opts.methods,
+            )?);
+        }
+    } else {
+        // Create always runs — it produces the archives extract and list
+        // consume. `--only extract` / `--only list` still need those
+        // archives to exist. The create row only appears in the output
+        // when `create` is in the include set (or the set is empty).
+        let create_results = bench_create(&corpus_dir, corpus_bytes, opts.iterations, &tools, scratch.path())?;
+        if include("create") {
+            results.extend(create_results);
+        }
+        if include("extract") {
+            results.extend(bench_extract(opts.iterations, &tools, scratch.path())?);
+        }
+        if include("list") {
+            results.extend(bench_list(opts.iterations, &tools, scratch.path())?);
+        }
     }
 
     if opts.json {
@@ -575,6 +613,139 @@ fn bench_list(
         results.push(summarize("list", &label, &durations, bytes, None, bytes));
     }
 
+    Ok(results)
+}
+
+// ── Methods mode: compare tzip's own compression methods ──────────────────
+
+/// Archive path used for a given method inside `scratch`.
+fn methods_archive_path(scratch: &Path, method: &str) -> PathBuf {
+    scratch.join(format!("tzip-{}.zip", method))
+}
+
+/// `tzip create -m <method>` once per method, timing each. The
+/// comparison corpus is the same across methods so size + time
+/// deltas are directly attributable to the compression choice.
+fn bench_methods_create(
+    corpus: &Path,
+    corpus_bytes: u64,
+    iterations: usize,
+    tools: &Tools,
+    scratch: &Path,
+    methods: &[String],
+) -> Result<Vec<BenchResult>> {
+    let mut results = Vec::new();
+    for method in methods {
+        let out = methods_archive_path(scratch, method);
+        let bin = tools.tzip.clone();
+        let input = corpus.to_path_buf();
+        let m = method.clone();
+        let durations = time_cmd(
+            || {
+                let _ = fs::remove_file(&out);
+                run_silent(
+                    Command::new(&bin)
+                        .args(["create"])
+                        .arg(&out)
+                        .arg(&input)
+                        .args(["-m", &m])
+                        .arg("-q"),
+                )
+            },
+            iterations,
+        )?;
+        let size = fs::metadata(&out).map(|m| m.len()).ok();
+        results.push(summarize(
+            "create",
+            &format!("tzip ({})", method),
+            &durations,
+            corpus_bytes,
+            size,
+            corpus_bytes,
+        ));
+    }
+    Ok(results)
+}
+
+/// Extract each per-method archive to its own scratch subdir and
+/// measure wall-clock.
+fn bench_methods_extract(
+    iterations: usize,
+    tools: &Tools,
+    scratch: &Path,
+    methods: &[String],
+) -> Result<Vec<BenchResult>> {
+    let mut results = Vec::new();
+    for method in methods {
+        let archive = methods_archive_path(scratch, method);
+        if !archive.exists() {
+            continue;
+        }
+        let archive_bytes = fs::metadata(&archive).map(|m| m.len()).unwrap_or(0);
+        let extract_dir = scratch.join(format!("extract-{}", method));
+        let bin = tools.tzip.clone();
+        let m_label = method.clone();
+        let _ = m_label;
+        let durations = time_cmd(
+            || {
+                // Clean slate per iteration so we measure extract, not
+                // fs::remove_dir_all of the previous run's output.
+                if extract_dir.exists() {
+                    let _ = fs::remove_dir_all(&extract_dir);
+                }
+                fs::create_dir_all(&extract_dir)?;
+                run_silent(
+                    Command::new(&bin)
+                        .arg("x")
+                        .arg(&archive)
+                        .args(["--to", extract_dir.to_str().unwrap()])
+                        .arg("-q"),
+                )
+            },
+            iterations,
+        )?;
+        results.push(summarize(
+            "extract",
+            &format!("tzip ({})", method),
+            &durations,
+            archive_bytes,
+            None,
+            archive_bytes,
+        ));
+    }
+    Ok(results)
+}
+
+/// `tzip ls` on each per-method archive — fast, mostly sanity.
+fn bench_methods_list(
+    iterations: usize,
+    tools: &Tools,
+    scratch: &Path,
+    methods: &[String],
+) -> Result<Vec<BenchResult>> {
+    let mut results = Vec::new();
+    for method in methods {
+        let archive = methods_archive_path(scratch, method);
+        if !archive.exists() {
+            continue;
+        }
+        let archive_bytes = fs::metadata(&archive).map(|m| m.len()).unwrap_or(0);
+        let bin = tools.tzip.clone();
+        let durations = time_cmd(
+            || {
+                run_silent(Command::new(&bin).arg("ls").arg(&archive))
+            },
+            iterations,
+        )?;
+        results.push(summarize(
+            "list",
+            &format!("tzip ({})", method),
+            &durations,
+            archive_bytes,
+            None,
+            archive_bytes,
+        ));
+    }
     Ok(results)
 }
 

@@ -774,6 +774,19 @@ pub struct BenchArgs {
     #[arg(long, value_delimiter = ',')]
     pub only: Vec<String>,
 
+    /// Compare tzip's internal compression methods against each
+    /// other on the given corpus instead of against external tools.
+    /// Repeatable / comma-separated. Known values: `store`,
+    /// `deflate`, `zstd`. Example:
+    ///
+    ///   tzip bench --corpus ./pdfs --methods store,deflate,zstd
+    ///
+    /// Reports size, create wall-clock, and extract wall-clock per
+    /// method. External-tool rows (zip / 7z / unzip) are suppressed
+    /// in this mode — the comparison is strictly tzip vs tzip.
+    #[arg(long, value_delimiter = ',')]
+    pub methods: Vec<String>,
+
     #[arg(short = 'q', long)]
     pub quiet: bool,
 
@@ -1127,6 +1140,10 @@ pub struct BenchOptions {
     pub quick: bool,
     pub json: bool,
     pub only: Vec<String>,
+    /// Compression methods to compare tzip against itself. When
+    /// non-empty, external-tool rows are suppressed and tzip
+    /// runs once per method in this list.
+    pub methods: Vec<String>,
     pub quiet: bool,
     pub verbose: bool,
 }
@@ -1382,12 +1399,29 @@ impl DiffArgs {
 impl BenchArgs {
     pub fn into_options(self) -> Result<BenchOptions> {
         let iterations = if self.quick { 1 } else { self.iterations.max(1) };
+        // Normalise method names: lowercase + strip whitespace.
+        // Accept the obvious synonyms clap wouldn't otherwise let through.
+        let methods: Vec<String> = self
+            .methods
+            .into_iter()
+            .map(|m| m.trim().to_ascii_lowercase())
+            .filter(|m| !m.is_empty())
+            .collect();
+        for m in &methods {
+            if !matches!(m.as_str(), "store" | "deflate" | "zstd") {
+                anyhow::bail!(
+                    "unknown --methods value {:?}; known: store, deflate, zstd",
+                    m
+                );
+            }
+        }
         Ok(BenchOptions {
             corpus: self.corpus,
             iterations,
             quick: self.quick,
             json: self.json,
             only: self.only,
+            methods,
             quiet: self.quiet,
             verbose: self.verbose,
         })

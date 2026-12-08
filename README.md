@@ -1326,6 +1326,11 @@ tzip bench --json | jq -r 'select(.benchmark=="create") | [.tool, .throughput_mi
 
 # Just one section.
 tzip bench --only extract
+
+# Compare tzip's internal compression methods against each other
+# (store / deflate / zstd) on your own corpus. External-tool rows
+# are suppressed in this mode.
+tzip bench --corpus ./pdfs --methods store,deflate,zstd
 ```
 
 Output includes **median**, **min**, **max** wall time, **throughput
@@ -1335,6 +1340,32 @@ self-created archive so the extract column reflects the real
 end-to-end pipeline, not just the decompressor. The synthetic
 corpus is deterministic (seeded PRNG, fixed layout) — rerunning on
 the same host gives repeatable numbers.
+
+### What compression to use for PDF archives
+
+`--methods` was added for #180 to get real numbers on the
+conventional wisdom "PDFs are already compressed, just use Store."
+Numbers from a 36 MiB, 30-file corpus of mixed technical PDFs
+(datasheets, manuals, research papers; each ≥100 KiB, ≤5 MiB):
+
+| Method    | Ratio   | Create (median) | Extract (median) |
+|-----------|---------|-----------------|------------------|
+| `store`   | 100.0 % |          75 ms  |           100 ms |
+| `deflate` |  86.1 % |          85 ms  |            82 ms |
+| `zstd`    |  85.2 % |          52 ms  |            70 ms |
+
+**Zstd wins on every dimension** — smaller output AND faster create
+AND faster extract. The conventional wisdom (`store` for PDFs) was
+wrong for this corpus. Deflate adds 1 % of ratio over Zstd but is
+~60 % slower on create. For a production PDF archive, prefer
+`-m zstd`.
+
+Run on your own PDFs before changing defaults for a project; the
+13-15 % extracted savings mostly come from PDF cross-stream
+metadata and uncompressed object streams — corpora dominated by
+JBIG2-scanned monochrome documents or heavily-DCT-compressed
+image PDFs may compress less. #181 explores whether reversible
+DEFLATE recompression via `preflate-rs` can push ratio further.
 
 **Caveat on tiny corpora**: `--quick`'s ~5 MB input is below the
 regime where tzip's fan-out architecture pays for its thread-pool

@@ -338,3 +338,188 @@ fn equivalence_case_insensitive_matches_agree() {
         );
     }
 }
+
+/// Regression test for #185: the term index narrows by whole
+/// tokens, but `tzip grep` matches arbitrary substrings. A literal
+/// query like `"errBadFoo"` sits *inside* a larger token
+/// `errBadFooBar` — the old `candidates()` would have dropped the
+/// entry whose body only produced the longer token.
+///
+/// We pin the failing construction explicitly instead of relying
+/// on randomised corpora: the bug is subtle enough that a random
+/// corpus won't reliably land on it, and a named test gives
+/// future-reviewers an anchor when triaging suspected regressions.
+#[test]
+fn equivalence_substring_query_straddles_token_boundary() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(tmp.path().join("corpus")).unwrap();
+    // Entry A tokenizes to {errbadfoobar, here}.
+    fs::write(
+        tmp.path().join("corpus/A.json"),
+        "{\"msg\":\"errBadFooBar here\"}\n",
+    )
+    .unwrap();
+    // Entry B tokenizes to {errbadfoo, there}.
+    fs::write(
+        tmp.path().join("corpus/B.json"),
+        "{\"msg\":\"errBadFoo there\"}\n",
+    )
+    .unwrap();
+
+    run_tzip(
+        tmp.path(),
+        &["create", "plain.zip", "corpus", "-m", "deflate", "-q"],
+    );
+    run_tzip(
+        tmp.path(),
+        &[
+            "create",
+            "indexed.zip",
+            "corpus",
+            "-m",
+            "deflate",
+            "--index-terms",
+            "*.json",
+            "-q",
+        ],
+    );
+
+    let plain = grep_lines(tmp.path(), "plain.zip", "errBadFoo");
+    let indexed = grep_lines(tmp.path(), "indexed.zip", "errBadFoo");
+    assert_eq!(
+        plain, indexed,
+        "indexed grep must not drop entry A (substring-inside-token)",
+    );
+    assert_eq!(plain.len(), 2, "both entries must match: {:?}", plain);
+}
+
+/// Property-style harness: generate corpora whose tokens are
+/// deliberately long, then slice 4-8 byte substrings OUT of real
+/// tokens. Those slices are guaranteed to hit some entry's body by
+/// construction, and any discrepancy between plain and indexed
+/// grep is a real bug in the index narrowing step.
+///
+/// This is the test that would have caught #185 without anyone
+/// having to think of the specific "errBadFoo inside errBadFooBar"
+/// example.
+#[test]
+fn equivalence_random_substring_slices_of_long_tokens() {
+    // Vocabulary of 8-16-char compound tokens so a 4-8-char slice
+    // of any one of them is almost never itself a vocabulary
+    // entry — that's the condition that exposed the bug.
+    const LONG_VOCAB: &[&str] = &[
+        "errbadfoobar",
+        "outofmemoryerror",
+        "tokenizernotready",
+        "pipelinecrashed",
+        "unexpectedtoken",
+        "renderercontext",
+        "indexnotfound",
+        "connectionclosed",
+        "payloadtoolarge",
+        "schemamismatch",
+    ];
+
+    for seed in 500u64..=508 {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("corpus")).unwrap();
+        let mut rng = Rng::new(seed);
+
+        // 15 entries, each 2-5 tokens from LONG_VOCAB.
+        for i in 0..15 {
+            let words = 2 + rng.range(4);
+            let mut toks: Vec<&str> = Vec::with_capacity(words);
+            for _ in 0..words {
+                toks.push(LONG_VOCAB[rng.range(LONG_VOCAB.len())]);
+            }
+            fs::write(
+                tmp.path().join(format!("corpus/e{:02}.json", i)),
+                format!("{{\"id\":{},\"msg\":\"{}\"}}\n", i, toks.join(" ")),
+            )
+            .unwrap();
+        }
+
+        run_tzip(
+            tmp.path(),
+            &["create", "plain.zip", "corpus", "-m", "deflate", "-q"],
+        );
+        run_tzip(
+            tmp.path(),
+            &[
+                "create",
+                "indexed.zip",
+                "corpus",
+                "-m",
+                "deflate",
+                "--index-terms",
+                "*.json",
+                "-q",
+            ],
+        );
+
+        // Slice 5 random substrings out of random vocab words.
+        for probe in 0..5 {
+            let word = LONG_VOCAB[rng.range(LONG_VOCAB.len())];
+            let slen = 4 + rng.range(5); // 4-8 chars
+            let slen = slen.min(word.len());
+            let start = rng.range(word.len() - slen + 1);
+            let needle = &word[start..start + slen];
+
+            let plain = grep_lines(tmp.path(), "plain.zip", needle);
+            let indexed = grep_lines(tmp.path(), "indexed.zip", needle);
+            assert_eq!(
+                plain, indexed,
+                "seed {} probe {} needle {:?}: indexed grep ≠ unindexed grep",
+                seed, probe, needle,
+            );
+        }
+    }
+}
+
+/// Query whose only token is not a substring of ANY index term
+/// must fall through to the full-scan path, not narrow to empty.
+/// Otherwise a match that lives in a non-tokenizable byte run
+/// (e.g. inside a base64 blob the tokenizer chopped at a `+`)
+/// would be silently dropped.
+#[test]
+fn equivalence_absent_substring_still_full_scans() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(tmp.path().join("corpus")).unwrap();
+    fs::write(
+        tmp.path().join("corpus/a.json"),
+        "{\"msg\":\"ordinary token text\"}\n",
+    )
+    .unwrap();
+    // Plant the literal across what the tokenizer treats as a
+    // delimiter: the `+` splits the base64 chunk into `AAAA` and
+    // `needle42XX` — neither tokenizes as `needle42`. A grep for
+    // the literal `needle42` must still find the body.
+    fs::write(
+        tmp.path().join("corpus/b.json"),
+        "{\"blob\":\"AAAA+needle42XX==\"}\n",
+    )
+    .unwrap();
+
+    run_tzip(
+        tmp.path(),
+        &["create", "plain.zip", "corpus", "-m", "deflate", "-q"],
+    );
+    run_tzip(
+        tmp.path(),
+        &[
+            "create",
+            "indexed.zip",
+            "corpus",
+            "-m",
+            "deflate",
+            "--index-terms",
+            "*.json",
+            "-q",
+        ],
+    );
+
+    let plain = grep_lines(tmp.path(), "plain.zip", "needle42");
+    let indexed = grep_lines(tmp.path(), "indexed.zip", "needle42");
+    assert_eq!(plain, indexed);
+    assert_eq!(plain.len(), 1, "exactly one match expected in b.json");
+}

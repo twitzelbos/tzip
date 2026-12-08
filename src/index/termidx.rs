@@ -313,14 +313,38 @@ impl TermIndex {
     }
 
     /// Resolve a grep query to the set of entry indices that could
-    /// contain it, by tokenizing the query and intersecting the
-    /// posting lists of every token.
+    /// contain it as a literal substring, preserving the
+    /// indexed/unindexed equivalence invariant.
     ///
-    /// Returns `None` when the query has no usable tokens (all too
-    /// short, pure punctuation) — caller should skip the index and
-    /// fall through to linear scan. Returns `Some(empty)` for a
-    /// query whose tokens have **no** entries in the archive — caller
-    /// can safely skip the grep entirely.
+    /// grep's literal is a **substring** match, not a whole-word
+    /// match. The index records only whole-token postings, so an
+    /// exact-term lookup on each query token would drop entries
+    /// whose bodies spell the substring across a longer token. For
+    /// example, a body `"errBadFooBar"` tokenizes to
+    /// `errbadfoobar`; a query for `"errBadFoo"` tokenizes to
+    /// `errbadfoo`; `postings("errbadfoo")` returns nothing from
+    /// that body even though the literal is present. Without this
+    /// care, grep would silently drop the hit — exactly the P0
+    /// regression #185 called out.
+    ///
+    /// The sound rule: for each query token, union the posting
+    /// lists of **every index term that contains the token as a
+    /// substring**. That covers prefix, infix, and suffix matches
+    /// of the token inside any tokenized word, which is where all
+    /// literal substring hits inside tokenizable byte runs have to
+    /// live.
+    ///
+    /// Returns:
+    /// - `None` when the query has no usable tokens (all too short,
+    ///   pure punctuation) — caller must skip the index and fall
+    ///   through to linear scan.
+    /// - `None` when any query token has an empty substring-union
+    ///   — a safe fall-through: a match could only live in a
+    ///   non-tokenizable byte run the index can't describe, and the
+    ///   full scan will find it.
+    /// - `Some(empty)` when every query token hits some index term
+    ///   but their postings intersect to nothing — caller can
+    ///   safely skip the grep entirely.
     pub fn candidates(&self, query: &str) -> Option<HashSet<u32>> {
         let mut tokens: HashSet<Vec<u8>> = HashSet::new();
         tokenize(query.as_bytes(), &mut tokens);
@@ -329,8 +353,11 @@ impl TermIndex {
         }
         let mut sets: Vec<HashSet<u32>> = Vec::with_capacity(tokens.len());
         for t in &tokens {
-            let posts = self.postings(t)?;
-            sets.push(posts.iter().copied().collect());
+            let union = self.substring_union(t);
+            if union.is_empty() {
+                return None;
+            }
+            sets.push(union);
         }
         // Start from the smallest set; intersect the rest.
         sets.sort_by_key(|s| s.len());
@@ -343,6 +370,32 @@ impl TermIndex {
         }
         Some(acc)
     }
+
+    /// Union of postings for every term in this segment whose bytes
+    /// contain `needle` as a substring. O(n_terms × term_len) per
+    /// call, fine for the term counts we see in practice (tens of
+    /// thousands is microseconds).
+    fn substring_union(&self, needle: &[u8]) -> HashSet<u32> {
+        let mut acc: HashSet<u32> = HashSet::new();
+        for (term, posts) in &self.slots {
+            if term_contains(term, needle) {
+                for p in posts {
+                    acc.insert(*p);
+                }
+            }
+        }
+        acc
+    }
+}
+
+fn term_contains(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > hay.len() {
+        return false;
+    }
+    hay.windows(needle.len()).any(|w| w == needle)
 }
 
 /// Try to parse the index-coverage trailer. Returns `None` when
@@ -411,11 +464,85 @@ mod tests {
         let c = idx.candidates("two three").unwrap();
         assert_eq!(c, [0, 1].into_iter().collect::<HashSet<_>>());
 
-        // "nine" doesn't exist → None (unknown-term short-circuit)
+        // "nine" doesn't exist as a substring of any indexed term →
+        // None (unknown-token short-circuit → full-scan fallback).
         assert!(idx.candidates("nine").is_none());
 
         // Query with only sub-min-length tokens → None
         assert!(idx.candidates("a b c").is_none());
+    }
+
+    /// Regression test for #185: a query token that is a SUBSTRING
+    /// of a longer index term must still include that term's
+    /// postings in the candidate set. `candidates()` used to return
+    /// only exact-match postings — a body `errBadFooBar` would be
+    /// silently dropped for query `errBadFoo` because the token
+    /// `errbadfoo` isn't in the index.
+    #[test]
+    fn candidates_includes_terms_that_contain_the_query_token() {
+        let mut b = TermIndexBuilder::new();
+        // Entry 0 tokenizes to {errbadfoobar, here} — no exact
+        // `errbadfoo` token.
+        b.add_entry(0, b"errBadFooBar here");
+        // Entry 1 tokenizes to {errbadfoo, there} — exact match.
+        b.add_entry(1, b"errBadFoo there");
+        let blob = b.finish().unwrap();
+        let idx = TermIndex::parse(&blob).unwrap();
+
+        let got = idx.candidates("errBadFoo").expect("expected a candidate set, not None");
+        let want: HashSet<u32> = [0, 1].into_iter().collect();
+        assert_eq!(got, want,
+            "both entries must appear: entry 0 as a substring hit, entry 1 as an exact hit");
+    }
+
+    /// Multi-token substring: one token hits as a substring in some
+    /// terms, the other as an exact term. Their intersection must
+    /// be the entry in both posting sets.
+    #[test]
+    fn candidates_multi_token_substring_intersection() {
+        let mut b = TermIndexBuilder::new();
+        // Entry 0: tokens {errbadfoobar, pineapple}. `errbadfoo`
+        // substring-hits `errbadfoobar`; `apple` substring-hits
+        // `pineapple`.
+        b.add_entry(0, b"errBadFooBar pineapple");
+        // Entry 1: tokens {errbadfoo, coconut}. `errbadfoo`
+        // exact-hits; `apple` doesn't hit coconut.
+        b.add_entry(1, b"errBadFoo coconut");
+        // Entry 2: tokens {othertext, pineapple}. `apple` hits
+        // `pineapple`; `errbadfoo` doesn't hit `othertext`.
+        b.add_entry(2, b"othertext pineapple");
+        let blob = b.finish().unwrap();
+        let idx = TermIndex::parse(&blob).unwrap();
+
+        // Query has `errbadfoo` (3+ chars) and `apple` (5 chars).
+        // Candidates = union(errbadfoo){0,1} ∩ union(apple){0,2} = {0}.
+        let got = idx.candidates("errBadFoo apple").expect("Some");
+        assert_eq!(got, [0].into_iter().collect::<HashSet<_>>());
+    }
+
+    /// A query token with zero substring hits across any index term
+    /// falls through to a full scan (returns None), so grep still
+    /// finds matches that live in non-tokenizable byte runs.
+    #[test]
+    fn candidates_falls_through_when_no_term_contains_the_token() {
+        let mut b = TermIndexBuilder::new();
+        b.add_entry(0, b"alpha beta gamma");
+        b.add_entry(1, b"delta epsilon zeta");
+        let blob = b.finish().unwrap();
+        let idx = TermIndex::parse(&blob).unwrap();
+
+        assert!(idx.candidates("nonexistentneedle").is_none(),
+            "missing substring must fall through to full-scan, not narrow to empty");
+    }
+
+    #[test]
+    fn term_contains_handles_empty_and_longer_needles() {
+        assert!(term_contains(b"anything", b""));
+        assert!(!term_contains(b"ab", b"abc"));
+        assert!(term_contains(b"errbadfoobar", b"errbadfoo"));
+        assert!(term_contains(b"errbadfoobar", b"foobar"));
+        assert!(term_contains(b"errbadfoobar", b"badfoo"));
+        assert!(!term_contains(b"errbadfoobar", b"errfoo"));
     }
 
     #[test]

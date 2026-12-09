@@ -431,3 +431,193 @@ fn s3_snapshot_change_mid_run_is_detected() {
 fn _touch() -> usize {
     std::io::empty().read(&mut [0u8; 1]).unwrap_or(0)
 }
+
+// ── #187 prune-worker snapshot pin ─────────────────────────────────────────
+
+/// Mock variant that tracks every incoming request and exposes the
+/// count of ETag-capturing probes (`Range: bytes=0-0`). Used to
+/// prove that a per-worker open in the main process does NOT re-probe
+/// the object — proving the worker inherited the main thread's
+/// opening fingerprint and thus pins its own Range GETs to that
+/// snapshot instead of to a fresh one captured by its own probe.
+struct ProbeCountingServer {
+    guard: ServerGuard,
+    probe_count: Arc<std::sync::atomic::AtomicUsize>,
+    if_match_hits: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn serve_mock_s3_counting_probes(bucket: &str, key: &str, file_path: PathBuf) -> ProbeCountingServer {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+    let addr = listener.local_addr().expect("local_addr");
+    let want_path = format!("/{}/{}", bucket, key);
+    let body = fs::read(&file_path).expect("read fixture");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = Arc::clone(&stop);
+    let probe_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let probe_count2 = Arc::clone(&probe_count);
+    let if_match_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let if_match_hits2 = Arc::clone(&if_match_hits);
+
+    let join = thread::spawn(move || {
+        let server =
+            tiny_http::Server::from_listener(listener, None).expect("tiny_http from_listener");
+        loop {
+            if stop2.load(Ordering::SeqCst) {
+                break;
+            }
+            let req = match server.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(Some(r)) => r,
+                Ok(None) => continue,
+                Err(_) => break,
+            };
+            let has_auth = req
+                .headers()
+                .iter()
+                .any(|h| h.field.as_str().as_str().eq_ignore_ascii_case("authorization"));
+            if !has_auth {
+                let _ = req.respond(tiny_http::Response::empty(tiny_http::StatusCode(403)));
+                continue;
+            }
+            if req.url() != want_path {
+                let _ = req.respond(tiny_http::Response::empty(tiny_http::StatusCode(404)));
+                continue;
+            }
+            let range_hdr = req
+                .headers()
+                .iter()
+                .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("range"))
+                .map(|h| h.value.as_str().to_string());
+            if range_hdr.as_deref() == Some("bytes=0-0") {
+                probe_count2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            let has_if_match = req
+                .headers()
+                .iter()
+                .any(|h| h.field.as_str().as_str().eq_ignore_ascii_case("if-match"));
+            if has_if_match {
+                if_match_hits2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            serve_bytes(req, &body);
+        }
+    });
+
+    ProbeCountingServer {
+        guard: ServerGuard {
+            addr,
+            stop,
+            join: Some(join),
+        },
+        probe_count,
+        if_match_hits,
+    }
+}
+
+fn have_duckdb() -> bool {
+    Command::new("duckdb")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Regression for #187: `tzip query` with a columnar sidecar spawns
+/// a prune worker that reads parquet row-groups via its own
+/// `ReadSeek` source. Before the fix, the worker opened a FRESH
+/// source — probing the object anew and capturing whatever ETag the
+/// server had at THAT moment. That broke snapshot consistency: the
+/// CDR was from snapshot A, the parquet bytes from snapshot B.
+///
+/// The invariant we assert: the server sees exactly one
+/// `Range: bytes=0-0` probe (the main-thread open), proving the
+/// prune worker inherited the hint and used `open_with_len_and_if_match`
+/// (which skips the probe round-trip and plants the main thread's
+/// ETag directly as the per-worker `If-Match`).
+#[test]
+fn query_prune_worker_inherits_opening_etag_no_second_probe() {
+    if !have_duckdb() {
+        eprintln!("skipping: duckdb not on PATH");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(tmp.path().join("logs")).unwrap();
+
+    // 2k rows with a monotonic `n` column so the predicate `n > 1000`
+    // prunes about half the row groups without pruning all of them.
+    let mut body = String::with_capacity(40_000);
+    for n in 0..2000 {
+        use std::fmt::Write;
+        writeln!(body, "{{\"n\":{}}}", n).unwrap();
+    }
+    fs::write(tmp.path().join("logs/batch.jsonl"), body.as_bytes()).unwrap();
+
+    let schema = tmp.path().join("schema.json");
+    fs::write(
+        &schema,
+        br#"{ "fields": [ { "name": "n", "type": "int64", "path": ".n" } ] }"#,
+    )
+    .unwrap();
+
+    run_tzip_create(
+        tmp.path(),
+        &[
+            "create",
+            "out.zip",
+            "logs",
+            "-m",
+            "store",
+            "--index-terms",
+            "*.jsonl",
+            "--write-columnar",
+            "--columnar-schema",
+            schema.to_str().unwrap(),
+            "-q",
+        ],
+    );
+
+    let server = serve_mock_s3_counting_probes(
+        "mybucket",
+        "out.zip",
+        tmp.path().join("out.zip"),
+    );
+
+    let (ok, stdout, stderr) = run_tzip(
+        tmp.path(),
+        &[
+            "query",
+            "--format",
+            "csv",
+            "--sql",
+            "SELECT COUNT(*) FROM tzip WHERE n > 1000",
+            "s3://mybucket/out.zip",
+        ],
+        &[
+            ("AWS_ENDPOINT_URL", &server.guard.endpoint()),
+            ("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+            ("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"),
+            ("AWS_REGION", "us-east-1"),
+        ],
+    );
+    let out = String::from_utf8_lossy(&stdout);
+    assert!(ok, "tzip query failed: stdout={out} stderr={stderr}");
+    assert!(
+        out.contains("999"),
+        "query result should contain the expected count 999: {out}"
+    );
+
+    let probes = server.probe_count.load(std::sync::atomic::Ordering::SeqCst);
+    let if_matches = server
+        .if_match_hits
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        probes <= 1,
+        "expected at most one ETag-capturing probe (bytes=0-0) — the main-thread open. \
+         Saw {probes}: the prune worker is opening a fresh source and re-probing, \
+         which drops the snapshot pin. Regression of #187."
+    );
+    assert!(
+        if_matches >= 2,
+        "expected at least two If-Match'd Range GETs (one from main thread, \
+         one from the prune worker). Saw {if_matches}: the prune worker is not \
+         sending If-Match, which drops the snapshot pin. Regression of #187."
+    );
+}

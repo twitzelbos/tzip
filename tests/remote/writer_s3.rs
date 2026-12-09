@@ -1259,3 +1259,77 @@ fn s3_append_verify_resume_catches_drifted_inputs() {
         stderr_bad
     );
 }
+
+// ── #201 remote-update manifest generation bumps ─────────────────────────
+
+/// Delete-mode `tzip u s3://...` on an indexed archive rebuilds the
+/// CDR layout and must bump the v2 manifest's generation. Append
+/// mode intentionally leaves the parent manifest in place (same
+/// rationale as the local-append path — rebuilding the manifest
+/// mid-archive would shift CDR positions and invalidate any kept
+/// `.tzip/names.v1` MPH). `--delete` triggers the CDR-rewriting
+/// path, so the manifest refresh is safe there.
+#[test]
+fn s3_delete_bumps_manifest_generation_and_verifies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    fs::create_dir_all(&corpus).unwrap();
+    for i in 0..3 {
+        fs::write(
+            corpus.join(format!("e{}.json", i)),
+            format!("{{\"n\":{}}}\n", i).as_bytes(),
+        )
+        .unwrap();
+    }
+    run_tzip_create(
+        tmp.path(),
+        &[
+            "create", "out.zip", "corpus",
+            "-m", "store",
+            "--index-terms", "*.json",
+            "-q",
+        ],
+    );
+
+    let initial_body = fs::read(tmp.path().join("out.zip")).unwrap();
+    let server = serve_mock_s3_mpu("mybucket", "out.zip", initial_body);
+    let env = env_s3(&server);
+    let env_ref = env_s3_refs(&env);
+
+    // Pre: generation 0.
+    let (ok, stdout, stderr) = run_tzip(
+        tmp.path(),
+        &["cat", "s3://mybucket/out.zip", ".tzip/manifest.v2.json"],
+        &env_ref,
+    );
+    assert!(ok, "pre-update cat failed: {stderr}");
+    assert!(
+        String::from_utf8_lossy(&stdout).contains("\"generation\": 0"),
+        "expected generation 0 pre-update"
+    );
+
+    // Delete triggers the rebuild path on S3.
+    let (ok, _stdout, stderr) = run_tzip(
+        tmp.path(),
+        &[
+            "u", "s3://mybucket/out.zip",
+            "--delete", "corpus/e2.json",
+            "--index-terms", "*.json",
+        ],
+        &env_ref,
+    );
+    assert!(ok, "s3 u --delete failed: {stderr}");
+
+    // Post: generation = 1.
+    let (ok, stdout, stderr) = run_tzip(
+        tmp.path(),
+        &["cat", "s3://mybucket/out.zip", ".tzip/manifest.v2.json"],
+        &env_ref,
+    );
+    assert!(ok, "post-delete cat failed: {stderr}");
+    let body = String::from_utf8_lossy(&stdout);
+    assert!(
+        body.contains("\"generation\": 1"),
+        "expected generation 1 after s3 delete-mode rebuild; got {body}"
+    );
+}

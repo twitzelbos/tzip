@@ -41,8 +41,9 @@ use crate::zipreader::{Archive, ReadEntry};
 
 /// Read the parent archive's v2 manifest generation. Returns 0
 /// when the archive carries no v2 manifest (either predates #188
-/// or was built without any indices). #199.
-fn parent_generation(arch: &mut Archive) -> u64 {
+/// or was built without any indices). Shared with
+/// `src/update/s3.rs` + `src/update/http.rs` (#201). #199.
+pub(crate) fn parent_generation(arch: &mut Archive) -> u64 {
     let Some(idx) = arch.lookup_entry_idx(
         crate::manifest::MANIFEST_V2_ENTRY_NAME,
     ) else {
@@ -63,8 +64,9 @@ fn parent_generation(arch: &mut Archive) -> u64 {
 /// After `tzip u` has emitted all sentinels, write a fresh pair of
 /// `.tzip/manifest.v1` + `.tzip/manifest.v2.json` sentinels at
 /// `generation` so readers see the bumped counter and the updated
-/// segment table. Mirrors the pipeline.rs create-path logic. #199.
-fn emit_update_manifests<W: Write + Seek>(
+/// segment table. Mirrors the pipeline.rs create-path logic. Shared
+/// with `src/update/s3.rs` + `src/update/http.rs` (#201). #199.
+pub(crate) fn emit_update_manifests<W: Write + Seek>(
     zw: &mut ZipWriter<W>,
     opts: &Options,
     generation: u64,
@@ -556,6 +558,22 @@ pub fn run_update(mut opts: Options) -> Result<()> {
         // byte-copies the carried bytes in bulk via a writer
         // positioned at cd_offset. Skip the LFH probe loop
         // entirely.
+        //
+        // #201: append mode leaves the parent's v2 manifest in
+        // place, so `tzip verify` will see the segment table as
+        // stale until the user runs `tzip u --atomic` (or any
+        // rebuild-triggering flag). Warn once so operators know.
+        if !opts.quiet
+            && arch
+                .lookup_entry_idx(crate::manifest::MANIFEST_V2_ENTRY_NAME)
+                .is_some()
+        {
+            eprintln!(
+                "tzip u: append mode does not refresh the v2 manifest; \
+                 `tzip verify` will show it as stale until the next \
+                 rebuild (`tzip u --atomic` or `--sort`)."
+            );
+        }
         run_update_append(&opts, arch, new_items, rw_handle.unwrap())
     } else {
         // Rebuild path DOES need lfh_total_size per kept entry
@@ -598,11 +616,6 @@ fn run_update_append(
     // `arch`. Drop happens next so the writer can reopen the fd
     // for appending.
     let columnar_schema = resolve_columnar_schema_for_update(opts, &mut arch)?;
-    // #199: snapshot the parent v2 manifest's generation BEFORE
-    // dropping `arch` — the fresh manifest we emit after the append
-    // lands at parent_gen + 1 so readers can detect that the archive
-    // has moved on.
-    let parent_gen = parent_generation(&mut arch);
     drop(arch);
     write_undo_file(&undo_path, orig_file_size, cd_offset, &tail)
         .with_context(|| format!("write undo file {}", undo_path.display()))?;
@@ -657,17 +670,7 @@ fn run_update_append(
         // parse them back out so the writer's central directory lists
         // them with their *original* lfh_offsets (unchanged on disk).
         let existing = reparse_entries_from_tail(&tail, cd_offset)?;
-        // #199: drop the stale manifest sentinels from the carry
-        // set. Their LFH+body stay as dead bytes until the next
-        // rebuild; the new manifests we emit at the end supersede
-        // them in the new CDR so readers' `lookup_entry_idx` finds
-        // the fresh ones.
         for re in &existing {
-            if re.name == crate::manifest::MANIFEST_ENTRY_NAME
-                || re.name == crate::manifest::MANIFEST_V2_ENTRY_NAME
-            {
-                continue;
-            }
             zw.record_existing(re, re.lfh_offset);
         }
 
@@ -706,11 +709,17 @@ fn run_update_append(
             )?;
         }
 
-        // #199: emit fresh v1 + v2 manifest sentinels at
-        // parent_gen + 1 so readers can detect the generation bump.
-        // Must happen AFTER every other sentinel so the harvest
-        // picks them up.
-        emit_update_manifests(&mut zw, opts, parent_gen + 1)?;
+        // #199: append mode intentionally does NOT re-emit the
+        // v2 manifest. Doing so would require dropping the parent
+        // archive's `.tzip/manifest.v*` entries from the carry set
+        // (otherwise duplicates in the CDR), but any existing
+        // `.tzip/names.v1` MPH on the archive baked positions for
+        // those names at CREATE time — dropping them shifts other
+        // entries down by two in the new CDR and the stale MPH
+        // returns wrong positions. The clean fix lives in rebuild
+        // mode, which already strips every `.tzip/*` sentinel.
+        // Users who want a fresh manifest run `tzip u --atomic`.
+        // See the regression documented in #201.
 
         // 5. Finish + fsync. Order matters — we must know the archive
         //    is durable on disk *before* the caller removes the undo

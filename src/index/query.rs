@@ -139,6 +139,13 @@ pub fn run(opts: QueryOpts) -> Result<()> {
         if let Some(pw) = opts.password.as_deref() {
             archive.attach_password(pw.to_string());
         }
+        // Capture the opening ETag / Last-Modified so the prune
+        // worker's own Range GETs pin to the same snapshot the
+        // main thread just parsed the CDR from. Without this, a
+        // mid-run object replace between the CDR read and the
+        // footer-prune Range GET would silently stitch Parquet
+        // bytes from a different archive version. See #187.
+        let prune_hint = crate::reader::hint_from_archive(spec, &archive);
         let ranges = archive.columnar_segment_ranges();
         if ranges.is_empty() {
             bail!(
@@ -163,8 +170,15 @@ pub fn run(opts: QueryOpts) -> Result<()> {
             // to the full-body extract on any ambiguity.
             let did_prune = match (&preds, maybe_range) {
                 (Some(ps), Some((_, body_off, body_len))) if !ps.is_empty() => {
-                    try_prune_segment(spec, *body_off, *body_len, ps, tmp.path())
-                        .context("range-read prune")?
+                    try_prune_segment(
+                        spec,
+                        *body_off,
+                        *body_len,
+                        ps,
+                        tmp.path(),
+                        prune_hint.clone(),
+                    )
+                    .context("range-read prune")?
                 }
                 _ => None,
             };
@@ -238,15 +252,23 @@ fn extract_columnar_segment_bodies(
 /// - `Ok(None)` when every row group matches (caller does the
 ///   full-body extract so the final file is byte-identical to
 ///   what DuckDB would read anyway).
+///
+/// `hint` carries the opening ETag / Last-Modified the main-thread
+/// archive open captured — threaded through so this worker's own
+/// Range GETs pin to the same snapshot (If-Match / If-Unmodified-
+/// Since). Without it, a mid-run object replacement between the
+/// main-thread CDR read and the footer Range GET would silently
+/// stitch Parquet bytes from a different archive version. See #187.
 fn try_prune_segment(
     spec: &str,
     body_off: u64,
     body_len: u64,
     preds: &[crate::parquet_prune::Predicate],
     tmp: &Path,
+    hint: Option<crate::reader::SourceHint>,
 ) -> Result<Option<(usize, usize)>> {
     let source =
-        crate::reader::open_source_for_with_hint(spec, None).with_context(|| {
+        crate::reader::open_source_for_with_hint(spec, hint).with_context(|| {
             format!("open raw source for prune range-read on {}", spec)
         })?;
     let slice = crate::parquet_prune::ArchiveEntrySlice::new(source, body_off, body_len);

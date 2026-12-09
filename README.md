@@ -699,6 +699,25 @@ ignores Range); any production static-file server (nginx, S3, GCS,
 Cloudflare R2, GitHub raw, etc.) does, and so does
 [`tzip serve`](#serving-an-archive-over-http-tzip-serve).
 
+### Snapshot consistency
+
+Every remote read tzip performs — CDR, EOCD, entry bodies, term /
+facet / columnar sidecar bytes, parquet footer + row-group fetches
+during `tzip query` — **pins to the ETag (or `Last-Modified`)
+captured when the archive was opened**. Each Range GET then carries
+`If-Match` (strong ETag) or `If-Unmodified-Since` (fallback), so a
+mid-run replace of the object — someone running `tzip u --atomic`
+against the same `s3://…` or a writer flipping the archive under
+you — surfaces as HTTP 412 with a `remote snapshot changed mid-run`
+error.
+
+The alternative (unpinned Range GETs that silently stitch bytes from
+two different archive versions) would corrupt results without
+erroring, and single-pane-of-truth archives of record make this
+catastrophic. The pin is uniform across `tzip ls / cat / x / grep /
+jq / hash / query / find / diff / tail` — adding any new remote
+reader must propagate the hint. See `src/cmd/reader.rs::SourceHint`.
+
 ### S3 credentials
 
 tzip reads credentials in this order:

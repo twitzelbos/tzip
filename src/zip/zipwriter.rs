@@ -103,6 +103,19 @@ struct CentralEntry {
     sha256_digest: Option<[u8; 32]>,
 }
 
+/// Shape of `ZipWriter::last_entry_location`. One public location
+/// record so the pipeline / update paths can thread entry offsets
+/// into the #188 manifest builder without reaching into private
+/// writer state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryLocation {
+    pub name: String,
+    pub cdr_index: u32,
+    pub lfh_offset: u64,
+    pub comp_size: u64,
+    pub uncomp_size: u64,
+}
+
 impl<W: Write + Seek> ZipWriter<W> {
     pub fn new(inner: W) -> Self {
         Self { inner, entries: Vec::new(), pos: 0, carry_src_pos: None, lfh_scratch: Vec::new() }
@@ -133,6 +146,38 @@ impl<W: Write + Seek> ZipWriter<W> {
     /// position is known at emit time for the name-index MPH.
     pub fn entry_count(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Offsets + sizes of the most recently recorded entry. Returns
+    /// `None` only when nothing has been written yet. Used by the
+    /// #188 manifest-v2 flow so each sentinel emission can record
+    /// its on-disk location without the sentinel module itself
+    /// knowing the archive's byte layout.
+    pub fn last_entry_location(&self) -> Option<EntryLocation> {
+        self.entries.last().map(|e| EntryLocation {
+            name: String::from_utf8_lossy(&e.name).into_owned(),
+            cdr_index: (self.entries.len() - 1) as u32,
+            lfh_offset: e.lfh_offset,
+            comp_size: e.comp_size,
+            uncomp_size: e.uncomp_size,
+        })
+    }
+
+    /// `EntryLocation` for every entry recorded so far. #188 uses it
+    /// at manifest-v2 emit time to collect SegmentRecords in CDR
+    /// order after everything is on disk.
+    pub fn entry_locations(&self) -> Vec<EntryLocation> {
+        self.entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| EntryLocation {
+                name: String::from_utf8_lossy(&e.name).into_owned(),
+                cdr_index: i as u32,
+                lfh_offset: e.lfh_offset,
+                comp_size: e.comp_size,
+                uncomp_size: e.uncomp_size,
+            })
+            .collect()
     }
 
     /// Names of all entries recorded so far, in CDR order. Used by

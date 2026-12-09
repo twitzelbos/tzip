@@ -6,7 +6,7 @@
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches};
 
-use tzip::{aggregate, bench, cli, diff, find, grep, hash, jq, mount, pipeline, query, reader, serve, tail, update, update_http, update_s3};
+use tzip::{aggregate, bench, cli, diff, find, grep, hash, jq, mount, pipeline, query, reader, serve, tail, update, update_http, update_s3, verify};
 
 fn main() -> Result<()> {
     // Restore Unix's default SIGPIPE behaviour: when stdout
@@ -76,6 +76,12 @@ fn main() -> Result<()> {
         cli::Cmd::Aggregate(args) => aggregate::run(args.into_options()?),
         cli::Cmd::Query(args) => query::run(args.into_options()?),
         cli::Cmd::Jq(args) => jq::run(args.into_options()?),
+        cli::Cmd::Verify(args) => {
+            // 0 = OK, 1 = disagreement — surface via exit status
+            // so `if tzip verify ...; then ...` scripts work.
+            let code = verify::run(args.into_options()?)?;
+            std::process::exit(code);
+        }
     }
 }
 

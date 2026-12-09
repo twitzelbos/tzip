@@ -936,13 +936,16 @@ pub fn run(opts: Options) -> Result<()> {
         crate::sentinel::emit(&mut zw, &opts, &name, payload)?;
     }
 
-    // `.tzip/manifest.v1` — unified record of which index
-    // components this archive carries. Emitted last so every
-    // sentinel it enumerates is already written. Readers that
-    // know about it use it as a fast capability check; readers
-    // that don't fall back to CDR-walk discovery. Only written
-    // when at least one index component is on — plain archives
-    // don't carry a manifest.
+    // `.tzip/manifest.v1` + `.tzip/manifest.v2.json` — unified
+    // record of which index components this archive carries.
+    //
+    // v1 keeps the key=value capability counts for old readers. v2
+    // (#188) carries per-segment records with CDR index + LFH
+    // offset + comp/uncomp size + generation. Both are emitted
+    // when the archive has any index components — plain archives
+    // don't carry either. Both come last so every sentinel they
+    // enumerate is already on disk and `last_entry_location()`
+    // sees the real offsets.
     {
         let mut b = crate::manifest::Manifest::builder();
         if opts.index_names && !indexed_names.is_empty() {
@@ -957,6 +960,14 @@ pub fn run(opts: Options) -> Result<()> {
         for field in facet_field_names.iter() {
             b = b.with_facet(field.clone(), 1);
         }
+        // Harvest per-segment records by walking the just-written
+        // CDR. Each entry that classifies as a sentinel becomes a
+        // SegmentRecord; everything else is skipped. generation = 0
+        // on `tzip create`.
+        let records = harvest_segment_records(&zw, 0);
+        for rec in records {
+            b = b.record_segment(rec);
+        }
         let manifest = b.build();
         if !manifest.is_empty() {
             crate::sentinel::emit(
@@ -965,6 +976,15 @@ pub fn run(opts: Options) -> Result<()> {
                 crate::manifest::MANIFEST_ENTRY_NAME,
                 manifest.encode(),
             )?;
+            if !manifest.segments().is_empty() {
+                let v2_payload = manifest.encode_v2()?;
+                crate::sentinel::emit(
+                    &mut zw,
+                    &opts,
+                    crate::manifest::MANIFEST_V2_ENTRY_NAME,
+                    v2_payload,
+                )?;
+            }
         }
     }
 
@@ -1007,6 +1027,37 @@ pub fn run(opts: Options) -> Result<()> {
     }
     profile(profile_on, "TOTAL", overall_start);
     Ok(())
+}
+
+/// Walk the writer's recorded entries and emit one `SegmentRecord`
+/// per tzip-owned sentinel. Non-sentinel entries (user data,
+/// previously-written manifest sentinels) are skipped. #188.
+fn harvest_segment_records<W: std::io::Write + std::io::Seek>(
+    zw: &crate::zipwriter::ZipWriter<W>,
+    generation: u64,
+) -> Vec<crate::manifest::SegmentRecord> {
+    let mut out = Vec::new();
+    for loc in zw.entry_locations() {
+        let Some(kind) = crate::manifest::Manifest::classify_sentinel_name(&loc.name) else {
+            continue;
+        };
+        // The manifest sentinels themselves aren't recorded in the
+        // v2 segment table — they'd be self-referential and the
+        // manifest hasn't been written yet at harvest time.
+        if matches!(kind, crate::manifest::SegmentKind::Manifest) {
+            continue;
+        }
+        out.push(crate::manifest::SegmentRecord {
+            name: loc.name,
+            kind,
+            cdr_index: loc.cdr_index,
+            lfh_offset: loc.lfh_offset,
+            comp_size: loc.comp_size,
+            uncomp_size: loc.uncomp_size,
+            generation,
+        });
+    }
+    out
 }
 
 /// Pick BufWriter capacity for the output based on filesystem info.

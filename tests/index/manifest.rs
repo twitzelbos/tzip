@@ -157,3 +157,194 @@ fn manifest_decodes_by_tzip_cat() {
         "names unexpectedly present: {text}"
     );
 }
+
+// ── #188 v2 manifest + `tzip verify` ──────────────────────────────────────
+
+fn tzip_raw(cwd: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(tzip_bin())
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .expect("run tzip")
+}
+
+/// `tzip create` emits a `.tzip/manifest.v2.json` sentinel alongside
+/// v1; its contents parse as JSON and list every non-manifest
+/// sentinel with real offsets.
+#[test]
+fn create_emits_v2_manifest_with_per_segment_records() {
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    make_json_corpus(&corpus);
+    run_tzip(
+        tmp.path(),
+        &[
+            "create",
+            "out.zip",
+            "corpus",
+            "-m",
+            "deflate",
+            "--index-terms",
+            "*.json",
+            "--facet",
+            ".status_code",
+            "-q",
+        ],
+    );
+
+    // v2 sentinel exists.
+    let listing = tzip_raw(tmp.path(), &["ls", "out.zip"]);
+    assert!(listing.status.success());
+    let names = String::from_utf8_lossy(&listing.stdout);
+    assert!(
+        names.contains(".tzip/manifest.v2.json"),
+        "v2 manifest sentinel missing: {names}"
+    );
+
+    // Payload is valid JSON with the expected shape.
+    let cat = tzip_raw(tmp.path(), &["cat", "out.zip", ".tzip/manifest.v2.json"]);
+    assert!(cat.status.success());
+    let text = String::from_utf8_lossy(&cat.stdout);
+    let v: serde_json::Value = serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("v2 manifest not valid JSON: {e}\n{text}"));
+    assert_eq!(v["schema"].as_u64(), Some(2));
+    assert_eq!(v["generation"].as_u64(), Some(0));
+    let segments = v["segments"].as_array().expect("segments is an array");
+    // Should include terms.v1 + facets.v1/status_code (no columnar, no names).
+    let names: Vec<&str> = segments
+        .iter()
+        .map(|s| s["name"].as_str().unwrap_or(""))
+        .collect();
+    assert!(names.iter().any(|n| *n == ".tzip/terms.v1"),
+        "terms segment missing from v2: {names:?}");
+    assert!(
+        names.iter().any(|n| *n == ".tzip/facets.v1/status_code"),
+        "facet segment missing from v2: {names:?}"
+    );
+    for seg in segments {
+        // Every segment must carry a non-zero LFH offset (it comes
+        // after the user-data entries) and sensible sizes.
+        let off = seg["lfh_offset"].as_u64().expect("lfh_offset int");
+        assert!(off > 0, "segment {} has zero lfh_offset", seg["name"]);
+        assert!(seg["comp_size"].as_u64().is_some());
+        assert!(seg["uncomp_size"].as_u64().is_some());
+    }
+}
+
+/// `tzip verify` on a freshly-created archive reports OK and exits 0.
+#[test]
+fn verify_ok_on_fresh_archive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    make_json_corpus(&corpus);
+    run_tzip(
+        tmp.path(),
+        &[
+            "create",
+            "out.zip",
+            "corpus",
+            "-m",
+            "deflate",
+            "--index-terms",
+            "*.json",
+            "-q",
+        ],
+    );
+    let out = tzip_raw(tmp.path(), &["verify", "out.zip"]);
+    assert!(
+        out.status.success(),
+        "fresh archive should verify OK: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("OK"), "expected OK line: {stdout}");
+}
+
+/// `tzip verify` on an archive without a v2 manifest (none of the
+/// indexing flags were passed) is a no-op that exits 0 with a
+/// short notice. v2 is advisory — archives that predate it or
+/// don't opt into any indexing must still verify.
+#[test]
+fn verify_noop_on_archive_without_v2_manifest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    make_json_corpus(&corpus);
+    run_tzip(
+        tmp.path(),
+        &["create", "out.zip", "corpus", "-m", "deflate", "-q"],
+    );
+    let out = tzip_raw(tmp.path(), &["verify", "out.zip"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("nothing to check"),
+        "expected no-v2 nothing-to-check notice: {stdout}"
+    );
+}
+
+/// Tamper the v2 manifest in-place so one claimed `lfh_offset`
+/// no longer matches the archive's CDR, then `tzip verify` must
+/// detect the drift and exit 1. Exercises the MOVED-sentinel path
+/// end-to-end.
+///
+/// We edit the manifest's body bytes directly inside the archive
+/// file: the v2 sentinel is stored uncompressed + unencrypted, so a
+/// same-length byte substitution preserves the archive's CDR
+/// offsets. Using `tzip u` instead would let tzip rebuild the
+/// archive and rewrite the sentinel to match, defeating the test.
+#[test]
+fn verify_detects_tampered_manifest_offset() {
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    make_json_corpus(&corpus);
+    run_tzip(
+        tmp.path(),
+        &[
+            "create",
+            "out.zip",
+            "corpus",
+            "-m",
+            "deflate",
+            "--index-terms",
+            "*.json",
+            "-q",
+        ],
+    );
+
+    // Pull the current manifest payload to learn one real lfh_offset.
+    let cat = tzip_raw(tmp.path(), &["cat", "out.zip", ".tzip/manifest.v2.json"]);
+    let body = String::from_utf8_lossy(&cat.stdout);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let real_off = v["segments"][0]["lfh_offset"].as_u64().unwrap();
+    let real_needle = format!("\"lfh_offset\": {}", real_off);
+    // Build a same-length replacement. Any number of the same width
+    // that's unlikely to match the archive's real layout works.
+    let fake_off = real_off.wrapping_add(10u64.pow(real_off.to_string().len() as u32 - 1));
+    let fake_str = format!("{:0>width$}", fake_off, width = real_off.to_string().len());
+    let fake_needle = format!("\"lfh_offset\": {}", fake_str);
+    assert_eq!(real_needle.len(), fake_needle.len());
+
+    let archive_path = tmp.path().join("out.zip");
+    let mut archive_bytes = fs::read(&archive_path).unwrap();
+    let idx = archive_bytes
+        .windows(real_needle.len())
+        .position(|w| w == real_needle.as_bytes())
+        .expect("real lfh_offset substring not found in archive bytes");
+    archive_bytes[idx..idx + fake_needle.len()]
+        .copy_from_slice(fake_needle.as_bytes());
+    fs::write(&archive_path, &archive_bytes).unwrap();
+
+    let out = tzip_raw(tmp.path(), &["verify", "out.zip"]);
+    assert!(
+        !out.status.success(),
+        "tampered manifest must verify as non-OK: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("MOVED"),
+        "expected MOVED finding in output: {stdout}"
+    );
+}

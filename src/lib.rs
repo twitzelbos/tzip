@@ -106,6 +106,8 @@ pub mod reader;
 pub mod report;
 #[path = "cmd/serve/mod.rs"]
 pub mod serve;
+#[path = "cmd/verify.rs"]
+pub mod verify;
 
 // ── Platform-gated modules (also live under `src/platform/`) ──────────────
 #[cfg(target_os = "macos")]

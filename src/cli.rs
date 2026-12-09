@@ -41,10 +41,9 @@ pub enum Cmd {
     #[command(alias = "a")]
     Create(CreateArgs),
 
-    /// Modify an existing ZIP: add / replace entries, delete entries via `--delete`.
-    /// Works against local archives and `s3://bucket/key.zip` targets; `s3://`
-    /// updates are atomic (CompleteMultipartUpload with `If-Match`) and avoid
-    /// staging the whole object locally.
+    /// Modify an existing ZIP: add / replace / `--delete` entries.
+    /// Works on local + `s3://`; S3 updates are atomic (CompleteMPU
+    /// + If-Match), no local staging.
     U(UpdateArgs),
 
     /// List entries in an archive.
@@ -66,77 +65,58 @@ pub enum Cmd {
     #[command(alias = "g")]
     Grep(GrepArgs),
 
-    /// Mount an archive as a read-only (or `--write`) filesystem.
-    /// Linux FUSE3 and macOS FSKit (15.4+) share the same CLI
-    /// surface and semantics — same flags, same cache, same
-    /// commit-on-unmount journal when `--write` is passed.
+    /// Mount an archive as a read-only (or `--write`) FS.
+    /// Linux FUSE3 and macOS FSKit (15.4+) share the same flags,
+    /// cache, and commit-on-unmount journal.
     Mount(MountArgs),
 
-    /// Serve one local archive over HTTP, read-only, with Range
-    /// support. The archive's raw bytes live at `/<name>.zip` (what
-    /// tzip's own `http://` reader consumes: `tzip ls/cat/x/mount`
-    /// work against it unchanged); single decompressed entries at
-    /// `/<name>.zip/<entry>`. No auth: put Tailscale / Caddy / nginx
-    /// in front for that.
+    /// Serve one local archive over HTTP read-only (Range-aware).
+    /// Raw bytes at `/<name>.zip`, decompressed entries at
+    /// `/<name>.zip/<entry>`. No auth — put Tailscale / Caddy / nginx
+    /// in front.
     Serve(ServeArgs),
 
-    /// List entries across one or more archives matching CDR-side
-    /// filters (name glob, size, mtime). Body-free — never fetches
-    /// entry contents, so it's essentially free on remote archives.
-    /// Same `-P` fan-out + S3 bucket globbing as `tzip grep`.
+    /// List entries matching CDR-side filters (name glob, size, mtime).
+    /// Body-free — free on remote archives. Same shard fan-out as grep.
     #[command(alias = "f")]
     Find(FindArgs),
 
-    /// Last N entries of one or more archives, by either the order
-    /// they were added (CDR position proxy) or their mtime. Body-
-    /// free, same shard fan-out as `find`.
+    /// Last N entries by CDR order or mtime. Body-free; shard fan-out.
     Tail(TailArgs),
 
     /// Benchmark tzip against system `7z` / `zip` / `unzip` on a
-    /// reproducible corpus. Measures create speed, extract speed, list
-    /// speed, output size, and compression ratio. External tools are
-    /// detected on PATH and skipped when missing.
+    /// reproducible corpus. External tools auto-detected / skipped.
     Bench(BenchArgs),
 
-    /// Body-free CDR comparison of two archives. Reports entries
-    /// added in b, removed from a, and changed (same name, different
-    /// crc32 or size). Works on local paths, http(s):// URLs, and
-    /// s3://bucket/key URLs. Exit status: 0 = identical, 1 = differ,
-    /// 2 = error.
+    /// Body-free CDR comparison. Reports added / removed / changed
+    /// entries. Local / http(s):// / s3:// URLs. Exit: 0 identical,
+    /// 1 differ, 2 error.
     #[command(alias = "d")]
     Diff(DiffArgs),
 
-    /// Hash entries in an archive. `--algo crc32` reads the CRC
-    /// straight out of the central directory — zero body I/O, free
-    /// for HTTP/S3. `--algo md5` or `--algo sha256` streams each
-    /// entry's body through a hasher (decompression + decrypt done
-    /// in parallel workers, same model as `tzip x`).
+    /// Hash entries. `--algo crc32` reads straight from CDR (zero body
+    /// I/O); `--algo md5|sha256` streams bodies through the hasher.
     #[command(alias = "h")]
     Hash(HashArgs),
 
-    /// Aggregate over a per-field facet index built by
-    /// `tzip create --facet '.field'`. Emits a sorted count-by-value
-    /// table in milliseconds, no body decode — the archive is the
-    /// database. `tzip aggregate --fields archive.zip` lists the
-    /// available facets.
+    /// Count-by-value over a facet index (`tzip create --facet ...`).
+    /// Body-free; `--fields` lists available facets.
     #[command(alias = "agg")]
     Aggregate(AggregateArgs),
 
-    /// Run a SQL query against an archive's columnar sidecar built
-    /// by `tzip create --write-columnar schema.json`. Dispatches to
-    /// the system `duckdb` CLI with the Parquet entry registered as
-    /// a view named `tzip`. Handles everything Elastic's aggregation
-    /// DSL does (grouping, histograms via date_trunc, percentiles,
-    /// joins) and more. Requires `duckdb` on PATH (brew/apt install).
+    /// SQL over an archive's columnar sidecar via system `duckdb`
+    /// (Parquet registered as view `tzip`). Grouping, date_trunc,
+    /// percentiles, joins. Needs `duckdb` on PATH.
     Query(QueryArgs),
 
-    /// Stream JSON entries through a jq filter. For every entry in
-    /// every passed archive matching `--include` (default `*.json`
-    /// + `*.jsonl`), decompresses the body, parses it as JSON,
-    /// applies the filter, and emits each output value on its own
-    /// line. Same `-r/--raw-output` semantic as real jq. Supports
-    /// shard fan-out (local paths, http(s)://, s3://bucket/*.zip).
+    /// Stream JSON entries through a jq filter. Applies to every
+    /// entry matching `--include` (default `*.json` + `*.jsonl`).
+    /// `-r/--raw-output` mirrors real jq; shard fan-out supported.
     Jq(JqArgs),
+
+    /// Check an archive's v2 manifest against the real CDR state.
+    /// Non-zero exit on any disagreement. See #188.
+    Verify(VerifyArgs),
 }
 
 // ── Create ─────────────────────────────────────────────────────────────────
@@ -528,33 +508,13 @@ pub struct ServeArgs {
     #[arg(short = 'v', long)]
     pub verbose: bool,
 
-    /// HTTP wire protocol the server speaks. Repeatable — operators
-    /// can stack adapters against the same archive.
-    ///
-    /// REQUIRED: `tzip serve` refuses to start without at least one
-    /// `--serve-protocol`. Each protocol gates BOTH the read and
-    /// write verbs it defines.
-    ///
-    /// Current protocols:
-    ///
-    ///   * `tzip-v1` — raw archive bytes + `/<archive>/<entry>`
-    ///     decompressed-entry endpoint. RO. What tzip's own HTTP
-    ///     readers consume.
-    ///   * `s3-subset` — S3 REST subset: PutObject + full MPU
-    ///     with If-Match CAS. No per-entry endpoint.
-    ///   * `tzip-mpu-v1` — tzip-native entry verbs under
-    ///     `/<archive>/_entries/<name>` (POST add, DELETE remove)
-    ///     plus a resumable chunked-upload endpoint under
-    ///     `/<archive>/_resumable/…`. Server handles CDR work.
-    ///   * `webdav-v1` — WebDAV (DAV: 1, 2). Finder / davfs2 /
-    ///     Cyberduck can mount a tzip archive end-to-end.
-    ///
-    /// See README `## Serving an archive over HTTP` for the full
-    /// matrix including the stacking + `--read-only` story.
-    ///
-    /// For today's #159 read-only behaviour pass
-    /// `--serve-protocol tzip-v1`. To stack them,
-    /// `--serve-protocol tzip-v1 --serve-protocol s3-subset`.
+    /// Wire protocol(s) the server speaks. REQUIRED, repeatable;
+    /// each gates its own read+write verbs. Protocols: `tzip-v1`
+    /// (raw bytes + decompressed-entry RO), `s3-subset` (PutObject
+    /// + MPU + If-Match CAS), `tzip-mpu-v1` (native entry verbs +
+    /// resumable chunked upload), `webdav-v1` (DAV 1, 2).
+    /// Stack: `--serve-protocol tzip-v1 --serve-protocol s3-subset`.
+    /// See README `## Serving an archive over HTTP`.
     #[arg(long, value_name = "NAME")]
     pub serve_protocol: Vec<String>,
 
@@ -1992,4 +1952,33 @@ pub(crate) fn cache_spec_from_flags_with_ram(
         max_bytes: size_mb.saturating_mul(1024 * 1024),
         ram_max_bytes,
     })
+}
+
+// ── Verify (#188 manifest-v2 check) ───────────────────────────────────────
+
+#[derive(Args, Debug)]
+pub struct VerifyArgs {
+    pub archive: PathBuf,
+    #[arg(short = 'p', long)]
+    pub password: Option<String>,
+    #[arg(long, conflicts_with = "password")]
+    pub password_file: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+pub struct VerifyOptions {
+    pub archive: PathBuf,
+    pub password: Option<String>,
+}
+
+impl VerifyArgs {
+    pub fn into_options(self) -> Result<VerifyOptions> {
+        Ok(VerifyOptions {
+            archive: self.archive,
+            password: resolve_password(
+                self.password.as_deref(),
+                self.password_file.as_deref(),
+            )?,
+        })
+    }
 }

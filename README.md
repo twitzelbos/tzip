@@ -1168,6 +1168,38 @@ fi
 
 ---
 
+## Checking an archive (`tzip verify`)
+
+`tzip verify ARCHIVE` cross-checks the archive's **v2 index
+manifest** (`.tzip/manifest.v2.json`) against the real central
+directory. The v2 manifest records every tzip-owned sidecar
+(names, terms, facets, columnar) with its CDR index, LFH byte
+offset, and compressed/uncompressed size, plus a monotonic
+archive generation counter. `verify` reports:
+
+- **MISSING**: the manifest claims a segment the archive doesn't
+  contain (stale manifest from an in-place edit that didn't
+  refresh it).
+- **EXTRA**: the archive has a `.tzip/*` sentinel the manifest
+  doesn't mention (manifest predates the segment).
+- **MOVED**: both carry the segment, but offsets or sizes
+  disagree (segment was rewritten; manifest wasn't).
+
+Exit status: 0 OK, 1 any disagreement, 2 error. Archives built
+before the v2 manifest existed verify as a no-op (0 OK) — the
+command is additive, not a hard gate. See #188.
+
+```
+$ tzip verify out.zip
+tzip verify: OK — 3 segment(s) accounted for, generation 0.
+```
+
+This is phase 1 of the unified manifest work. Content hashes,
+`--strict` validity classification, and per-reader manifest
+consultation are tracked as follow-ups (#188 subthread).
+
+---
+
 ## Mounting archives as a filesystem (`tzip mount`)
 
 `tzip mount <archive> <mountpoint>` serves any ZIP as a read-only

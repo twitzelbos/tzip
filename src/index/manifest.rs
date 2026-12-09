@@ -50,15 +50,119 @@
 //!   reader to miss an index component.
 
 use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Reserved sentinel entry name. Stable across versions.
+/// v1 sentinel entry name. Stable across versions.
 pub const MANIFEST_ENTRY_NAME: &str = ".tzip/manifest.v1";
 
-/// Schema version this writer emits. Readers that see a higher
-/// schema should still parse the keys they recognise and fall
-/// back on anything they don't.
+/// v2 sentinel entry name. JSON-encoded, carries the per-segment
+/// records v1's counts-only schema can't express. Writers emit
+/// both v1 and v2 so older readers still parse the capability
+/// bits; newer readers consulting v2 get offset / length /
+/// cdr-index / generation for every sentinel.
+pub const MANIFEST_V2_ENTRY_NAME: &str = ".tzip/manifest.v2.json";
+
+/// Schema version this writer emits (v1 wire format). Readers that
+/// see a higher schema should still parse the keys they recognise
+/// and fall back on anything they don't.
 pub const SCHEMA_VERSION: u32 = 1;
+
+/// Schema version for the v2 JSON sentinel.
+pub const SCHEMA_V2_VERSION: u32 = 2;
+
+/// Kind of a tzip-owned sidecar, keyed so a reader can dispatch
+/// without re-parsing the entry name. Keep variants string-identical
+/// to the existing sidecar-name prefixes so manifest consumers can
+/// also match by (kind, extracted leaf).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SegmentKind {
+    /// `.tzip/names.v1[.segN]`.
+    Names,
+    /// `.tzip/terms.v1[.segN]`.
+    Terms,
+    /// `.tzip/columnar.v1.parquet[.segN]`.
+    Columnar,
+    /// `.tzip/facets.v1/<leaf>[.segN]`.
+    Facet { field: String },
+    /// The manifest sentinel(s) themselves. Recorded so a reader
+    /// can walk the manifest to find the manifest (sic), and so
+    /// `tzip verify` can distinguish "the manifest is in its own
+    /// claim table" from "the manifest claims a segment that
+    /// isn't in the CDR."
+    Manifest,
+}
+
+/// Shape the verify path builds from the archive's actual CDR to
+/// hand to `Manifest::verify_against`. Carries exactly the four
+/// bytes-level fields the manifest claims so `verify_against` can
+/// do its comparison without knowing anything about the archive's
+/// reader abstraction.
+pub struct ManifestActualSegment {
+    pub name: String,
+    pub cdr_index: u32,
+    pub lfh_offset: u64,
+    pub comp_size: u64,
+    pub uncomp_size: u64,
+}
+
+/// One disagreement between the manifest and the archive, returned
+/// by `Manifest::verify_against`. The verify subcommand turns these
+/// into human-readable lines and an exit code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestFinding {
+    Missing {
+        name: String,
+    },
+    Extra {
+        name: String,
+    },
+    Moved {
+        name: String,
+        claimed_cdr_index: u32,
+        actual_cdr_index: u32,
+        claimed_lfh_offset: u64,
+        actual_lfh_offset: u64,
+        claimed_comp_size: u64,
+        actual_comp_size: u64,
+        claimed_uncomp_size: u64,
+        actual_uncomp_size: u64,
+    },
+}
+
+/// Per-segment record carried in the v2 manifest. One entry per
+/// `.tzip/*` sentinel in the archive. Captures enough metadata that
+/// a reader can (a) do a single Range-GET for this segment's body
+/// without first fetching the CDR, (b) detect when a segment claim
+/// contradicts the archive, (c) distinguish fresh vs stale segments
+/// via the `generation` counter.
+///
+/// Phase-1 fields: name, kind, cdr_index, lfh_offset, comp_size,
+/// uncomp_size, generation. Later phases will add content hashes
+/// and validity flags (see #188 comment history).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentRecord {
+    /// Full entry name as it appears in the CDR, e.g.
+    /// `.tzip/terms.v1.seg3`.
+    pub name: String,
+    #[serde(flatten)]
+    pub kind: SegmentKind,
+    /// 0-based position in the CDR when the segment was written.
+    pub cdr_index: u32,
+    /// Byte offset of the LFH inside the archive. A reader can
+    /// `Range: bytes=lfh_offset-(lfh_offset+comp_size+LFH_MAX)`
+    /// to fetch the segment body without touching the CDR.
+    pub lfh_offset: u64,
+    /// Compressed (on-wire) body size.
+    pub comp_size: u64,
+    /// Uncompressed body size.
+    pub uncomp_size: u64,
+    /// Monotonic archive generation when this segment was emitted.
+    /// 0 on `tzip create`; `tzip u` reads the parent manifest,
+    /// adds 1, writes the new segments at the bumped generation.
+    pub generation: u64,
+}
 
 /// Private struct fields keep deslop-please's `field-leak` lint
 /// happy — only this module can set them. Writers build the
@@ -80,6 +184,13 @@ pub struct Manifest {
     /// byte-identical builds possible when the rest of the
     /// archive is deterministic too.
     pub(crate) facets: BTreeMap<String, u32>,
+    /// v2: per-segment records. Empty when the manifest came from
+    /// a v1-only archive (then the counts above are the only
+    /// available signal).
+    pub(crate) segments: Vec<SegmentRecord>,
+    /// Monotonic archive generation — bumped by each `tzip u`
+    /// commit. `0` on a freshly `tzip create`-d archive.
+    pub(crate) generation: u64,
 }
 
 /// Fluent builder. Used by `tzip create` to assemble a manifest
@@ -105,6 +216,18 @@ impl ManifestBuilder {
     }
     pub fn with_facet(mut self, field: impl Into<String>, segments: u32) -> Self {
         self.inner.facets.insert(field.into(), segments);
+        self
+    }
+    /// Append a per-segment record (v2). Writers call this once per
+    /// sentinel emission. The counts-based `with_*_segments` helpers
+    /// stay for v1 writers; new emit sites should prefer this.
+    pub fn record_segment(mut self, rec: SegmentRecord) -> Self {
+        self.inner.segments.push(rec);
+        self
+    }
+    /// Set the archive generation counter (v2). Default 0.
+    pub fn with_generation(mut self, g: u64) -> Self {
+        self.inner.generation = g;
         self
     }
     pub fn build(self) -> Manifest {
@@ -152,6 +275,178 @@ impl Manifest {
 
     pub fn facet_fields(&self) -> impl Iterator<Item = &str> {
         self.facets.keys().map(|s| s.as_str())
+    }
+
+    /// Does the manifest carry any v2 per-segment records?
+    pub fn has_segments(&self) -> bool {
+        !self.segments.is_empty()
+    }
+
+    /// Monotonic archive generation.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Cross-check this manifest against the archive's actual CDR
+    /// entries, producing one `ManifestFinding` per disagreement.
+    /// Zero findings = manifest and CDR agree on every segment.
+    ///
+    /// `actuals` is the shape the verify command assembles from the
+    /// archive: `(name, cdr_index, lfh_offset, comp_size, uncomp_size)`
+    /// for every `.tzip/*` sentinel in the archive, EXCLUDING the
+    /// manifest sentinels themselves (which are deliberately absent
+    /// from the v2 segments list).
+    pub fn verify_against(
+        &self,
+        actuals: &[ManifestActualSegment],
+    ) -> Vec<ManifestFinding> {
+        let mut out = Vec::new();
+
+        // Index actuals by name once so the lookup loops are linear.
+        let actual_by_name: std::collections::BTreeMap<&str, &ManifestActualSegment> =
+            actuals.iter().map(|a| (a.name.as_str(), a)).collect();
+
+        // Index claimed segments too, skipping the self-referential
+        // `Manifest` entries.
+        let claimed: std::collections::BTreeMap<&str, &SegmentRecord> = self
+            .segments
+            .iter()
+            .filter(|s| !matches!(s.kind, SegmentKind::Manifest))
+            .map(|s| (s.name.as_str(), s))
+            .collect();
+
+        for name in claimed.keys() {
+            if !actual_by_name.contains_key(name) {
+                out.push(ManifestFinding::Missing { name: (*name).to_string() });
+            }
+        }
+        for name in actual_by_name.keys() {
+            if !claimed.contains_key(name) {
+                out.push(ManifestFinding::Extra { name: (*name).to_string() });
+            }
+        }
+        for name in claimed.keys().filter(|n| actual_by_name.contains_key(*n)) {
+            let c = claimed[name];
+            let a = actual_by_name[name];
+            if c.cdr_index != a.cdr_index
+                || c.lfh_offset != a.lfh_offset
+                || c.comp_size != a.comp_size
+                || c.uncomp_size != a.uncomp_size
+            {
+                out.push(ManifestFinding::Moved {
+                    name: (*name).to_string(),
+                    claimed_cdr_index: c.cdr_index,
+                    actual_cdr_index: a.cdr_index,
+                    claimed_lfh_offset: c.lfh_offset,
+                    actual_lfh_offset: a.lfh_offset,
+                    claimed_comp_size: c.comp_size,
+                    actual_comp_size: a.comp_size,
+                    claimed_uncomp_size: c.uncomp_size,
+                    actual_uncomp_size: a.uncomp_size,
+                });
+            }
+        }
+        out
+    }
+
+    /// Count of non-manifest segments claimed by this manifest.
+    /// Used by `tzip verify`'s "N segments accounted for" summary.
+    pub fn non_manifest_segment_count(&self) -> usize {
+        self.segments
+            .iter()
+            .filter(|s| !matches!(s.kind, SegmentKind::Manifest))
+            .count()
+    }
+
+    /// Classify a sentinel entry name into a `SegmentKind`. Returns
+    /// `None` for anything that isn't a tzip-owned sidecar. Shared
+    /// by the create pipeline and the update path so both agree on
+    /// how a name maps to a kind.
+    pub fn classify_sentinel_name(name: &str) -> Option<SegmentKind> {
+        // Strip a trailing `.segN` so the classifier only has to
+        // reason about the base name.
+        let base = match name.rsplit_once(".seg") {
+            Some((pre, n)) if n.chars().all(|c| c.is_ascii_digit()) => pre,
+            _ => name,
+        };
+        if base == MANIFEST_ENTRY_NAME || base == MANIFEST_V2_ENTRY_NAME {
+            return Some(SegmentKind::Manifest);
+        }
+        if base == crate::nameidx::INDEX_ENTRY_NAME {
+            return Some(SegmentKind::Names);
+        }
+        if base == crate::termidx::INDEX_ENTRY_NAME {
+            return Some(SegmentKind::Terms);
+        }
+        if base == crate::columnar::INDEX_ENTRY_NAME {
+            return Some(SegmentKind::Columnar);
+        }
+        // `.tzip/facets.v1/<field>` — split the facet field name out
+        // and carry it in the SegmentKind.
+        let facet_prefix = ".tzip/facets.v1/";
+        if let Some(field) = base.strip_prefix(facet_prefix) {
+            if !field.is_empty() {
+                return Some(SegmentKind::Facet { field: field.to_string() });
+            }
+        }
+        None
+    }
+
+    /// Encode as the v2 JSON wire form (`.tzip/manifest.v2.json`).
+    /// Returned bytes are suitable for a sentinel entry body;
+    /// readers use `decode_v2`.
+    pub fn encode_v2(&self) -> Result<Vec<u8>> {
+        #[derive(Serialize)]
+        struct V2<'a> {
+            schema: u32,
+            generation: u64,
+            segments: &'a [SegmentRecord],
+        }
+        let v2 = V2 {
+            schema: SCHEMA_V2_VERSION,
+            generation: self.generation,
+            segments: &self.segments,
+        };
+        serde_json::to_vec_pretty(&v2).context("encode v2 manifest JSON")
+    }
+
+    /// Parse the v2 JSON wire form. The returned `Manifest` carries
+    /// the per-segment records and generation; counts are derived
+    /// from the segments by walking `kind`, so `has_names()` etc.
+    /// remain usable.
+    pub fn decode_v2(bytes: &[u8]) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct V2 {
+            schema: u32,
+            #[serde(default)]
+            generation: u64,
+            #[serde(default)]
+            segments: Vec<SegmentRecord>,
+        }
+        let v2: V2 = serde_json::from_slice(bytes).context("decode v2 manifest JSON")?;
+        if v2.schema < SCHEMA_V2_VERSION {
+            bail!(
+                "v2 manifest declares schema {} < {}",
+                v2.schema, SCHEMA_V2_VERSION
+            );
+        }
+        let mut m = Manifest::new();
+        m.generation = v2.generation;
+        // Derive capability counts from segment kinds so the v1
+        // predicates keep working against v2-only archives.
+        for s in &v2.segments {
+            match &s.kind {
+                SegmentKind::Names => m.names_segments += 1,
+                SegmentKind::Terms => m.terms_segments += 1,
+                SegmentKind::Columnar => m.columnar_segments += 1,
+                SegmentKind::Facet { field } => {
+                    *m.facets.entry(field.clone()).or_insert(0) += 1;
+                }
+                SegmentKind::Manifest => {} // not counted
+            }
+        }
+        m.segments = v2.segments;
+        Ok(m)
     }
 
     /// Serialise to the canonical text form. Deterministic given
@@ -300,5 +595,111 @@ terms = 2
         assert!(m2.has_columnar());
         assert!(!m2.is_empty());
         assert_eq!(m2.facet_fields().collect::<Vec<_>>(), vec!["x"]);
+    }
+
+    // ── #188 v2 manifest ─────────────────────────────────────────────────
+
+    fn sample_segments() -> Vec<SegmentRecord> {
+        vec![
+            SegmentRecord {
+                name: ".tzip/terms.v1".into(),
+                kind: SegmentKind::Terms,
+                cdr_index: 10,
+                lfh_offset: 5000,
+                comp_size: 1024,
+                uncomp_size: 2048,
+                generation: 3,
+            },
+            SegmentRecord {
+                name: ".tzip/facets.v1/status_code".into(),
+                kind: SegmentKind::Facet { field: "status_code".into() },
+                cdr_index: 11,
+                lfh_offset: 6200,
+                comp_size: 300,
+                uncomp_size: 300,
+                generation: 3,
+            },
+            SegmentRecord {
+                name: ".tzip/names.v1".into(),
+                kind: SegmentKind::Names,
+                cdr_index: 12,
+                lfh_offset: 6600,
+                comp_size: 400,
+                uncomp_size: 400,
+                generation: 3,
+            },
+        ]
+    }
+
+    #[test]
+    fn v2_encode_decode_round_trip() {
+        let mut m = Manifest::new();
+        m.generation = 3;
+        m.segments = sample_segments();
+
+        let bytes = m.encode_v2().unwrap();
+        let back = Manifest::decode_v2(&bytes).unwrap();
+
+        assert_eq!(back.generation(), 3);
+        assert_eq!(back.segments.as_slice(), sample_segments().as_slice());
+    }
+
+    #[test]
+    fn v2_decode_derives_capability_counts_from_segment_kinds() {
+        let mut m = Manifest::new();
+        m.segments = sample_segments();
+        let bytes = m.encode_v2().unwrap();
+        let back = Manifest::decode_v2(&bytes).unwrap();
+
+        assert!(back.has_names());
+        assert!(back.has_terms());
+        assert!(!back.has_columnar()); // no columnar segment in the sample
+        assert_eq!(back.facet_fields().collect::<Vec<_>>(), vec!["status_code"]);
+    }
+
+    #[test]
+    fn v2_decode_rejects_old_schema_version() {
+        let bad = br#"{"schema": 1, "generation": 0, "segments": []}"#;
+        assert!(Manifest::decode_v2(bad).is_err());
+    }
+
+    #[test]
+    fn v2_decode_rejects_malformed_json() {
+        let bad = b"not even json";
+        assert!(Manifest::decode_v2(bad).is_err());
+    }
+
+    #[test]
+    fn v2_encode_produces_stable_shape() {
+        let mut m = Manifest::new();
+        m.generation = 7;
+        m.segments = vec![sample_segments()[0].clone()];
+        let s = String::from_utf8(m.encode_v2().unwrap()).unwrap();
+        // Discriminator is flattened into the segment object; the
+        // outer field is `kind`.
+        assert!(s.contains("\"schema\": 2"), "schema not v2: {s}");
+        assert!(s.contains("\"generation\": 7"));
+        assert!(s.contains("\"kind\": \"terms\""),
+            "terms discriminator missing: {s}");
+    }
+
+    #[test]
+    fn v2_facet_record_round_trips_field_name() {
+        let mut m = Manifest::new();
+        m.segments = vec![SegmentRecord {
+            name: ".tzip/facets.v1/user".into(),
+            kind: SegmentKind::Facet { field: "user".into() },
+            cdr_index: 0,
+            lfh_offset: 1,
+            comp_size: 2,
+            uncomp_size: 3,
+            generation: 0,
+        }];
+        let bytes = m.encode_v2().unwrap();
+        let back = Manifest::decode_v2(&bytes).unwrap();
+        match &back.segments[0].kind {
+            SegmentKind::Facet { field } => assert_eq!(field, "user"),
+            other => panic!("unexpected kind: {other:?}"),
+        }
     }
 }

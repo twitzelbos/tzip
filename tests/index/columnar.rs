@@ -441,3 +441,186 @@ fn query_supports_date_bucketing() {
         text
     );
 }
+
+// ── #194 columnar write-side strict mode ───────────────────────────────────
+
+fn tzip_raw(cwd: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(tzip_bin())
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .expect("run tzip")
+}
+
+/// Mixed corpus: 3 valid JSON entries + 1 corrupt. The corrupt
+/// body contributes a null row rather than crashing the build —
+/// but `ColumnarBuilder::parse_errors` counts it, so the create
+/// run can surface the fact that the resulting Parquet undercounts
+/// a `COUNT(n)` query that filters nulls.
+fn make_mixed_valid_and_corrupt_json(root: &Path) {
+    fs::create_dir_all(root.join("logs")).unwrap();
+    fs::write(
+        root.join("logs/ok1.json"),
+        br#"{"n":1,"user":"alice"}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("logs/ok2.json"),
+        br#"{"n":2,"user":"bob"}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("logs/ok3.json"),
+        br#"{"n":3,"user":"carol"}
+"#,
+    )
+    .unwrap();
+    // Trailing truncated record — serde_json's stream parser bails
+    // mid-stream and `add_body` increments `parse_errors`.
+    fs::write(root.join("logs/bad.json"), b"{\"n\":4,\"user\":\"dan\"\n").unwrap();
+}
+
+fn write_n_user_schema(root: &Path) -> PathBuf {
+    let schema = root.join("schema.json");
+    fs::write(
+        &schema,
+        br#"{ "fields": [
+            { "name": "n", "type": "int64", "path": ".n" },
+            { "name": "user", "type": "string", "path": ".user" }
+        ] }"#,
+    )
+    .unwrap();
+    schema
+}
+
+/// Default (tolerant): the create runs to completion, the Parquet
+/// sidecar IS written, and stderr carries the parse-error summary
+/// so the operator sees that the resulting columnar undercounts.
+#[test]
+fn create_write_columnar_default_reports_parse_errors_on_stderr() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_mixed_valid_and_corrupt_json(tmp.path());
+    let schema = write_n_user_schema(tmp.path());
+
+    let out = tzip_raw(
+        tmp.path(),
+        &[
+            "create",
+            "out.zip",
+            "logs",
+            "-m",
+            "store",
+            "--index-terms",
+            "*.json",
+            "--write-columnar",
+            "--columnar-schema",
+            schema.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "default create should exit 0, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("JSON parse error"),
+        "expected parse-error summary on stderr; got: {stderr}"
+    );
+    assert!(
+        stderr.contains("--strict-columnar"),
+        "default summary should point to --strict-columnar: {stderr}"
+    );
+    // The sidecar must still be written.
+    let listing = run(tmp.path(), &["ls", "out.zip"]);
+    let names = String::from_utf8_lossy(&listing.stdout);
+    assert!(
+        names.contains(".tzip/columnar.v1.parquet"),
+        "columnar sidecar should still be emitted on tolerant run: {names}"
+    );
+}
+
+/// --strict-columnar: the same run exits non-zero and names the
+/// parse-error count. The compliance / analytical path gets the
+/// actionable failure.
+#[test]
+fn create_write_columnar_strict_fails_on_parse_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_mixed_valid_and_corrupt_json(tmp.path());
+    let schema = write_n_user_schema(tmp.path());
+
+    let out = tzip_raw(
+        tmp.path(),
+        &[
+            "create",
+            "out.zip",
+            "logs",
+            "-m",
+            "store",
+            "--index-terms",
+            "*.json",
+            "--write-columnar",
+            "--columnar-schema",
+            schema.to_str().unwrap(),
+            "--strict-columnar",
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "strict create must exit non-zero on parse error"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // Must be our strict-mode bail, not a clap "unknown flag"
+    // rejection — we assert on the prose the pipeline emits so
+    // a future `--strict-columnar` typo regression wouldn't give
+    // a false pass via clap rejecting the typo'd name.
+    assert!(
+        stderr.contains("JSON parse error"),
+        "strict error should include our parse-error prose, not a clap error: {stderr}"
+    );
+    assert!(
+        stderr.contains("--strict-columnar"),
+        "strict error should name --strict-columnar: {stderr}"
+    );
+}
+
+/// Happy path: a corpus with no bad JSON produces no parse-error
+/// summary. Belt-and-suspenders that the new code adds no stderr
+/// noise when everything is fine.
+#[test]
+fn create_write_columnar_clean_corpus_prints_no_parse_error_summary() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(tmp.path().join("logs")).unwrap();
+    for i in 0..5 {
+        fs::write(
+            tmp.path().join(format!("logs/ok_{}.json", i)),
+            format!("{{\"n\":{},\"user\":\"u{}\"}}\n", i, i).as_bytes(),
+        )
+        .unwrap();
+    }
+    let schema = write_n_user_schema(tmp.path());
+
+    let out = tzip_raw(
+        tmp.path(),
+        &[
+            "create",
+            "out.zip",
+            "logs",
+            "-m",
+            "store",
+            "--index-terms",
+            "*.json",
+            "--write-columnar",
+            "--columnar-schema",
+            schema.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("JSON parse error"),
+        "clean corpus should not emit parse-error summary: {stderr}"
+    );
+}

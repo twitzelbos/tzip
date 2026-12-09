@@ -1285,6 +1285,7 @@ impl VirtualFs {
             index_terms: Vec::new(),
             facet: Vec::new(),
             write_columnar: None,
+            strict_columnar: false,
         })
     }
 }

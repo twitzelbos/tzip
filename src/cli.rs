@@ -274,25 +274,21 @@ pub struct CreateArgs {
     #[arg(long, value_name = "PATH")]
     pub facet: Vec<String>,
 
-    /// Build a Parquet columnar sidecar over JSON entries whose name
-    /// matches `--index-terms`. Stored as `.tzip/columnar.v1.parquet`
-    /// inside the archive. Enables deep SQL aggregations via
-    /// `tzip query --sql "..." archive.zip`, which dispatches to the
-    /// system `duckdb` CLI.
-    ///
-    /// Without `--columnar-schema`, tzip auto-infers the schema from
-    /// the first 128 JSON entries matching `--index-terms` (Phase
-    /// 5c). To hand-author the schema, see `src/index/columnar.rs`
-    /// for the format and pass `--columnar-schema SCHEMA.json`.
+    /// Build `.tzip/columnar.v1.parquet` over JSON entries matching
+    /// `--index-terms`. Schema auto-inferred unless `--columnar-schema`
+    /// is passed. `tzip query --sql` reads it via DuckDB.
     #[arg(long)]
     pub write_columnar: bool,
 
-    /// Optional explicit columnar schema for `--write-columnar`.
-    /// When omitted, the schema is auto-inferred from the first
-    /// 128 JSON entries matching `--index-terms`. Only meaningful
-    /// with `--write-columnar`.
+    /// Explicit columnar schema; omit to auto-infer from the first
+    /// 128 matching JSON entries.
     #[arg(long, value_name = "SCHEMA.json", requires = "write_columnar")]
     pub columnar_schema: Option<PathBuf>,
+
+    /// Exit non-zero on any JSON parse error in columnar indexing.
+    /// Default: one-line summary to stderr. See #194.
+    #[arg(long, requires = "write_columnar")]
+    pub strict_columnar: bool,
 }
 
 // ── Update ─────────────────────────────────────────────────────────────────
@@ -409,22 +405,20 @@ pub struct UpdateArgs {
     #[arg(long, value_name = "PATH")]
     pub facet: Vec<String>,
 
-    /// Append a columnar Parquet segment (Phase 5b). Append-mode
-    /// emits `.tzip/columnar.v1.parquet.segN` from the added
-    /// entries' JSON bodies; `tzip query` reads base + every
-    /// segment via DuckDB's `read_parquet([..])` UNION. Schema is
-    /// auto-loaded from the existing base sidecar's Parquet
-    /// metadata — `tzip create --write-columnar schema.json` must
-    /// have been run at least once. To use a different schema on
-    /// the segment, pass `--columnar-schema PATH`.
+    /// Append a `.tzip/columnar.v1.parquet.segN` segment from added
+    /// entries' JSON bodies; `tzip query` unions base + every segment
+    /// via DuckDB. Schema auto-loaded from the base sidecar (must be
+    /// built once with `tzip create --write-columnar`).
     #[arg(long)]
     pub write_columnar: bool,
 
-    /// Optional schema override for `--write-columnar` on append.
-    /// Only meaningful with `--write-columnar`; if omitted, the
-    /// schema is auto-loaded from the base sidecar.
+    /// Schema override for `--write-columnar`; omit to load from base.
     #[arg(long, value_name = "SCHEMA.json", requires = "write_columnar")]
     pub columnar_schema: Option<PathBuf>,
+
+    /// Exit non-zero on any JSON parse error in columnar indexing. See #194.
+    #[arg(long, requires = "write_columnar")]
+    pub strict_columnar: bool,
 }
 
 // ── Reader (ls / cat / x) ──────────────────────────────────────────────────
@@ -1214,6 +1208,7 @@ impl CreateArgs {
             } else {
                 None
             },
+            strict_columnar: self.strict_columnar,
         })
     }
 }
@@ -1308,6 +1303,7 @@ impl UpdateArgs {
             } else {
                 None
             },
+            strict_columnar: self.strict_columnar,
         })
     }
 }

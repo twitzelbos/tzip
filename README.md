@@ -1009,6 +1009,21 @@ per line, `--cache-dir DIR` / `--cache-size-mb` / `--cache-ram-mb` for
 client-side index caching (mirrors `tzip query`), `-p / --password` so
 encrypted facet sentinels still decrypt against AES archives.
 
+### Incomplete-result reporting
+
+If some shards in the fan-out don't carry the requested facet,
+`tzip aggregate` runs to completion over the shards that do. By
+default that emits a one-line `incomplete — N of M shards skipped
+(first: <path> — <reason>)` summary to stderr so the operator
+sees the fact that the result is partial. In `--json` mode the
+same information arrives as a trailing `{"report":
+{"complete": false, ...}}` object on stdout, joining whatever
+JSONL the aggregation already produced. Pass `--strict` to make
+the same skip exit non-zero instead — the no-tolerance mode for
+compliance / analytical pipelines where a plausible-looking
+incomplete answer is worse than an explicit failure. Same
+semantics as `tzip grep` / `tzip jq`. See #186.
+
 ---
 
 ## Streamed JSON filtering (`tzip jq`)

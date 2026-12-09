@@ -45,12 +45,14 @@ pub fn run(opts: AggregateOptions) -> Result<()> {
     }
 
     let field = opts.by.as_deref().expect("by required");
+    let report = crate::report::RunReport::new();
     let merged = merge_facet_across_shards(
         &archives,
         field,
         cache,
         opts.password.as_deref(),
         opts.verbose,
+        &report,
     )?;
 
     let limit = if opts.top == 0 { merged.counts.len() } else { opts.top };
@@ -94,6 +96,15 @@ pub fn run(opts: AggregateOptions) -> Result<()> {
             }
         }
     }
+    // Drop the stdout lock before finalize so the report summary
+    // (which may hit stdout in JSON mode) doesn't deadlock itself.
+    drop(out);
+    if crate::report::finalize(&report, "aggregate", opts.strict, opts.json) {
+        bail!(
+            "tzip aggregate: --strict and {} shard(s) were skipped",
+            report.skipped_count()
+        );
+    }
     Ok(())
 }
 
@@ -101,12 +112,17 @@ pub fn run(opts: AggregateOptions) -> Result<()> {
 /// Each archive's `facet()` already merges its internal Phase-4
 /// `.segN` segments; here we add one more layer of summation
 /// across shards.
+///
+/// `report` records every shard that doesn't contribute, so the
+/// run can surface the fact that the result is incomplete — one
+/// of the #186 cross-cutting invariants.
 fn merge_facet_across_shards(
     archives: &[String],
     field: &str,
     cache: Option<Arc<crate::indexcache::IndexCache>>,
     password: Option<&str>,
     verbose: bool,
+    report: &crate::report::RunReport,
 ) -> Result<Facet> {
     let mut merged_counts: HashMap<Vec<u8>, u64> = HashMap::new();
     let mut merged_total: u64 = 0;
@@ -136,13 +152,20 @@ fn merge_facet_across_shards(
                 for (v, c) in facet.counts {
                     *merged_counts.entry(v).or_insert(0) += c;
                 }
+                report.incr_ok();
             }
             None => {
                 // Skip shards without this facet — a corpus where
                 // only some shards declared `--facet '.field'` is
                 // still a valid merge; the empty-sum shards just
                 // don't contribute. But if NO shard has it, we
-                // error at the end.
+                // error at the end. Record each skip so `finalize`
+                // can surface the incompleteness to the operator
+                // and `--strict` can fail loud.
+                report.record_skip(
+                    spec.clone(),
+                    format!("no facet `{}` in this shard", field),
+                );
                 if verbose {
                     eprintln!(
                         "tzip aggregate: shard {} has no facet `{}`, skipping",

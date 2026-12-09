@@ -1693,19 +1693,13 @@ pub struct HashArgs {
 
 #[derive(Args, Debug)]
 pub struct AggregateArgs {
-    /// Archives to aggregate across (Phase 7 shard fan-out). Local
-    /// paths, `http(s)://` URLs, and `s3://bucket/key.zip` URLs are
-    /// all accepted; `s3://bucket/prefix/*.zip` is expanded via
-    /// `ListObjectsV2`. Shell globs for local files are expanded
-    /// by your shell before argv. Counts are summed across shards
-    /// so `--by status_code shards-*.zip` returns one unified
-    /// count-by-value table.
+    /// Archives (local / `http(s)://` / `s3://`); S3 bucket-globs
+    /// expand via `ListObjectsV2`. Counts sum across shards.
     #[arg(required = true, value_name = "ARCHIVE")]
     pub archives: Vec<String>,
 
-    /// Field (leaf name) to aggregate by. Matches the leaf of the
-    /// path used at create time (`--facet '.event.kind'` → use
-    /// `--by kind`). Required unless `--fields` is set.
+    /// Facet field leaf (`--facet '.event.kind'` → `--by kind`).
+    /// Required unless `--fields` is set.
     #[arg(long, value_name = "FIELD")]
     pub by: Option<String>,
 
@@ -1749,6 +1743,10 @@ pub struct AggregateArgs {
     #[arg(long, conflicts_with = "password")]
     pub password_file: Option<PathBuf>,
 
+    /// Exit non-zero on any shard skip. See #186.
+    #[arg(long)]
+    pub strict: bool,
+
     #[arg(short = 'q', long)]
     pub quiet: bool,
     #[arg(short = 'v', long)]
@@ -1764,6 +1762,7 @@ pub struct AggregateOptions {
     pub json: bool,
     pub cache: Option<crate::indexcache::IndexCacheSpec>,
     pub password: Option<String>,
+    pub strict: bool,
     pub quiet: bool,
     pub verbose: bool,
 }
@@ -1787,6 +1786,7 @@ impl AggregateArgs {
                 self.cache_ram_mb,
             ),
             password,
+            strict: self.strict,
             quiet: self.quiet,
             verbose: self.verbose,
         })

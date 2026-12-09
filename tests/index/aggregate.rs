@@ -223,3 +223,166 @@ fn facet_handles_missing_field_bucket() {
     let text = String::from_utf8_lossy(&agg.stdout);
     assert!(text.contains("__missing__"), "no __missing__ bucket: {}", text);
 }
+
+// ── #186 explicit incomplete-result reporting ─────────────────────────────
+
+fn tzip_raw(cwd: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(tzip_bin())
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .expect("run tzip")
+}
+
+/// Build two shards: one with the `status_code` facet, one without.
+/// Returns (shard_with, shard_without) paths relative to `cwd`.
+fn make_mixed_facet_shards(tmp: &Path) -> (String, String) {
+    make_json_corpus(tmp, 20);
+    // Shard A has the facet.
+    run(
+        tmp,
+        &[
+            "create",
+            "with_facet.zip",
+            "logs",
+            "-m",
+            "deflate",
+            "--index-terms",
+            "*.json",
+            "--facet",
+            ".status_code",
+            "-q",
+        ],
+    );
+    // Shard B — different JSON corpus, no facet.
+    fs::create_dir_all(tmp.join("logs2")).unwrap();
+    fs::write(tmp.join("logs2/a.json"), b"{\"ts\":\"2026-11-25\"}\n").unwrap();
+    run(
+        tmp,
+        &["create", "no_facet.zip", "logs2", "-m", "deflate", "-q"],
+    );
+    ("with_facet.zip".into(), "no_facet.zip".into())
+}
+
+/// Default (tolerant): aggregate runs to completion across the
+/// mixed-shard set, prints the count table, but stderr carries
+/// the one-line incomplete-result summary so the operator knows
+/// something was dropped.
+#[test]
+fn aggregate_default_prints_incomplete_summary_to_stderr() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (with, without) = make_mixed_facet_shards(tmp.path());
+
+    let out = tzip_raw(
+        tmp.path(),
+        &["aggregate", "--by", "status_code", &with, &without],
+    );
+    assert!(out.status.success(), "default aggregate should exit 0, stderr={}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // The counting table is still printed over the facet-carrying shard.
+    assert!(stdout.contains("200"), "missing count table: {stdout}");
+    // Stderr carries the incomplete summary.
+    assert!(
+        stderr.contains("incomplete"),
+        "expected 'incomplete' summary on stderr; got: {stderr}"
+    );
+    assert!(
+        stderr.contains(&without),
+        "stderr should name the skipped shard: {stderr}"
+    );
+}
+
+/// `--strict`: the same run exits non-zero and names the skipped
+/// shard count. Default-tolerant pipelines are undisturbed; the
+/// compliance / analytical pipelines that need an authoritative
+/// answer get an actionable failure.
+#[test]
+fn aggregate_strict_fails_on_missing_facet_shard() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (with, without) = make_mixed_facet_shards(tmp.path());
+
+    let out = tzip_raw(
+        tmp.path(),
+        &[
+            "aggregate",
+            "--strict",
+            "--by",
+            "status_code",
+            &with,
+            &without,
+        ],
+    );
+    assert!(
+        !out.status.success(),
+        "strict aggregate must exit non-zero on skipped shard"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--strict"),
+        "strict error should name --strict mode: {stderr}"
+    );
+}
+
+/// `--json` mode emits a trailing `{"report": …}` JSONL object on
+/// stdout when shards were skipped, so downstream JSONL consumers
+/// detect incomplete results without special-casing stderr.
+#[test]
+fn aggregate_json_emits_trailing_report_when_incomplete() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (with, without) = make_mixed_facet_shards(tmp.path());
+
+    let out = tzip_raw(
+        tmp.path(),
+        &["aggregate", "--json", "--by", "status_code", &with, &without],
+    );
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let last = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .last()
+        .unwrap_or_default();
+    assert!(
+        last.starts_with("{\"report\":"),
+        "expected trailing report object on stdout, got last line: {last}"
+    );
+    assert!(
+        last.contains("\"complete\":false"),
+        "trailing report must mark the run incomplete: {last}"
+    );
+}
+
+/// When every shard carries the facet, the run is complete and
+/// NO incomplete-result summary is printed — belt-and-suspenders
+/// that the new code path doesn't add noise to the happy path.
+#[test]
+fn aggregate_complete_run_prints_no_incomplete_summary() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_json_corpus(tmp.path(), 20);
+    run(
+        tmp.path(),
+        &[
+            "create",
+            "a.zip",
+            "logs",
+            "-m",
+            "deflate",
+            "--index-terms",
+            "*.json",
+            "--facet",
+            ".status_code",
+            "-q",
+        ],
+    );
+    let out = tzip_raw(
+        tmp.path(),
+        &["aggregate", "--by", "status_code", "a.zip"],
+    );
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("incomplete"),
+        "complete run should not emit an incomplete summary: {stderr}"
+    );
+}

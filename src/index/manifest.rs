@@ -357,7 +357,44 @@ impl Manifest {
             .filter(|s| !matches!(s.kind, SegmentKind::Manifest))
             .count()
     }
+}
 
+/// Walk a slice of `EntryLocation` (one per entry recorded on a
+/// `ZipWriter`) and produce one `SegmentRecord` per tzip-owned
+/// sentinel, stamped with `generation`. Non-sentinel entries (user
+/// data, manifest sentinels themselves) are skipped.
+///
+/// Shared between `src/pipeline.rs` (create path, generation=0)
+/// and `src/update/local.rs` (append + rebuild paths, generation =
+/// parent+1). Lives in the manifest module so a future index type
+/// can grow the sentinel classifier here without hunting across
+/// call sites.
+pub fn harvest_segment_records(
+    locations: &[crate::zipwriter::EntryLocation],
+    generation: u64,
+) -> Vec<SegmentRecord> {
+    let mut out = Vec::new();
+    for loc in locations {
+        let Some(kind) = Manifest::classify_sentinel_name(&loc.name) else {
+            continue;
+        };
+        if matches!(kind, SegmentKind::Manifest) {
+            continue;
+        }
+        out.push(SegmentRecord {
+            name: loc.name.clone(),
+            kind,
+            cdr_index: loc.cdr_index,
+            lfh_offset: loc.lfh_offset,
+            comp_size: loc.comp_size,
+            uncomp_size: loc.uncomp_size,
+            generation,
+        });
+    }
+    out
+}
+
+impl Manifest {
     /// Classify a sentinel entry name into a `SegmentKind`. Returns
     /// `None` for anything that isn't a tzip-owned sidecar. Shared
     /// by the create pipeline and the update path so both agree on

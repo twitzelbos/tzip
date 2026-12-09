@@ -38,6 +38,98 @@ use crate::platform;
 use crate::progress::Progress;
 use crate::walker::{self, WalkOpts, WorkItem};
 use crate::zipreader::{Archive, ReadEntry};
+
+/// Read the parent archive's v2 manifest generation. Returns 0
+/// when the archive carries no v2 manifest (either predates #188
+/// or was built without any indices). #199.
+fn parent_generation(arch: &mut Archive) -> u64 {
+    let Some(idx) = arch.lookup_entry_idx(
+        crate::manifest::MANIFEST_V2_ENTRY_NAME,
+    ) else {
+        return 0;
+    };
+    let mut buf: Vec<u8> = Vec::new();
+    // Password passthrough: the manifest sentinel inherits the
+    // archive's AE-2 envelope on encrypted archives.
+    let pw: Option<String> = None;
+    if arch.stream_entry_to(idx, pw.as_deref(), &mut buf).is_err() {
+        return 0;
+    }
+    crate::manifest::Manifest::decode_v2(&buf)
+        .map(|m| m.generation())
+        .unwrap_or(0)
+}
+
+/// After `tzip u` has emitted all sentinels, write a fresh pair of
+/// `.tzip/manifest.v1` + `.tzip/manifest.v2.json` sentinels at
+/// `generation` so readers see the bumped counter and the updated
+/// segment table. Mirrors the pipeline.rs create-path logic. #199.
+fn emit_update_manifests<W: Write + Seek>(
+    zw: &mut ZipWriter<W>,
+    opts: &Options,
+    generation: u64,
+) -> Result<()> {
+    let records = crate::manifest::harvest_segment_records(
+        &zw.entry_locations(),
+        generation,
+    );
+    if records.is_empty() {
+        // No sentinels in the rebuilt archive — no manifest.
+        return Ok(());
+    }
+    // Tally counts per sidecar kind, then plant them into the
+    // builder in one shot so the v1 manifest's capability line is
+    // accurate regardless of segment-record order.
+    use crate::manifest::SegmentKind;
+    let mut names_n = 0u32;
+    let mut terms_n = 0u32;
+    let mut columnar_n = 0u32;
+    let mut facet_counts: std::collections::BTreeMap<String, u32> = Default::default();
+    for rec in &records {
+        match &rec.kind {
+            SegmentKind::Names => names_n += 1,
+            SegmentKind::Terms => terms_n += 1,
+            SegmentKind::Columnar => columnar_n += 1,
+            SegmentKind::Facet { field } => {
+                *facet_counts.entry(field.clone()).or_insert(0) += 1;
+            }
+            SegmentKind::Manifest => {}
+        }
+    }
+    let mut b = crate::manifest::Manifest::builder().with_generation(generation);
+    if names_n > 0 {
+        b = b.with_names_segments(names_n);
+    }
+    if terms_n > 0 {
+        b = b.with_terms_segments(terms_n);
+    }
+    if columnar_n > 0 {
+        b = b.with_columnar_segments(columnar_n);
+    }
+    for (field, n) in facet_counts {
+        b = b.with_facet(field, n);
+    }
+    for rec in records {
+        b = b.record_segment(rec);
+    }
+    let manifest = b.build();
+    crate::sentinel::emit(
+        zw,
+        opts,
+        crate::manifest::MANIFEST_ENTRY_NAME,
+        manifest.encode(),
+    )?;
+    if manifest.has_segments() {
+        let v2 = manifest.encode_v2()?;
+        crate::sentinel::emit(
+            zw,
+            opts,
+            crate::manifest::MANIFEST_V2_ENTRY_NAME,
+            v2,
+        )?;
+    }
+    Ok(())
+}
 use crate::zipwriter::{EncodedEntry, ZipWriter};
 
 /// Undo file magic. Lets us recognise an on-disk undo file as ours and
@@ -506,6 +598,11 @@ fn run_update_append(
     // `arch`. Drop happens next so the writer can reopen the fd
     // for appending.
     let columnar_schema = resolve_columnar_schema_for_update(opts, &mut arch)?;
+    // #199: snapshot the parent v2 manifest's generation BEFORE
+    // dropping `arch` — the fresh manifest we emit after the append
+    // lands at parent_gen + 1 so readers can detect that the archive
+    // has moved on.
+    let parent_gen = parent_generation(&mut arch);
     drop(arch);
     write_undo_file(&undo_path, orig_file_size, cd_offset, &tail)
         .with_context(|| format!("write undo file {}", undo_path.display()))?;
@@ -560,7 +657,17 @@ fn run_update_append(
         // parse them back out so the writer's central directory lists
         // them with their *original* lfh_offsets (unchanged on disk).
         let existing = reparse_entries_from_tail(&tail, cd_offset)?;
+        // #199: drop the stale manifest sentinels from the carry
+        // set. Their LFH+body stay as dead bytes until the next
+        // rebuild; the new manifests we emit at the end supersede
+        // them in the new CDR so readers' `lookup_entry_idx` finds
+        // the fresh ones.
         for re in &existing {
+            if re.name == crate::manifest::MANIFEST_ENTRY_NAME
+                || re.name == crate::manifest::MANIFEST_V2_ENTRY_NAME
+            {
+                continue;
+            }
             zw.record_existing(re, re.lfh_offset);
         }
 
@@ -599,6 +706,12 @@ fn run_update_append(
             )?;
         }
 
+        // #199: emit fresh v1 + v2 manifest sentinels at
+        // parent_gen + 1 so readers can detect the generation bump.
+        // Must happen AFTER every other sentinel so the harvest
+        // picks them up.
+        emit_update_manifests(&mut zw, opts, parent_gen + 1)?;
+
         // 5. Finish + fsync. Order matters — we must know the archive
         //    is durable on disk *before* the caller removes the undo
         //    file.
@@ -634,6 +747,12 @@ fn run_update_rebuild(
     mut kept: Vec<ReadEntry>,
     new_items: Vec<WorkItem>,
 ) -> Result<()> {
+    // #199: snapshot the parent's manifest generation. The old
+    // manifest entry itself is dropped below along with every other
+    // `.tzip/*` sentinel; we need the number BEFORE that happens
+    // so the fresh manifest we emit after the rebuild lands at
+    // parent_gen + 1.
+    let parent_gen = parent_generation(&mut arch);
     // ChatGPT review #6: stale `.tzip/*` sentinels carried from the
     // source archive reference entries by their CDR index. After a
     // rebuild (replace / delete / --atomic / --sort) the final CDR
@@ -805,6 +924,12 @@ fn run_update_rebuild(
                 )?;
             }
         }
+
+        // #199: emit fresh v1 + v2 manifest sentinels at
+        // parent_gen + 1. Must be last so every other sentinel is
+        // already recorded on `zw` when `harvest_segment_records`
+        // walks the entry list.
+        emit_update_manifests(&mut zw, opts, parent_gen + 1)?;
 
         let mut inner = zw.finish()?;
         inner.flush()?;

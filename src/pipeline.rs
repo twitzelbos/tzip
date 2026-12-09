@@ -963,8 +963,9 @@ pub fn run(opts: Options) -> Result<()> {
         // Harvest per-segment records by walking the just-written
         // CDR. Each entry that classifies as a sentinel becomes a
         // SegmentRecord; everything else is skipped. generation = 0
-        // on `tzip create`.
-        let records = harvest_segment_records(&zw, 0);
+        // on `tzip create`; `tzip u` bumps via #199's own harvest.
+        let records =
+            crate::manifest::harvest_segment_records(&zw.entry_locations(), 0);
         for rec in records {
             b = b.record_segment(rec);
         }
@@ -1027,37 +1028,6 @@ pub fn run(opts: Options) -> Result<()> {
     }
     profile(profile_on, "TOTAL", overall_start);
     Ok(())
-}
-
-/// Walk the writer's recorded entries and emit one `SegmentRecord`
-/// per tzip-owned sentinel. Non-sentinel entries (user data,
-/// previously-written manifest sentinels) are skipped. #188.
-fn harvest_segment_records<W: std::io::Write + std::io::Seek>(
-    zw: &crate::zipwriter::ZipWriter<W>,
-    generation: u64,
-) -> Vec<crate::manifest::SegmentRecord> {
-    let mut out = Vec::new();
-    for loc in zw.entry_locations() {
-        let Some(kind) = crate::manifest::Manifest::classify_sentinel_name(&loc.name) else {
-            continue;
-        };
-        // The manifest sentinels themselves aren't recorded in the
-        // v2 segment table — they'd be self-referential and the
-        // manifest hasn't been written yet at harvest time.
-        if matches!(kind, crate::manifest::SegmentKind::Manifest) {
-            continue;
-        }
-        out.push(crate::manifest::SegmentRecord {
-            name: loc.name,
-            kind,
-            cdr_index: loc.cdr_index,
-            lfh_offset: loc.lfh_offset,
-            comp_size: loc.comp_size,
-            uncomp_size: loc.uncomp_size,
-            generation,
-        });
-    }
-    out
 }
 
 /// Pick BufWriter capacity for the output based on filesystem info.

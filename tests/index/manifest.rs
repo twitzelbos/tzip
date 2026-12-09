@@ -348,3 +348,115 @@ fn verify_detects_tampered_manifest_offset() {
         "expected MOVED finding in output: {stdout}"
     );
 }
+
+// ── #199 tzip u bumps the manifest generation ─────────────────────────────
+
+fn read_v2_generation(cwd: &Path, archive: &str) -> u64 {
+    let out = tzip_raw(cwd, &["cat", archive, ".tzip/manifest.v2.json"]);
+    assert!(out.status.success(), "cat manifest failed: {}",
+        String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("v2 payload not JSON: {e}"));
+    v["generation"].as_u64().expect("generation is u64")
+}
+
+/// Append-mode `tzip u` on an indexed archive must bump the v2
+/// manifest's generation counter by exactly one. Without #199 the
+/// generation stayed at 0 forever and the signal was unusable.
+#[test]
+fn tzip_u_append_bumps_manifest_generation() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_json_corpus(&tmp.path().join("corpus"));
+    run_tzip(
+        tmp.path(),
+        &[
+            "create", "out.zip", "corpus", "-m", "deflate",
+            "--index-terms", "*.json", "-q",
+        ],
+    );
+    assert_eq!(read_v2_generation(tmp.path(), "out.zip"), 0);
+
+    // Append a single new entry — pure-add, triggers append mode.
+    fs::write(tmp.path().join("extra.json"), b"{\"id\":99,\"user\":\"eve\"}\n").unwrap();
+    run_tzip(
+        tmp.path(),
+        &["u", "out.zip", "extra.json", "--index-terms", "*.json", "-q"],
+    );
+    assert_eq!(
+        read_v2_generation(tmp.path(), "out.zip"),
+        1,
+        "generation did not bump on first `tzip u`"
+    );
+
+    // Second `tzip u` → generation = 2. Proves the counter actually
+    // reads parent + 1 rather than hard-coding anything.
+    fs::write(tmp.path().join("extra2.json"), b"{\"id\":100,\"user\":\"frank\"}\n").unwrap();
+    run_tzip(
+        tmp.path(),
+        &["u", "out.zip", "extra2.json", "--index-terms", "*.json", "-q"],
+    );
+    assert_eq!(read_v2_generation(tmp.path(), "out.zip"), 2);
+}
+
+/// Rebuild-mode `tzip u` (triggered by `--atomic`, `--sort`,
+/// `--delete`, or a name-collision replace) also bumps the
+/// generation.
+#[test]
+fn tzip_u_rebuild_bumps_manifest_generation() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_json_corpus(&tmp.path().join("corpus"));
+    run_tzip(
+        tmp.path(),
+        &[
+            "create", "out.zip", "corpus", "-m", "deflate",
+            "--index-names", "-q",
+        ],
+    );
+    assert_eq!(read_v2_generation(tmp.path(), "out.zip"), 0);
+
+    // `--atomic` forces rebuild mode even on a pure-add workload.
+    fs::write(tmp.path().join("new.json"), b"{\"n\":1}\n").unwrap();
+    run_tzip(
+        tmp.path(),
+        &["u", "out.zip", "new.json", "--index-names", "--atomic", "-q"],
+    );
+    assert_eq!(
+        read_v2_generation(tmp.path(), "out.zip"),
+        1,
+        "rebuild-mode `tzip u` did not bump generation"
+    );
+}
+
+/// After `tzip u` the fresh manifest still verifies — the segment
+/// table reflects the new CDR layout, not the pre-update state.
+/// Without #199 the stale manifest would cause `tzip verify` to
+/// report MOVED or MISSING findings and exit non-zero.
+#[test]
+fn verify_still_ok_after_tzip_u() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_json_corpus(&tmp.path().join("corpus"));
+    run_tzip(
+        tmp.path(),
+        &[
+            "create", "out.zip", "corpus", "-m", "deflate",
+            "--index-terms", "*.json", "-q",
+        ],
+    );
+    fs::write(tmp.path().join("extra.json"), b"{\"n\":42}\n").unwrap();
+    run_tzip(
+        tmp.path(),
+        &["u", "out.zip", "extra.json", "--index-terms", "*.json", "-q"],
+    );
+    let out = tzip_raw(tmp.path(), &["verify", "out.zip"]);
+    assert!(
+        out.status.success(),
+        "verify must stay OK after tzip u: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("generation 1"),
+        "verify OK line should name the bumped generation: {stdout}"
+    );
+}

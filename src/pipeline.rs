@@ -976,7 +976,7 @@ pub fn run(opts: Options) -> Result<()> {
                 crate::manifest::MANIFEST_ENTRY_NAME,
                 manifest.encode(),
             )?;
-            if !manifest.segments().is_empty() {
+            if manifest.has_segments() {
                 let v2_payload = manifest.encode_v2()?;
                 crate::sentinel::emit(
                     &mut zw,

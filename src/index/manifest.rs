@@ -94,6 +94,43 @@ pub enum SegmentKind {
     Manifest,
 }
 
+/// Shape the verify path builds from the archive's actual CDR to
+/// hand to `Manifest::verify_against`. Carries exactly the four
+/// bytes-level fields the manifest claims so `verify_against` can
+/// do its comparison without knowing anything about the archive's
+/// reader abstraction.
+pub struct ManifestActualSegment {
+    pub name: String,
+    pub cdr_index: u32,
+    pub lfh_offset: u64,
+    pub comp_size: u64,
+    pub uncomp_size: u64,
+}
+
+/// One disagreement between the manifest and the archive, returned
+/// by `Manifest::verify_against`. The verify subcommand turns these
+/// into human-readable lines and an exit code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ManifestFinding {
+    Missing {
+        name: String,
+    },
+    Extra {
+        name: String,
+    },
+    Moved {
+        name: String,
+        claimed_cdr_index: u32,
+        actual_cdr_index: u32,
+        claimed_lfh_offset: u64,
+        actual_lfh_offset: u64,
+        claimed_comp_size: u64,
+        actual_comp_size: u64,
+        claimed_uncomp_size: u64,
+        actual_uncomp_size: u64,
+    },
+}
+
 /// Per-segment record carried in the v2 manifest. One entry per
 /// `.tzip/*` sentinel in the archive. Captures enough metadata that
 /// a reader can (a) do a single Range-GET for this segment's body
@@ -240,15 +277,85 @@ impl Manifest {
         self.facets.keys().map(|s| s.as_str())
     }
 
-    /// Per-segment records. Empty for archives built with the v1-only
-    /// writer; non-empty when v2 metadata is available.
-    pub fn segments(&self) -> &[SegmentRecord] {
-        &self.segments
+    /// Does the manifest carry any v2 per-segment records?
+    pub fn has_segments(&self) -> bool {
+        !self.segments.is_empty()
     }
 
     /// Monotonic archive generation.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Cross-check this manifest against the archive's actual CDR
+    /// entries, producing one `ManifestFinding` per disagreement.
+    /// Zero findings = manifest and CDR agree on every segment.
+    ///
+    /// `actuals` is the shape the verify command assembles from the
+    /// archive: `(name, cdr_index, lfh_offset, comp_size, uncomp_size)`
+    /// for every `.tzip/*` sentinel in the archive, EXCLUDING the
+    /// manifest sentinels themselves (which are deliberately absent
+    /// from the v2 segments list).
+    pub fn verify_against(
+        &self,
+        actuals: &[ManifestActualSegment],
+    ) -> Vec<ManifestFinding> {
+        let mut out = Vec::new();
+
+        // Index actuals by name once so the lookup loops are linear.
+        let actual_by_name: std::collections::BTreeMap<&str, &ManifestActualSegment> =
+            actuals.iter().map(|a| (a.name.as_str(), a)).collect();
+
+        // Index claimed segments too, skipping the self-referential
+        // `Manifest` entries.
+        let claimed: std::collections::BTreeMap<&str, &SegmentRecord> = self
+            .segments
+            .iter()
+            .filter(|s| !matches!(s.kind, SegmentKind::Manifest))
+            .map(|s| (s.name.as_str(), s))
+            .collect();
+
+        for name in claimed.keys() {
+            if !actual_by_name.contains_key(name) {
+                out.push(ManifestFinding::Missing { name: (*name).to_string() });
+            }
+        }
+        for name in actual_by_name.keys() {
+            if !claimed.contains_key(name) {
+                out.push(ManifestFinding::Extra { name: (*name).to_string() });
+            }
+        }
+        for name in claimed.keys().filter(|n| actual_by_name.contains_key(*n)) {
+            let c = claimed[name];
+            let a = actual_by_name[name];
+            if c.cdr_index != a.cdr_index
+                || c.lfh_offset != a.lfh_offset
+                || c.comp_size != a.comp_size
+                || c.uncomp_size != a.uncomp_size
+            {
+                out.push(ManifestFinding::Moved {
+                    name: (*name).to_string(),
+                    claimed_cdr_index: c.cdr_index,
+                    actual_cdr_index: a.cdr_index,
+                    claimed_lfh_offset: c.lfh_offset,
+                    actual_lfh_offset: a.lfh_offset,
+                    claimed_comp_size: c.comp_size,
+                    actual_comp_size: a.comp_size,
+                    claimed_uncomp_size: c.uncomp_size,
+                    actual_uncomp_size: a.uncomp_size,
+                });
+            }
+        }
+        out
+    }
+
+    /// Count of non-manifest segments claimed by this manifest.
+    /// Used by `tzip verify`'s "N segments accounted for" summary.
+    pub fn non_manifest_segment_count(&self) -> usize {
+        self.segments
+            .iter()
+            .filter(|s| !matches!(s.kind, SegmentKind::Manifest))
+            .count()
     }
 
     /// Classify a sentinel entry name into a `SegmentKind`. Returns
@@ -534,7 +641,7 @@ terms = 2
         let back = Manifest::decode_v2(&bytes).unwrap();
 
         assert_eq!(back.generation(), 3);
-        assert_eq!(back.segments(), sample_segments().as_slice());
+        assert_eq!(back.segments.as_slice(), sample_segments().as_slice());
     }
 
     #[test]
@@ -590,7 +697,7 @@ terms = 2
         }];
         let bytes = m.encode_v2().unwrap();
         let back = Manifest::decode_v2(&bytes).unwrap();
-        match &back.segments()[0].kind {
+        match &back.segments[0].kind {
             SegmentKind::Facet { field } => assert_eq!(field, "user"),
             other => panic!("unexpected kind: {other:?}"),
         }

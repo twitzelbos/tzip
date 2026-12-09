@@ -94,4 +94,9 @@ pub struct Options {
     /// `index_terms` and emits a `.tzip/columnar.v1.parquet`
     /// sidecar. `tzip query --sql` queries it via DuckDB.
     pub write_columnar: Option<PathBuf>,
+    /// #194: when true, a `tzip create --write-columnar` run with
+    /// any JSON parse errors during columnar indexing exits non-
+    /// zero. Default (false): the run completes and a one-line
+    /// summary is printed to stderr.
+    pub strict_columnar: bool,
 }

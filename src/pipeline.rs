@@ -878,6 +878,11 @@ pub fn run(opts: Options) -> Result<()> {
     // name-index MPH covers all sentinels.
     if let Some(cb) = columnar_builder.take() {
         if cb.row_count() > 0 {
+            // #194: capture parse-error count before `finish()`
+            // consumes the builder. Any non-zero count means the
+            // sidecar undercounts queries filtering over real
+            // (non-null) data — surface it so the operator knows.
+            let parse_errors = cb.parse_errors();
             let payload = cb.finish()?;
             let name = crate::columnar::INDEX_ENTRY_NAME.to_string();
             if opts.index_names {
@@ -885,6 +890,23 @@ pub fn run(opts: Options) -> Result<()> {
             }
             columnar_builder_was_present = true;
             crate::sentinel::emit(&mut zw, &opts, &name, payload)?;
+            if parse_errors > 0 {
+                if opts.strict_columnar {
+                    anyhow::bail!(
+                        "tzip create: --strict-columnar and {} JSON parse error(s) \
+                         during columnar indexing; see #194",
+                        parse_errors
+                    );
+                }
+                if !opts.quiet {
+                    eprintln!(
+                        "tzip create: {} JSON parse error(s) during columnar \
+                         indexing; those entries contributed null rows. \
+                         Pass --strict-columnar to fail on these.",
+                        parse_errors,
+                    );
+                }
+            }
         }
     }
 

@@ -379,6 +379,13 @@ pub struct ColumnarBuilder {
     rows_in_batch: usize,
     /// Total rows written (flushed + current batch).
     rows_total: usize,
+    /// #194: count of JSON parse errors encountered during
+    /// `add_body`. Each failing entry still produces a null row so
+    /// column alignment stays honest, but the running total lets
+    /// the create-time driver surface the fact that the resulting
+    /// Parquet undercounts queries that filter over the real
+    /// (non-null) data. See `parse_errors()`.
+    parse_errors: usize,
     writer: Option<ArrowWriter<SharedBuf>>,
     buf: Arc<std::sync::Mutex<Vec<u8>>>,
 }
@@ -406,6 +413,7 @@ impl ColumnarBuilder {
             cols,
             rows_in_batch: 0,
             rows_total: 0,
+            parse_errors: 0,
             writer: Some(writer),
             buf,
         }
@@ -430,6 +438,16 @@ impl ColumnarBuilder {
 
     pub fn row_count(&self) -> usize {
         self.rows_total
+    }
+
+    /// Number of entry bodies whose JSON failed to parse mid-stream
+    /// during `add_body`. Each produced a null row, so the sidecar
+    /// is column-aligned but any WHERE / aggregate over the real
+    /// data undercounts by this many entries. `tzip create` surfaces
+    /// the count at end-of-run; `--strict-columnar` turns it into a
+    /// non-zero exit. See #194.
+    pub fn parse_errors(&self) -> usize {
+        self.parse_errors
     }
 
     /// Consume one entry body. Handles both single-record JSON and
@@ -464,7 +482,10 @@ impl ColumnarBuilder {
                 Err(_) => {
                     // Malformed record — emit one all-null row and
                     // stop. serde_json doesn't recover from a mid-
-                    // stream parse error.
+                    // stream parse error. Track the event so the
+                    // driver can report incomplete columnar coverage
+                    // (see #194).
+                    self.parse_errors += 1;
                     self.push_one_row(|cols, _| {
                         for col in cols.iter_mut() {
                             col.push_null();

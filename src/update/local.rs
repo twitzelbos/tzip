@@ -158,6 +158,9 @@ pub(crate) fn write_index_segment_entries<W: Write + Seek>(
     // Phase 5b columnar Parquet segment.
     if let Some(cb) = seg.columnar_builder.take() {
         if cb.row_count() > 0 {
+            // #194: capture parse-error count before finish() consumes
+            // the builder, same as the create path.
+            let parse_errors = cb.parse_errors();
             let payload = cb.finish()?;
             if !payload.is_empty() {
                 let name = format!(
@@ -169,6 +172,23 @@ pub(crate) fn write_index_segment_entries<W: Write + Seek>(
                 crate::sentinel::emit(zw, opts, &name, payload)?;
                 if opts.index_names {
                     named.push((name, pos));
+                }
+            }
+            if parse_errors > 0 {
+                if opts.strict_columnar {
+                    anyhow::bail!(
+                        "tzip u: --strict-columnar and {} JSON parse error(s) \
+                         during columnar segment build; see #194",
+                        parse_errors
+                    );
+                }
+                if !opts.quiet {
+                    eprintln!(
+                        "tzip u: {} JSON parse error(s) during columnar \
+                         segment build; those entries contributed null \
+                         rows. Pass --strict-columnar to fail on these.",
+                        parse_errors,
+                    );
                 }
             }
         }

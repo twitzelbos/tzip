@@ -51,6 +51,29 @@ pub fn shared_agent() -> ureq::Agent {
 /// The combined `Read + Seek + Send` trait our archive sources expose. All
 /// three (local file, HTTP range source, S3 range source) implement this.
 /// `Send` so the source can be used from worker threads in Phase H1 fan-out.
-pub trait ReadSeek: std::io::Read + std::io::Seek + Send {}
+pub trait ReadSeek: std::io::Read + std::io::Seek + Send {
+    /// #189-4.3: hint that the next `len` bytes starting at the
+    /// current position are a bounded read — the caller intends to
+    /// consume exactly `len` bytes and then seek elsewhere (or
+    /// close). Remote sources use this to cap their adaptive
+    /// prefetch window so a `tzip cat` of a 1 KiB entry doesn't
+    /// pull the default 256 KiB. Local file sources default to a
+    /// no-op since seeks on them are free.
+    ///
+    /// The hint is cleared on the next `Seek` (whether the caller
+    /// read the full `len` or not). Calling with `len == 0` clears
+    /// the hint explicitly.
+    fn hint_bounded_read(&mut self, _len: u64) {}
+}
 
-impl<T: std::io::Read + std::io::Seek + Send + ?Sized> ReadSeek for T {}
+// Local file: no-op default. Seeks on an open fd are free; there's
+// no prefetch window to cap.
+impl ReadSeek for std::fs::File {}
+
+// Multi-disk source: same no-op default. Reads fan out across
+// multiple file handles; no in-process prefetch.
+impl ReadSeek for crate::sources::multidisk::MultiDiskSource {}
+
+// In-memory Cursor (test fixtures). Read/Seek is already O(1) on
+// a byte buffer; nothing to hint.
+impl<T: AsRef<[u8]> + Send> ReadSeek for std::io::Cursor<T> {}

@@ -76,6 +76,10 @@ pub struct S3Source {
     /// cached window). `None` before the first fetch. Used only
     /// as the "is this read sequential?" predicate.
     last_fetch_end: Option<u64>,
+    /// #189-4.3: bounded-read hint. When `Some(n)`, the next
+    /// fetch's `want` is capped at `n` — see `HttpSource.read_cap`
+    /// for the full rationale. Cleared on `Seek`.
+    read_cap: Option<u64>,
     /// Retry policy loaded once from env at open time. Controls
     /// per-request backoff for transient failures (connection
     /// resets, 5xx, 429 throttles). Honours `Retry-After` headers.
@@ -132,6 +136,7 @@ impl S3Source {
             fingerprint: None,
             prefetch_window: PREFETCH_MIN,
             last_fetch_end: None,
+            read_cap: None,
             retry: RetryPolicy::from_env(),
         };
         src.probe_len()?;
@@ -195,6 +200,7 @@ impl S3Source {
             fingerprint: if_match,
             prefetch_window: PREFETCH_MIN,
             last_fetch_end: None,
+            read_cap: None,
             retry: RetryPolicy::from_env(),
         })
     }
@@ -268,9 +274,21 @@ impl S3Source {
         } else {
             self.prefetch_window = PREFETCH_MIN;
         }
-        let want = min_len.max(self.prefetch_window);
+        let mut want = min_len.max(self.prefetch_window);
+        // #189-4.3: bounded-read hint caps the fetch to the
+        // caller-declared range. See HttpSource for the full comment.
+        if let Some(cap) = self.read_cap {
+            want = want.min(cap);
+        }
         let end = (start + want).min(self.len);
         self.last_fetch_end = Some(end);
+        if let Some(cap) = &mut self.read_cap {
+            let consumed = end - start;
+            *cap = cap.saturating_sub(consumed);
+            if *cap == 0 {
+                self.read_cap = None;
+            }
+        }
         let range = format!("bytes={}-{}", start, end - 1);
         // Retry loop. Backoff + classification live in
         // `sources::retry` — see that module for the full policy.
@@ -452,7 +470,16 @@ impl Seek for S3Source {
             ));
         }
         self.pos = new_pos as u64;
+        // #189-4.3: Seek invalidates the bounded-read hint. See
+        // HttpSource for the full rationale.
+        self.read_cap = None;
         Ok(self.pos)
+    }
+}
+
+impl crate::sources::ReadSeek for S3Source {
+    fn hint_bounded_read(&mut self, len: u64) {
+        self.read_cap = if len == 0 { None } else { Some(len) };
     }
 }
 

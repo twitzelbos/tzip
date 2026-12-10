@@ -48,6 +48,11 @@ pub struct HttpSource {
     /// `src/sources/s3.rs`.
     prefetch_window: u64,
     last_fetch_end: Option<u64>,
+    /// #189-4.3: bounded-read hint. When `Some(n)`, the next
+    /// fetch's `want` is capped at `n` so a `tzip cat` of a 1 KiB
+    /// entry doesn't pull a 256 KiB prefetch window. Decremented
+    /// by actual bytes fetched; cleared on `Seek`.
+    read_cap: Option<u64>,
     /// Per-request retry policy (shared helper; see
     /// `sources::retry`). Honours `TZIP_RETRY_*` env vars at
     /// open time plus `Retry-After` on 429/503 responses.
@@ -109,6 +114,7 @@ impl HttpSource {
             fingerprint,
             precondition,
             prefetch_window: PREFETCH_MIN,
+            read_cap: None,
             last_fetch_end: None,
             retry: RetryPolicy::from_env(),
         })
@@ -148,6 +154,7 @@ impl HttpSource {
             fingerprint,
             precondition,
             prefetch_window: PREFETCH_MIN,
+            read_cap: None,
             last_fetch_end: None,
             retry: RetryPolicy::from_env(),
         })
@@ -180,9 +187,23 @@ impl HttpSource {
         } else {
             self.prefetch_window = PREFETCH_MIN;
         }
-        let want = min_len.max(self.prefetch_window);
+        let mut want = min_len.max(self.prefetch_window);
+        // #189-4.3: bounded-read hint caps the fetch so a
+        // `tzip cat` of a small entry pulls close to its size, not
+        // the 256 KiB prefetch floor.
+        if let Some(cap) = self.read_cap {
+            want = want.min(cap);
+        }
         let end = (start + want).min(self.len);
         self.last_fetch_end = Some(end);
+        // Consume the cap by the actual fetched range.
+        if let Some(cap) = &mut self.read_cap {
+            let consumed = end - start;
+            *cap = cap.saturating_sub(consumed);
+            if *cap == 0 {
+                self.read_cap = None;
+            }
+        }
         let range = format!("bytes={}-{}", start, end - 1);
         // Shared retry policy — see `sources::retry` for classification,
         // backoff, and Retry-After handling. Same rules as S3Source.
@@ -332,7 +353,19 @@ impl Seek for HttpSource {
             ));
         }
         self.pos = new_pos as u64;
+        // #189-4.3: any Seek invalidates the bounded-read hint.
+        // Callers re-hint before the next bounded read.
+        self.read_cap = None;
         Ok(self.pos)
+    }
+}
+
+impl crate::sources::ReadSeek for HttpSource {
+    fn hint_bounded_read(&mut self, len: u64) {
+        // `0` clears the hint; anything positive sets a cap the
+        // next fetch (and following fetches until exhausted or a
+        // Seek) will respect. See `fetch`.
+        self.read_cap = if len == 0 { None } else { Some(len) };
     }
 }
 

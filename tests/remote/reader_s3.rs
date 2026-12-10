@@ -255,6 +255,16 @@ fn header(name: &str, value: &str) -> tiny_http::Header {
 
 fn parse_bytes_range(raw: &str, total: u64) -> Option<(u64, u64)> {
     let rest = raw.strip_prefix("bytes=")?;
+    // Suffix range `bytes=-N`: last N bytes. Added for #189-4.1's
+    // suffix-range probe path.
+    if let Some(n_str) = rest.strip_prefix('-') {
+        let n: u64 = n_str.parse().ok()?;
+        if n == 0 {
+            return None;
+        }
+        let n = n.min(total);
+        return Some((total - n, total - 1));
+    }
     let (s, e) = rest.split_once('-')?;
     let start: u64 = s.parse().ok()?;
     let end: u64 = if e.is_empty() {
@@ -396,11 +406,20 @@ fn s3_snapshot_change_mid_run_is_detected() {
     // object has been replaced since you opened it."
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("corpus");
-    make_corpus(&src);
-    run_tzip_create(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    fs::create_dir_all(&src).unwrap();
+    // Corpus must exceed the suffix-range probe window (#189-4.1)
+    // so a follow-up body fetch is needed — otherwise the single
+    // suffix probe serves everything the opener needs and the
+    // snapshot-swap trigger never fires.
+    let big: Vec<u8> = (0..1_000_000u32)
+        .map(|i| (i.wrapping_mul(17).wrapping_add(3)) as u8)
+        .collect();
+    fs::write(src.join("big.bin"), &big).unwrap();
+    run_tzip_create(tmp.path(), &["create", "out.zip", "corpus", "-m", "store", "-q"]);
 
-    // 1 request before the swap covers only the open probe; the
-    // CDR fetch that follows will be the 412 we're looking for.
+    // 1 request before the swap covers only the open probe (now a
+    // suffix-range fetch); the follow-up cat body fetch will land
+    // past the swap threshold.
     let server = serve_mock_s3_with_etag_swap(
         "mybucket",
         "out.zip",
@@ -408,8 +427,111 @@ fn s3_snapshot_change_mid_run_is_detected() {
         1,
     );
 
-    // tzip ls does probe → EOCD-tail GET → CDR GET; at least one
-    // of the tail reads will land past the swap threshold.
+    // `cat` on the big entry forces a body fetch past the suffix
+    // window — the ETag-pinned Range GET with If-Match: etag-v1
+    // will hit the 412.
+    let (ok, _stdout, stderr) = run_tzip(
+        tmp.path(),
+        &["cat", "s3://mybucket/out.zip", "corpus/big.bin"],
+        &[
+            ("AWS_ENDPOINT_URL", &server.endpoint()),
+            ("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+            ("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"),
+            ("AWS_REGION", "us-east-1"),
+        ],
+    );
+    assert!(!ok, "expected cat to fail after snapshot swap");
+    assert!(
+        stderr.contains("remote snapshot changed mid-run"),
+        "expected snapshot-changed error, got: {stderr}"
+    );
+}
+
+#[allow(dead_code)]
+fn _touch() -> usize {
+    std::io::empty().read(&mut [0u8; 1]).unwrap_or(0)
+}
+
+// ── #189-4.1 suffix-range probe collapses open → 1 Range GET ─────────────
+
+/// Mock that counts every Range GET it serves (regardless of
+/// which Range flavour). Lets the suffix-probe test assert that
+/// the entire `tzip ls` of a sub-64 KiB archive completes in ONE
+/// Range GET — probe + EOCD scan + CDR read collapsed into one.
+fn serve_mock_s3_counting_range_gets(bucket: &str, key: &str, file_path: PathBuf) -> (ServerGuard, Arc<std::sync::atomic::AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+    let addr = listener.local_addr().expect("local_addr");
+    let want_path = format!("/{}/{}", bucket, key);
+    let body = fs::read(&file_path).expect("read fixture");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop2 = Arc::clone(&stop);
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count2 = Arc::clone(&count);
+
+    let join = thread::spawn(move || {
+        let server =
+            tiny_http::Server::from_listener(listener, None).expect("tiny_http from_listener");
+        loop {
+            if stop2.load(Ordering::SeqCst) {
+                break;
+            }
+            let req = match server.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(Some(r)) => r,
+                Ok(None) => continue,
+                Err(_) => break,
+            };
+            let has_auth = req
+                .headers()
+                .iter()
+                .any(|h| h.field.as_str().as_str().eq_ignore_ascii_case("authorization"));
+            if !has_auth {
+                let _ = req.respond(tiny_http::Response::empty(tiny_http::StatusCode(403)));
+                continue;
+            }
+            if req.url() != want_path {
+                let _ = req.respond(tiny_http::Response::empty(tiny_http::StatusCode(404)));
+                continue;
+            }
+            let has_range = req
+                .headers()
+                .iter()
+                .any(|h| h.field.as_str().as_str().eq_ignore_ascii_case("range"));
+            if has_range {
+                count2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            serve_bytes(req, &body);
+        }
+    });
+
+    (
+        ServerGuard {
+            addr,
+            stop,
+            join: Some(join),
+        },
+        count,
+    )
+}
+
+/// `tzip ls` of an archive smaller than the 64 KiB suffix window
+/// must complete in exactly one Range GET. Pre-fix: the opener
+/// issued `bytes=0-0` (probe) + a tail-side EOCD scan + a CDR
+/// read = 3 Range GETs. Post-fix: `bytes=-65536` fetches the
+/// whole file in one shot and every follow-up read is a cache
+/// hit.
+#[test]
+fn s3_ls_small_archive_completes_in_one_range_get() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("corpus");
+    make_corpus(&src); // ~20 KiB; well under the 64 KiB suffix window
+    run_tzip_create(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+
+    let (server, count) = serve_mock_s3_counting_range_gets(
+        "mybucket",
+        "out.zip",
+        tmp.path().join("out.zip"),
+    );
+
     let (ok, _stdout, stderr) = run_tzip(
         tmp.path(),
         &["ls", "s3://mybucket/out.zip"],
@@ -420,16 +542,13 @@ fn s3_snapshot_change_mid_run_is_detected() {
             ("AWS_REGION", "us-east-1"),
         ],
     );
-    assert!(!ok, "expected ls to fail after snapshot swap");
-    assert!(
-        stderr.contains("remote snapshot changed mid-run"),
-        "expected snapshot-changed error, got: {stderr}"
+    assert!(ok, "s3 ls failed: {stderr}");
+    let n = count.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        n, 1,
+        "tzip ls on a sub-64 KiB archive should take exactly 1 Range GET \
+         (suffix probe covers everything); got {n}. Regression of #189-4.1",
     );
-}
-
-#[allow(dead_code)]
-fn _touch() -> usize {
-    std::io::empty().read(&mut [0u8; 1]).unwrap_or(0)
 }
 
 // ── #187 prune-worker snapshot pin ─────────────────────────────────────────

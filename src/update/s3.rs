@@ -333,6 +333,11 @@ fn run_update_remote_mpu(opts: Options, backend: RemoteBackend) -> Result<()> {
         .collect();
     // Phase 5b: resolve columnar schema before dropping arch.
     let columnar_schema = resolve_columnar_schema_for_s3(&opts, &mut arch)?;
+    // #201: snapshot parent generation. Only the delete path (which
+    // rewrites the CDR layout) uses it — append mode intentionally
+    // leaves the parent's manifests in place. See the rationale on
+    // the local append path in `update/local.rs` (#201 regression).
+    let parent_gen = crate::update::parent_generation(&mut arch);
     drop(arch);
 
     // ── Delete path — takes over whenever at least one entry matched ──
@@ -352,6 +357,7 @@ fn run_update_remote_mpu(opts: Options, backend: RemoteBackend) -> Result<()> {
             &delete_matches,
             new_items,
             columnar_schema,
+            parent_gen,
         );
     }
 
@@ -374,6 +380,9 @@ fn run_update_remote_mpu(opts: Options, backend: RemoteBackend) -> Result<()> {
     // prefix in the final composed object.
     let mut temp = tempfile::NamedTempFile::new()
         .context("allocate temp file for s3 append tail")?;
+    // #201: append-mode S3 update keeps the parent manifests (same
+    // rationale as the local append path).
+    let _ = parent_gen;
     let tail_len = encode_new_tail(
         &opts,
         temp.as_file_mut(),
@@ -1202,6 +1211,7 @@ fn run_update_s3_delete(
     delete_matches: &HashSet<String>,
     new_items: Vec<WorkItem>,
     columnar_schema: Option<crate::columnar::ColumnarSchema>,
+    parent_gen: u64,
 ) -> Result<()> {
     // ── 1. Compute kept spans and shifted offsets ──────────────
     let mut kept_spans: Vec<KeptSpan> = Vec::with_capacity(existing.len());
@@ -1279,6 +1289,7 @@ fn run_update_s3_delete(
         total_kept_bytes,
         new_items,
         columnar_schema,
+        parent_gen,
     )?;
     temp.as_file_mut()
         .sync_all()
@@ -1317,6 +1328,7 @@ fn encode_delete_tail(
     total_kept_bytes: u64,
     new_items: Vec<WorkItem>,
     columnar_schema: Option<crate::columnar::ColumnarSchema>,
+    parent_gen: u64,
 ) -> Result<u64> {
     use std::io::BufWriter;
     temp.seek(SeekFrom::Start(0))?;
@@ -1324,7 +1336,14 @@ fn encode_delete_tail(
     let mut zw = ZipWriter::new_at(writer, total_kept_bytes);
 
     // Record kept entries in the new CDR with their SHIFTED offsets.
+    // #201: drop stale manifest sentinels; the fresh ones we emit at
+    // the end supersede them in the new CDR.
     for span in kept_spans {
+        if span.entry.name == crate::manifest::MANIFEST_ENTRY_NAME
+            || span.entry.name == crate::manifest::MANIFEST_V2_ENTRY_NAME
+        {
+            continue;
+        }
         zw.record_existing(&span.entry, span.new_lfh_offset);
     }
 
@@ -1371,6 +1390,9 @@ fn encode_delete_tail(
             columnar_seg_n,
         )?;
     }
+
+    // #201: fresh v1 + v2 manifest sentinels at parent_gen + 1.
+    crate::update::emit_update_manifests(&mut zw, opts, parent_gen + 1)?;
 
     let mut inner = zw.finish()?;
     inner.flush()?;

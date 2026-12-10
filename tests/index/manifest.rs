@@ -360,11 +360,13 @@ fn read_v2_generation(cwd: &Path, archive: &str) -> u64 {
     v["generation"].as_u64().expect("generation is u64")
 }
 
-/// Append-mode `tzip u` on an indexed archive must bump the v2
-/// manifest's generation counter by exactly one. Without #199 the
-/// generation stayed at 0 forever and the signal was unusable.
+/// Append-mode `tzip u` deliberately does NOT refresh the v2
+/// manifest (dropping it mid-archive would shift CDR positions
+/// and break any kept `.tzip/names.v1` MPH that points into them —
+/// see #201 rationale). The generation stays at the parent's; the
+/// user gets a warning on stderr pointing at `--atomic`.
 #[test]
-fn tzip_u_append_bumps_manifest_generation() {
+fn tzip_u_append_preserves_parent_manifest_and_warns() {
     let tmp = tempfile::tempdir().unwrap();
     make_json_corpus(&tmp.path().join("corpus"));
     run_tzip(
@@ -377,25 +379,29 @@ fn tzip_u_append_bumps_manifest_generation() {
     assert_eq!(read_v2_generation(tmp.path(), "out.zip"), 0);
 
     // Append a single new entry — pure-add, triggers append mode.
-    fs::write(tmp.path().join("extra.json"), b"{\"id\":99,\"user\":\"eve\"}\n").unwrap();
-    run_tzip(
+    fs::write(tmp.path().join("extra.json"), b"{\"id\":99}\n").unwrap();
+    let out = tzip_raw(
         tmp.path(),
-        &["u", "out.zip", "extra.json", "--index-terms", "*.json", "-q"],
+        &["u", "out.zip", "extra.json", "--index-terms", "*.json"],
     );
-    assert_eq!(
-        read_v2_generation(tmp.path(), "out.zip"),
-        1,
-        "generation did not bump on first `tzip u`"
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("append mode does not refresh the v2 manifest"),
+        "expected stale-manifest warning on stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("--atomic"),
+        "warning should point the operator at --atomic: {stderr}"
     );
 
-    // Second `tzip u` → generation = 2. Proves the counter actually
-    // reads parent + 1 rather than hard-coding anything.
-    fs::write(tmp.path().join("extra2.json"), b"{\"id\":100,\"user\":\"frank\"}\n").unwrap();
-    run_tzip(
-        tmp.path(),
-        &["u", "out.zip", "extra2.json", "--index-terms", "*.json", "-q"],
+    // Generation stays at 0 — the parent manifest was carried
+    // through unchanged.
+    assert_eq!(
+        read_v2_generation(tmp.path(), "out.zip"),
+        0,
+        "append must not bump generation"
     );
-    assert_eq!(read_v2_generation(tmp.path(), "out.zip"), 2);
 }
 
 /// Rebuild-mode `tzip u` (triggered by `--atomic`, `--sort`,
@@ -427,12 +433,48 @@ fn tzip_u_rebuild_bumps_manifest_generation() {
     );
 }
 
-/// After `tzip u` the fresh manifest still verifies — the segment
-/// table reflects the new CDR layout, not the pre-update state.
-/// Without #199 the stale manifest would cause `tzip verify` to
-/// report MOVED or MISSING findings and exit non-zero.
+/// After a rebuild-mode `tzip u` the fresh manifest still verifies
+/// — generation bumped, segment table reflects the new CDR layout.
+/// Append mode leaves the manifest stale (`--atomic` forces
+/// rebuild, see `verify_detects_stale_manifest_after_append`).
 #[test]
-fn verify_still_ok_after_tzip_u() {
+fn verify_still_ok_after_rebuild_tzip_u() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_json_corpus(&tmp.path().join("corpus"));
+    run_tzip(
+        tmp.path(),
+        &[
+            "create", "out.zip", "corpus", "-m", "deflate",
+            "--index-names", "-q",
+        ],
+    );
+    fs::write(tmp.path().join("extra.json"), b"{\"n\":42}\n").unwrap();
+    run_tzip(
+        tmp.path(),
+        &[
+            "u", "out.zip", "extra.json",
+            "--index-names", "--atomic", "-q",
+        ],
+    );
+    let out = tzip_raw(tmp.path(), &["verify", "out.zip"]);
+    assert!(
+        out.status.success(),
+        "verify must stay OK after rebuild `tzip u --atomic`: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("generation 1"),
+        "verify OK line should name the bumped generation: {stdout}"
+    );
+}
+
+/// Append-mode `tzip u` leaves the manifest stale on purpose. We
+/// document that by asserting `tzip verify` reports the EXTRA
+/// finding for the new segment the append wrote.
+#[test]
+fn verify_detects_stale_manifest_after_append() {
     let tmp = tempfile::tempdir().unwrap();
     make_json_corpus(&tmp.path().join("corpus"));
     run_tzip(
@@ -449,14 +491,12 @@ fn verify_still_ok_after_tzip_u() {
     );
     let out = tzip_raw(tmp.path(), &["verify", "out.zip"]);
     assert!(
-        out.status.success(),
-        "verify must stay OK after tzip u: stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
+        !out.status.success(),
+        "stale manifest after append must verify as non-OK"
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains("generation 1"),
-        "verify OK line should name the bumped generation: {stdout}"
+        stdout.contains("EXTRA"),
+        "expected EXTRA finding for the new append segment: {stdout}"
     );
 }

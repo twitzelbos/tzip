@@ -1059,6 +1059,14 @@ impl Archive {
         self.source
             .seek(SeekFrom::Start(off))
             .context("seek to LFH")?;
+        // #189-4.3: cap the LFH-header fetch. Without this, a
+        // remote source inflates this 30-byte read to the 256 KiB
+        // prefetch floor, which happens to cover the body — and
+        // then the subsequent `hint_bounded_read(comp_size)` in
+        // `stream_entry_source_to` never gets a fetch to cap.
+        // 30 bytes is the fixed LFH prefix; name + extra bytes
+        // are seeked past (not read) so we don't need to hint them.
+        self.source.hint_bounded_read(30);
         let mut hdr = [0u8; 30];
         self.source.read_exact(&mut hdr).context("read LFH header")?;
         let sig = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
@@ -1089,6 +1097,12 @@ pub(crate) fn stream_entry_source_to<W: std::io::Write>(
     source
         .seek(SeekFrom::Start(body_offset))
         .with_context(|| format!("seek to body of {}", re.name))?;
+    // #189-4.3: tell remote sources that the next `comp_size`
+    // bytes are a bounded read — they'll cap their adaptive
+    // prefetch so a `tzip cat` of a small entry doesn't pull the
+    // whole 256 KiB prefetch floor. Local sources (fs::File,
+    // MultiDiskSource) ignore the hint (default no-op).
+    source.hint_bounded_read(re.comp_size);
 
     let inner_method = method_from_id(re.inner_method, re.gp_flags)
         .ok_or_else(|| anyhow!("unsupported compression method {} on {}", re.inner_method, re.name))?;

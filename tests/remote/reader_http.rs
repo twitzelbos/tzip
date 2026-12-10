@@ -62,6 +62,11 @@ struct ServerGuard {
     /// collapses into fewer large GETs instead of O(bytes /
     /// floor) small ones.
     range_gets: Arc<std::sync::atomic::AtomicUsize>,
+    /// #189-4.3: total bytes returned in Range GET bodies. Lets
+    /// the bounded-prefetch test assert that a `tzip cat` of a
+    /// 1 KiB entry transfers close to 1 KiB, not the 256 KiB
+    /// prefetch floor.
+    range_bytes: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl ServerGuard {
@@ -71,6 +76,11 @@ impl ServerGuard {
     #[allow(dead_code)]
     fn range_get_count(&self) -> usize {
         self.range_gets
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+    #[allow(dead_code)]
+    fn range_bytes_count(&self) -> u64 {
+        self.range_bytes
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 }
@@ -101,6 +111,8 @@ fn serve_file(file_path: PathBuf, support_ranges: bool) -> ServerGuard {
     let stop2 = Arc::clone(&stop);
     let range_gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let range_gets2 = Arc::clone(&range_gets);
+    let range_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let range_bytes2 = Arc::clone(&range_bytes);
 
     let join = thread::spawn(move || {
         let server = tiny_http::Server::from_listener(listener, None)
@@ -118,8 +130,21 @@ fn serve_file(file_path: PathBuf, support_ranges: bool) -> ServerGuard {
                 .headers()
                 .iter()
                 .any(|h| h.field.as_str().as_str().eq_ignore_ascii_case("range"));
+            // Observe range-get bytes for the bounded-prefetch test.
+            // Parse the Range header to know how many bytes we WOULD
+            // serve back on a 206.
+            let range_hdr = req
+                .headers()
+                .iter()
+                .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case("range"))
+                .map(|h| h.value.as_str().to_string());
             if has_range {
                 range_gets2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(r) = range_hdr {
+                    if let Some(n) = range_served_bytes(&r, bytes.len() as u64) {
+                        range_bytes2.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
             }
             serve_one(req, &bytes, support_ranges);
         }
@@ -130,7 +155,25 @@ fn serve_file(file_path: PathBuf, support_ranges: bool) -> ServerGuard {
         stop,
         join: Some(join),
         range_gets,
+        range_bytes,
     }
+}
+
+/// Parse `bytes=start-end` and return the inclusive byte count the
+/// server would serve back on a 206. `None` on malformed ranges.
+fn range_served_bytes(raw: &str, total: u64) -> Option<u64> {
+    let rest = raw.strip_prefix("bytes=")?;
+    let (s, e) = rest.split_once('-')?;
+    let start: u64 = s.parse().ok()?;
+    let end: u64 = if e.is_empty() {
+        total.saturating_sub(1)
+    } else {
+        e.parse().ok()?
+    };
+    if start >= total || end >= total || start > end {
+        return None;
+    }
+    Some(end - start + 1)
 }
 
 fn serve_one(req: tiny_http::Request, body: &[u8], support_ranges: bool) {
@@ -379,6 +422,7 @@ fn serve_file_flaky(
         stop,
         join: Some(join),
         range_gets,
+        range_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
     }
 }
 
@@ -515,4 +559,67 @@ fn _touch() -> usize {
     let _: std::io::Empty = std::io::empty();
     let mut buf = [0u8; 1];
     std::io::empty().read(&mut buf).unwrap_or(0)
+}
+
+// ── #189-4.3 bounded-prefetch for `tzip cat` ──────────────────────────────
+
+/// `tzip cat` of a small entry transfers close to that entry's
+/// compressed size, not the 256 KiB prefetch floor. The
+/// `stream_entry_source_to` path now calls
+/// `source.hint_bounded_read(comp_size)` so remote sources cap
+/// their adaptive window to the bounded read.
+///
+/// Pre-fix: a 1 KiB `-m store` entry pulled ~256 KiB (CDR scan
+/// prefetch pollution + prefetch-floor body fetch).
+/// Post-fix: the body fetch is capped at ~1 KiB; only the CDR-scan
+/// portion still uses the adaptive window.
+#[test]
+fn http_cat_small_entry_does_not_inflate_to_prefetch_floor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("corpus");
+    fs::create_dir_all(&src).unwrap();
+    // Layout: sandwich tiny.bin between two 8 MiB pad entries so
+    // its body offset is around 8 MiB — cold vs both the initial
+    // start-of-archive fetch (first ~256 KiB) AND the EOCD/CDR
+    // tail fetch. That forces a separate body fetch, which is
+    // exactly the path the bounded-read hint optimizes.
+    let pad: Vec<u8> = (0..8 * 1024 * 1024).map(|i| (i % 256) as u8).collect();
+    fs::write(src.join("000-pad-a.bin"), &pad).unwrap();
+    let tiny: Vec<u8> = (0..900).map(|i| ((i * 7) % 256) as u8).collect();
+    fs::write(src.join("001-tiny.bin"), &tiny).unwrap();
+    fs::write(src.join("002-pad-b.bin"), &pad).unwrap();
+    run_tzip(
+        tmp.path(),
+        &["create", "out.zip", "corpus", "-m", "store", "--sort", "-q"],
+    );
+
+    let server = serve_file(tmp.path().join("out.zip"), true);
+    let url = server.url("/out.zip");
+    let (ok, stdout, stderr) = tzip_run(tmp.path(), &["cat", &url, "corpus/001-tiny.bin"]);
+    assert!(ok, "http cat failed: {stderr}");
+    assert_eq!(stdout, tiny, "http cat body differs from source");
+
+    // The body fetch must be bounded. The CDR-scan GETs still
+    // use the adaptive window (we're not changing those), so we
+    // assert the weaker bound that the total Range bytes served
+    // stay well under the per-GET prefetch floor * body-fetch count.
+    //
+    // Pre-fix: the body fetch alone pulled the 256 KiB prefetch
+    // floor since the archive is > 2 MiB. Total Range bytes
+    // served ≈ 256 KiB (body fetch) + 256 KiB (CDR scan) ≈ 512 KiB.
+    // Post-fix: body fetch is ≤ ~1 KiB; CDR scan still ≤ 256 KiB.
+    // 150 KiB is a wide safety margin that only passes with the
+    // bounded-read hint applied.
+    let served = server.range_bytes_count();
+    // Pre-fix measured on this fixture: ~327 KiB (EOCD tail
+    // 262 KiB + LFH-prefetch 65 KiB, which happens to cover the
+    // body). Post-fix: ~66 KiB (EOCD tail 65 KiB + capped LFH
+    // 30 B + capped body 900 B). 100 KiB is a wide safety margin
+    // that only passes with the bounded-read hint applied.
+    assert!(
+        served < 100 * 1024,
+        "http cat of a 900-byte stored entry transferred {served} bytes; \
+         the bounded-prefetch hint should keep the LFH probe + body fetch \
+         close to their actual sizes, not inflate to the 256 KiB floor",
+    );
 }

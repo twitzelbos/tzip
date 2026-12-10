@@ -95,7 +95,7 @@ pub enum SegmentKind {
 }
 
 /// Shape the verify path builds from the archive's actual CDR to
-/// hand to `Manifest::verify_against`. Carries exactly the four
+/// hand to `Manifest::verify_against`. Carries exactly the
 /// bytes-level fields the manifest claims so `verify_against` can
 /// do its comparison without knowing anything about the archive's
 /// reader abstraction.
@@ -105,6 +105,13 @@ pub struct ManifestActualSegment {
     pub lfh_offset: u64,
     pub comp_size: u64,
     pub uncomp_size: u64,
+    /// #197: lowercase hex SHA-256 of the segment body as it lives
+    /// on disk right now. `None` when the verify pass is running
+    /// with `--fast` (hash check skipped). `verify_against` compares
+    /// `Some` values against the manifest claim and reports
+    /// `HashMismatch` on disagreement; `None` skips the hash check
+    /// for this segment.
+    pub body_sha256: Option<String>,
 }
 
 /// One disagreement between the manifest and the archive, returned
@@ -128,6 +135,13 @@ pub enum ManifestFinding {
         actual_comp_size: u64,
         claimed_uncomp_size: u64,
         actual_uncomp_size: u64,
+    },
+    /// #197: segment body on disk doesn't hash to the manifest's
+    /// claim — catches in-place tampering that didn't move offsets.
+    HashMismatch {
+        name: String,
+        claimed: String,
+        actual: String,
     },
 }
 
@@ -162,6 +176,14 @@ pub struct SegmentRecord {
     /// 0 on `tzip create`; `tzip u` reads the parent manifest,
     /// adds 1, writes the new segments at the bumped generation.
     pub generation: u64,
+    /// #197: SHA-256 of the segment's PLAINTEXT body (not the
+    /// AES envelope), lowercase hex. `tzip verify` streams the
+    /// body on disk, re-hashes, and reports `HashMismatch` if
+    /// it differs — catches in-place tampering that didn't move
+    /// offsets. Omitted on archives built before #197 (serialized
+    /// as the empty string; the hash check is skipped for those).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body_sha256: String,
 }
 
 /// Private struct fields keep deslop-please's `field-leak` lint
@@ -345,6 +367,21 @@ impl Manifest {
                     actual_uncomp_size: a.uncomp_size,
                 });
             }
+            // #197: hash check. Skipped when the manifest didn't
+            // record a hash (pre-#197 archive) or when the caller
+            // passed `--fast` (ManifestActualSegment.body_sha256
+            // = None).
+            if let (false, Some(actual_hash)) =
+                (c.body_sha256.is_empty(), a.body_sha256.as_ref())
+            {
+                if *actual_hash != c.body_sha256 {
+                    out.push(ManifestFinding::HashMismatch {
+                        name: (*name).to_string(),
+                        claimed: c.body_sha256.clone(),
+                        actual: actual_hash.clone(),
+                    });
+                }
+            }
         }
         out
     }
@@ -381,6 +418,10 @@ pub fn harvest_segment_records(
         if matches!(kind, SegmentKind::Manifest) {
             continue;
         }
+        let body_sha256 = loc
+            .body_sha256
+            .map(|b| hex_encode(&b))
+            .unwrap_or_default();
         out.push(SegmentRecord {
             name: loc.name.clone(),
             kind,
@@ -389,9 +430,21 @@ pub fn harvest_segment_records(
             comp_size: loc.comp_size,
             uncomp_size: loc.uncomp_size,
             generation,
+            body_sha256,
         });
     }
     out
+}
+
+/// Lowercase-hex encoder for `[u8; 32]`. Lives next to the
+/// manifest since that's where SegmentRecord.body_sha256 is
+/// rendered.
+pub fn hex_encode(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
 }
 
 impl Manifest {
@@ -646,6 +699,7 @@ terms = 2
                 comp_size: 1024,
                 uncomp_size: 2048,
                 generation: 3,
+                body_sha256: "a".repeat(64),
             },
             SegmentRecord {
                 name: ".tzip/facets.v1/status_code".into(),
@@ -655,6 +709,7 @@ terms = 2
                 comp_size: 300,
                 uncomp_size: 300,
                 generation: 3,
+                body_sha256: "b".repeat(64),
             },
             SegmentRecord {
                 name: ".tzip/names.v1".into(),
@@ -664,6 +719,7 @@ terms = 2
                 comp_size: 400,
                 uncomp_size: 400,
                 generation: 3,
+                body_sha256: String::new(), // pre-#197 empty case
             },
         ]
     }
@@ -731,6 +787,7 @@ terms = 2
             comp_size: 2,
             uncomp_size: 3,
             generation: 0,
+            body_sha256: String::new(),
         }];
         let bytes = m.encode_v2().unwrap();
         let back = Manifest::decode_v2(&bytes).unwrap();
@@ -738,5 +795,102 @@ terms = 2
             SegmentKind::Facet { field } => assert_eq!(field, "user"),
             other => panic!("unexpected kind: {other:?}"),
         }
+    }
+
+    #[test]
+    fn hex_encode_lowercase_32_bytes() {
+        let bytes: [u8; 32] = [
+            0xde, 0xad, 0xbe, 0xef, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+            12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 0xff,
+        ];
+        let s = hex_encode(&bytes);
+        assert_eq!(s.len(), 64);
+        assert_eq!(&s[..8], "deadbeef");
+        assert_eq!(&s[62..], "ff");
+        assert!(s.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    }
+
+    /// `#[serde(skip_serializing_if)]` keeps the JSON tidy on
+    /// pre-#197 archives — empty hashes don't get a noisy field.
+    #[test]
+    fn v2_omits_empty_body_sha256_from_wire() {
+        let mut m = Manifest::new();
+        m.segments = vec![SegmentRecord {
+            name: ".tzip/names.v1".into(),
+            kind: SegmentKind::Names,
+            cdr_index: 0,
+            lfh_offset: 1,
+            comp_size: 2,
+            uncomp_size: 3,
+            generation: 0,
+            body_sha256: String::new(),
+        }];
+        let s = String::from_utf8(m.encode_v2().unwrap()).unwrap();
+        assert!(!s.contains("body_sha256"),
+            "empty hash should be omitted from wire: {s}");
+    }
+
+    /// Hash check surfaces a `HashMismatch` finding when the actual
+    /// body hash disagrees with the manifest's claim.
+    #[test]
+    fn verify_against_reports_hash_mismatch() {
+        let mut m = Manifest::new();
+        m.segments = vec![SegmentRecord {
+            name: ".tzip/terms.v1".into(),
+            kind: SegmentKind::Terms,
+            cdr_index: 0,
+            lfh_offset: 100,
+            comp_size: 50,
+            uncomp_size: 50,
+            generation: 0,
+            body_sha256: "a".repeat(64),
+        }];
+        let actuals = vec![ManifestActualSegment {
+            name: ".tzip/terms.v1".into(),
+            cdr_index: 0,
+            lfh_offset: 100,
+            comp_size: 50,
+            uncomp_size: 50,
+            body_sha256: Some("b".repeat(64)),
+        }];
+        let findings = m.verify_against(&actuals);
+        assert_eq!(findings.len(), 1);
+        match &findings[0] {
+            ManifestFinding::HashMismatch { name, claimed, actual } => {
+                assert_eq!(name, ".tzip/terms.v1");
+                assert_eq!(claimed, &"a".repeat(64));
+                assert_eq!(actual, &"b".repeat(64));
+            }
+            other => panic!("expected HashMismatch, got {other:?}"),
+        }
+    }
+
+    /// `--fast` mode plants `body_sha256 = None` so the hash check
+    /// is skipped per-segment. Offset / size / cdr_index checks
+    /// still run.
+    #[test]
+    fn verify_against_skips_hash_check_when_actual_is_none() {
+        let mut m = Manifest::new();
+        m.segments = vec![SegmentRecord {
+            name: ".tzip/terms.v1".into(),
+            kind: SegmentKind::Terms,
+            cdr_index: 0,
+            lfh_offset: 100,
+            comp_size: 50,
+            uncomp_size: 50,
+            generation: 0,
+            body_sha256: "a".repeat(64),
+        }];
+        let actuals = vec![ManifestActualSegment {
+            name: ".tzip/terms.v1".into(),
+            cdr_index: 0,
+            lfh_offset: 100,
+            comp_size: 50,
+            uncomp_size: 50,
+            body_sha256: None,
+        }];
+        let findings = m.verify_against(&actuals);
+        assert!(findings.is_empty(),
+            "--fast should skip hash check, got findings: {findings:?}");
     }
 }

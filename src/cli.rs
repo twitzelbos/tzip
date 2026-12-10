@@ -1963,12 +1963,19 @@ pub struct VerifyArgs {
     pub password: Option<String>,
     #[arg(long, conflicts_with = "password")]
     pub password_file: Option<PathBuf>,
+    /// Skip the per-segment SHA-256 hash pass. Default: hash every
+    /// claimed segment body and compare to the manifest. `--fast`
+    /// keeps the cheap offset / size / CDR-index checks but no
+    /// tamper detection. See #197.
+    #[arg(long)]
+    pub fast: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct VerifyOptions {
     pub archive: PathBuf,
     pub password: Option<String>,
+    pub fast: bool,
 }
 
 impl VerifyArgs {
@@ -1979,6 +1986,7 @@ impl VerifyArgs {
                 self.password.as_deref(),
                 self.password_file.as_deref(),
             )?,
+            fast: self.fast,
         })
     }
 }

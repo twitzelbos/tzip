@@ -84,6 +84,12 @@ pub struct ZipWriter<W: Write + Seek> {
     /// before writing. Writer is single-threaded so one buffer is
     /// enough; keeping it avoids an alloc+free per entry.
     lfh_scratch: Vec<u8>,
+    /// #197: plaintext SHA-256 for each `.tzip/*` sentinel the writer
+    /// has emitted, keyed by entry name. Populated via
+    /// `record_sentinel_hash` (called by `sentinel::emit`) so the
+    /// manifest harvester can stamp each SegmentRecord with its
+    /// body hash without re-hashing the just-written bytes.
+    sentinel_hashes: std::collections::BTreeMap<String, [u8; 32]>,
 }
 
 struct CentralEntry {
@@ -114,11 +120,23 @@ pub struct EntryLocation {
     pub lfh_offset: u64,
     pub comp_size: u64,
     pub uncomp_size: u64,
+    /// #197: SHA-256 of the plaintext body for `.tzip/*` sentinels
+    /// whose `emit()` call recorded one. `None` for user entries
+    /// (we don't hash user payloads — the manifest only fingerprints
+    /// its own sidecars).
+    pub body_sha256: Option<[u8; 32]>,
 }
 
 impl<W: Write + Seek> ZipWriter<W> {
     pub fn new(inner: W) -> Self {
-        Self { inner, entries: Vec::new(), pos: 0, carry_src_pos: None, lfh_scratch: Vec::new() }
+        Self {
+            inner,
+            entries: Vec::new(),
+            pos: 0,
+            carry_src_pos: None,
+            lfh_scratch: Vec::new(),
+            sentinel_hashes: std::collections::BTreeMap::new(),
+        }
     }
 
     /// Fresh writer positioned at `start_pos`. Used by update:
@@ -130,7 +148,23 @@ impl<W: Write + Seek> ZipWriter<W> {
     /// writing. `finish()` will treat `start_pos` + accumulated writes as
     /// `cd_offset`.
     pub fn new_at(inner: W, start_pos: u64) -> Self {
-        Self { inner, entries: Vec::new(), pos: start_pos, carry_src_pos: None, lfh_scratch: Vec::new() }
+        Self {
+            inner,
+            entries: Vec::new(),
+            pos: start_pos,
+            carry_src_pos: None,
+            lfh_scratch: Vec::new(),
+            sentinel_hashes: std::collections::BTreeMap::new(),
+        }
+    }
+
+    /// #197: stash a sentinel entry's plaintext SHA-256 so
+    /// `harvest_segment_records` can stamp the v2 SegmentRecord
+    /// without rehashing the bytes. Called from `sentinel::emit`
+    /// right after it computes the hash; no-op for user entries
+    /// (nothing calls it on them).
+    pub fn record_sentinel_hash(&mut self, name: &str, hash: [u8; 32]) {
+        self.sentinel_hashes.insert(name.to_string(), hash);
     }
 
     /// Record a central-directory entry for a body that is already on disk
@@ -154,12 +188,17 @@ impl<W: Write + Seek> ZipWriter<W> {
     /// its on-disk location without the sentinel module itself
     /// knowing the archive's byte layout.
     pub fn last_entry_location(&self) -> Option<EntryLocation> {
-        self.entries.last().map(|e| EntryLocation {
-            name: String::from_utf8_lossy(&e.name).into_owned(),
-            cdr_index: (self.entries.len() - 1) as u32,
-            lfh_offset: e.lfh_offset,
-            comp_size: e.comp_size,
-            uncomp_size: e.uncomp_size,
+        self.entries.last().map(|e| {
+            let name = String::from_utf8_lossy(&e.name).into_owned();
+            let body_sha256 = self.sentinel_hashes.get(&name).copied();
+            EntryLocation {
+                name,
+                cdr_index: (self.entries.len() - 1) as u32,
+                lfh_offset: e.lfh_offset,
+                comp_size: e.comp_size,
+                uncomp_size: e.uncomp_size,
+                body_sha256,
+            }
         })
     }
 
@@ -170,12 +209,17 @@ impl<W: Write + Seek> ZipWriter<W> {
         self.entries
             .iter()
             .enumerate()
-            .map(|(i, e)| EntryLocation {
-                name: String::from_utf8_lossy(&e.name).into_owned(),
-                cdr_index: i as u32,
-                lfh_offset: e.lfh_offset,
-                comp_size: e.comp_size,
-                uncomp_size: e.uncomp_size,
+            .map(|(i, e)| {
+                let name = String::from_utf8_lossy(&e.name).into_owned();
+                let body_sha256 = self.sentinel_hashes.get(&name).copied();
+                EntryLocation {
+                    name,
+                    cdr_index: i as u32,
+                    lfh_offset: e.lfh_offset,
+                    comp_size: e.comp_size,
+                    uncomp_size: e.uncomp_size,
+                    body_sha256,
+                }
             })
             .collect()
     }

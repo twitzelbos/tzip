@@ -15,6 +15,7 @@
 //! reported, 2 = error (unreadable archive / corrupt v2 sentinel).
 
 use anyhow::{Context, Result};
+use sha2::{Digest, Sha256};
 
 use crate::cli::VerifyOptions;
 use crate::manifest::{
@@ -22,6 +23,27 @@ use crate::manifest::{
     MANIFEST_V2_ENTRY_NAME,
 };
 use crate::reader::open_archive;
+
+struct Sha256HashSink {
+    inner: Sha256,
+}
+impl Sha256HashSink {
+    fn new() -> Self {
+        Self { inner: Sha256::new() }
+    }
+    fn finalize(self) -> [u8; 32] {
+        self.inner.finalize().into()
+    }
+}
+impl std::io::Write for Sha256HashSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.update(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Top-level entry. Returns an exit code: 0 OK, 1 disagreement.
 pub fn run(opts: VerifyOptions) -> Result<i32> {
@@ -52,7 +74,19 @@ pub fn run(opts: VerifyOptions) -> Result<i32> {
     // Collect the archive's actual sentinel entries. Skip the two
     // manifest sentinels themselves — they're deliberately excluded
     // from the manifest's claim table.
-    let mut actuals: Vec<ManifestActualSegment> = Vec::new();
+    //
+    // First pass: walk the CDR to enumerate the sentinels + their
+    // byte-level metadata. We can't stream-hash in the same loop
+    // because `arch.iter_entries()` borrows `arch` immutably and
+    // `stream_entry_to` needs a mutable borrow.
+    struct SentinelCdr {
+        name: String,
+        cdr_index: u32,
+        lfh_offset: u64,
+        comp_size: u64,
+        uncomp_size: u64,
+    }
+    let mut sentinels: Vec<SentinelCdr> = Vec::new();
     for (idx, e) in arch.iter_entries().enumerate() {
         if e.name == MANIFEST_V2_ENTRY_NAME || e.name == MANIFEST_ENTRY_NAME {
             continue;
@@ -60,12 +94,40 @@ pub fn run(opts: VerifyOptions) -> Result<i32> {
         if Manifest::classify_sentinel_name(&e.name).is_none() {
             continue;
         }
-        actuals.push(ManifestActualSegment {
+        sentinels.push(SentinelCdr {
             name: e.name.clone(),
             cdr_index: idx as u32,
             lfh_offset: e.lfh_offset,
             comp_size: e.comp_size,
             uncomp_size: e.uncomp_size,
+        });
+    }
+
+    // Second pass: stream-hash each sentinel body unless `--fast`
+    // was passed. On a huge archive this is the dominant cost of
+    // `tzip verify`, which is exactly why `--fast` exists (#197).
+    let mut actuals: Vec<ManifestActualSegment> = Vec::with_capacity(sentinels.len());
+    for s in sentinels {
+        let body_sha256 = if opts.fast {
+            None
+        } else {
+            let idx = arch
+                .lookup_entry_idx(&s.name)
+                .expect("sentinel we just enumerated must exist");
+            let mut sink = Sha256HashSink::new();
+            arch.stream_entry_to(idx, opts.password.as_deref(), &mut sink)
+                .with_context(|| {
+                    format!("hash-stream sentinel body {}", s.name)
+                })?;
+            Some(crate::manifest::hex_encode(&sink.finalize()))
+        };
+        actuals.push(ManifestActualSegment {
+            name: s.name,
+            cdr_index: s.cdr_index,
+            lfh_offset: s.lfh_offset,
+            comp_size: s.comp_size,
+            uncomp_size: s.uncomp_size,
+            body_sha256,
         });
     }
 
@@ -109,6 +171,13 @@ pub fn run(opts: VerifyOptions) -> Result<i32> {
                     actual_lfh_offset,
                     actual_comp_size,
                     actual_uncomp_size,
+                );
+            }
+            ManifestFinding::HashMismatch { name, claimed, actual } => {
+                println!(
+                    "tzip verify: HASH_MISMATCH sentinel {} — \
+                     manifest sha256={} archive sha256={}",
+                    name, claimed, actual,
                 );
             }
         }

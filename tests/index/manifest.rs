@@ -470,6 +470,110 @@ fn verify_still_ok_after_rebuild_tzip_u() {
     );
 }
 
+// ── #197 content-hash tamper detection ────────────────────────────────────
+
+/// `tzip verify` on a freshly built archive reports each segment's
+/// body SHA-256 as matching: no HASH_MISMATCH finding, exit 0.
+#[test]
+fn verify_hash_pass_ok_on_fresh_archive() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_json_corpus(&tmp.path().join("corpus"));
+    run_tzip(
+        tmp.path(),
+        &[
+            "create", "out.zip", "corpus", "-m", "deflate",
+            "--index-terms", "*.json", "-q",
+        ],
+    );
+    // Default verify runs the hash pass.
+    let out = tzip_raw(tmp.path(), &["verify", "out.zip"]);
+    assert!(
+        out.status.success(),
+        "verify must stay OK with hash pass on fresh archive: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// In-place flip of a byte inside a sentinel body — same CDR layout,
+/// same offsets, but the body no longer hashes to the manifest's
+/// claim. Default `tzip verify` MUST detect this. `--fast` is
+/// expected to pass (that's exactly what the flag opts out of).
+#[test]
+fn verify_detects_in_place_body_tamper_default_strict_fast_skips() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_json_corpus(&tmp.path().join("corpus"));
+    run_tzip(
+        tmp.path(),
+        &[
+            "create", "out.zip", "corpus", "-m", "store",
+            "--index-terms", "*.json", "-q",
+        ],
+    );
+
+    // Flip a byte inside the stored (uncompressed, unencrypted)
+    // terms.v1 body. The TZTI magic is its first 4 bytes; flipping
+    // a byte a few positions in lands in the MPH blob.
+    let archive = tmp.path().join("out.zip");
+    let mut bytes = fs::read(&archive).unwrap();
+    let i = bytes
+        .windows(4)
+        .position(|w| w == b"TZTI")
+        .expect("TZTI magic should exist in the archive");
+    bytes[i + 5] ^= 0xff;
+    fs::write(&archive, &bytes).unwrap();
+
+    // Default: detects.
+    let out = tzip_raw(tmp.path(), &["verify", "out.zip"]);
+    assert!(
+        !out.status.success(),
+        "default verify must fail on tampered body"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("HASH_MISMATCH"),
+        "expected HASH_MISMATCH finding on tampered body: {stdout}"
+    );
+
+    // --fast: doesn't hash, so it passes.
+    let out = tzip_raw(tmp.path(), &["verify", "--fast", "out.zip"]);
+    assert!(
+        out.status.success(),
+        "--fast must skip the hash check and pass even on tampered body"
+    );
+}
+
+/// Verify end-to-end: the v2 manifest actually carries a sha256 for
+/// each emitted sentinel. Pre-#197 archives had empty hashes.
+#[test]
+fn v2_manifest_carries_body_sha256_for_each_segment() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_json_corpus(&tmp.path().join("corpus"));
+    run_tzip(
+        tmp.path(),
+        &[
+            "create", "out.zip", "corpus", "-m", "deflate",
+            "--index-terms", "*.json", "--facet", ".status_code", "-q",
+        ],
+    );
+    let out = tzip_raw(tmp.path(), &["cat", "out.zip", ".tzip/manifest.v2.json"]);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    for seg in v["segments"].as_array().unwrap() {
+        let name = seg["name"].as_str().unwrap();
+        let h = seg["body_sha256"].as_str().unwrap_or("");
+        assert_eq!(
+            h.len(),
+            64,
+            "segment {} must carry a 64-char hex sha256; got {:?}",
+            name, h
+        );
+        assert!(
+            h.chars().all(|c| c.is_ascii_hexdigit()),
+            "segment {} sha256 must be lowercase hex: {h}",
+            name
+        );
+    }
+}
+
 /// Append-mode `tzip u` leaves the manifest stale on purpose. We
 /// document that by asserting `tzip verify` reports the EXTRA
 /// finding for the new segment the append wrote.

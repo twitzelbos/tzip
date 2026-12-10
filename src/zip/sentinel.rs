@@ -24,12 +24,22 @@ use crate::zipwriter::{EncodedEntry, ZipWriter};
 /// stored (uncompressed), with CRC-32 computed over the plaintext
 /// body. When `opts.password` is non-empty the body is AE-2
 /// encrypted and the entry is marked with method 99 (AES).
+///
+/// Returns the plaintext body's SHA-256 so the caller can record
+/// it in the v2 manifest (#197). Hashing the plaintext (not the
+/// ciphertext) keeps the manifest check sound across AES-enabled
+/// archives — the hash fingerprints the extracted body, not the
+/// envelope it happens to be wrapped in.
 pub fn emit<W: Write + Seek>(
     zw: &mut ZipWriter<W>,
     opts: &Options,
     name: &str,
     body: Vec<u8>,
-) -> Result<()> {
+) -> Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut sha = Sha256::new();
+    sha.update(&body);
+    let sha256: [u8; 32] = sha.finalize().into();
     let mut hasher = crc32fast::Hasher::new();
     hasher.update(&body);
     let crc = hasher.finalize();
@@ -62,5 +72,10 @@ pub fn emit<W: Write + Seek>(
         index_terms: None,
         facet_body: None,
     };
-    zw.write_entry(e)
+    zw.write_entry(e)?;
+    // Stash on the writer so the manifest harvester can stamp the
+    // SegmentRecord without re-hashing. See
+    // `ZipWriter::record_sentinel_hash`.
+    zw.record_sentinel_hash(name, sha256);
+    Ok(sha256)
 }

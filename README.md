@@ -1174,8 +1174,8 @@ fi
 manifest** (`.tzip/manifest.v2.json`) against the real central
 directory. The v2 manifest records every tzip-owned sidecar
 (names, terms, facets, columnar) with its CDR index, LFH byte
-offset, and compressed/uncompressed size, plus a monotonic
-archive generation counter. `verify` reports:
+offset, compressed/uncompressed size, plaintext-body SHA-256, and
+a monotonic archive generation counter. `verify` reports:
 
 - **MISSING**: the manifest claims a segment the archive doesn't
   contain (stale manifest from an in-place edit that didn't
@@ -1184,6 +1184,9 @@ archive generation counter. `verify` reports:
   doesn't mention (manifest predates the segment).
 - **MOVED**: both carry the segment, but offsets or sizes
   disagree (segment was rewritten; manifest wasn't).
+- **HASH_MISMATCH**: segment body on disk doesn't hash to the
+  manifest's claim — catches in-place byte-level tampering that
+  didn't move offsets. Pass `--fast` to skip the hash pass.
 
 Exit status: 0 OK, 1 any disagreement, 2 error. Archives built
 before the v2 manifest existed verify as a no-op (0 OK) — the
@@ -1192,11 +1195,14 @@ command is additive, not a hard gate. See #188.
 ```
 $ tzip verify out.zip
 tzip verify: OK — 3 segment(s) accounted for, generation 0.
+
+$ tzip verify --fast s3://big/archive.zip  # offsets only, no hash
 ```
 
-This is phase 1 of the unified manifest work. Content hashes,
-`--strict` validity classification, and per-reader manifest
-consultation are tracked as follow-ups (#188 subthread).
+This is the current state of the unified manifest work (phase 1:
+schema + verify; phase 2: generation bumps on `tzip u` rebuild;
+phase 3: SHA-256 hash check). `--strict` validity classification
+and per-reader manifest consultation remain as #188 follow-ups.
 
 ---
 

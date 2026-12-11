@@ -333,6 +333,12 @@ impl Archive {
         source
             .seek(SeekFrom::Start(cd_offset))
             .with_context(|| format!("seek to central directory at {}", cd_offset))?;
+        // #189-4.3: cap the CDR fetch to its known size so a remote
+        // source doesn't inflate past the CDR into an unused prefetch
+        // window. On a small-CDR archive served from S3/HTTP this
+        // keeps the CDR fetch tight instead of pulling the default
+        // 256 KiB prefetch floor.
+        source.hint_bounded_read(cd_size);
         // Pre-sized Vec + `read_to_end` through a `Take` — fills the
         // buffer in one shot without the zero-memset that `vec![0u8; N]`
         // would pay on top. On a multi-MB CDR the memset was pure waste.
@@ -446,6 +452,8 @@ impl Archive {
         source
             .seek(SeekFrom::Start(cd_offset))
             .with_context(|| format!("seek to multi-disk CDR at absolute offset {}", cd_offset))?;
+        // #189-4.3: same bounded hint as the single-disk CDR read.
+        source.hint_bounded_read(cd_size);
         let mut cdr_bytes: Vec<u8> = Vec::with_capacity(cd_size as usize);
         (&mut *source)
             .take(cd_size)

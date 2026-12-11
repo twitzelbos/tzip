@@ -710,6 +710,15 @@ pub fn header(name: &str, value: &str) -> tiny_http::Header {
 
 fn parse_bytes_range(raw: &str, total: u64) -> Option<(u64, u64)> {
     let rest = raw.strip_prefix("bytes=")?;
+    // Suffix `bytes=-N` (last N bytes) — #189-4.1.
+    if let Some(n_str) = rest.strip_prefix('-') {
+        let n: u64 = n_str.parse().ok()?;
+        if n == 0 {
+            return None;
+        }
+        let n = n.min(total);
+        return Some((total - n, total - 1));
+    }
     let (s, e) = rest.split_once('-')?;
     let start: u64 = s.parse().ok()?;
     let end: u64 = if e.is_empty() {

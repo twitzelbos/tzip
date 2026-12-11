@@ -206,7 +206,19 @@ impl S3Source {
     }
 
     fn probe_len(&mut self) -> Result<()> {
-        let signed = self.sign(&[ExtraHeader { name: "Range", value: "bytes=0-0" }])?;
+        // #189-4.1: fetch a SUFFIX range (the last 64 KiB), not a
+        // single byte. Every ZIP opener's immediate next step is an
+        // EOCD scan over the tail, so this collapses probe + EOCD
+        // scan into one request — AND on archives smaller than
+        // `PROBE_SUFFIX`, the entire file (including the CDR)
+        // arrives in that single response. For archives of a few
+        // hundred entries, that's 3 Range GETs → 1 on open.
+        //
+        // Suffix ranges are supported by every S3-compatible target
+        // tzip targets (AWS S3, MinIO, LocalStack, GCS).
+        const PROBE_SUFFIX: u64 = 64 * 1024;
+        let range_hdr = format!("bytes=-{}", PROBE_SUFFIX);
+        let signed = self.sign(&[ExtraHeader { name: "Range", value: &range_hdr }])?;
         let mut req = self.agent.get(&signed.url);
         for (k, v) in &signed.headers {
             req = req.set(k, v);
@@ -219,23 +231,48 @@ impl S3Source {
         if status != 206 && status != 200 {
             bail!("S3 probe returned unexpected status {}", status);
         }
-        let cr = resp
-            .header("Content-Range")
-            .ok_or_else(|| anyhow!("S3 probe response missing Content-Range"))?
-            .to_string();
         // Capture the S3 ETag for the index cache (Phase 6) before
         // consuming the response body.
         self.fingerprint = resp.header("ETag").map(|s| s.to_string());
-        let total = cr
-            .split('/')
-            .nth(1)
-            .and_then(|t| t.parse::<u64>().ok())
-            .ok_or_else(|| anyhow!("could not parse S3 Content-Range {:?}", cr))?;
+        // Content-Range tells us the total object size AND where
+        // the returned bytes land. On a 206 we get `bytes
+        // start-end/total`. On a 200 (archive smaller than the
+        // requested suffix) we get Content-Length and bytes start
+        // at 0.
+        let (total, cache_start) = if status == 206 {
+            let cr = resp
+                .header("Content-Range")
+                .ok_or_else(|| anyhow!("S3 probe response missing Content-Range"))?
+                .to_string();
+            // Format: "bytes <start>-<end>/<total>"
+            let rest = cr
+                .strip_prefix("bytes ")
+                .ok_or_else(|| anyhow!("S3 probe Content-Range has no 'bytes ' prefix: {:?}", cr))?;
+            let (range_part, total_str) = rest
+                .split_once('/')
+                .ok_or_else(|| anyhow!("S3 probe Content-Range missing '/': {:?}", cr))?;
+            let (start_str, _) = range_part
+                .split_once('-')
+                .ok_or_else(|| anyhow!("S3 probe Content-Range range malformed: {:?}", cr))?;
+            let total: u64 = total_str
+                .parse()
+                .with_context(|| format!("could not parse S3 Content-Range total {:?}", cr))?;
+            let start: u64 = start_str
+                .parse()
+                .with_context(|| format!("could not parse S3 Content-Range start {:?}", cr))?;
+            (total, start)
+        } else {
+            // 200: the archive was smaller than our suffix request.
+            let total = resp
+                .header("Content-Length")
+                .and_then(|s| s.parse::<u64>().ok())
+                .ok_or_else(|| anyhow!("S3 probe 200 missing Content-Length"))?;
+            (total, 0)
+        };
         self.len = total;
-        // Keep the single byte we pulled as initial cache.
         let mut buf = Vec::new();
         resp.into_reader().read_to_end(&mut buf)?;
-        self.cache_start = 0;
+        self.cache_start = cache_start;
         self.cache = buf;
         Ok(())
     }

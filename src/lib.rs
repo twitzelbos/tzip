@@ -109,6 +109,13 @@ pub mod serve;
 #[path = "cmd/verify.rs"]
 pub mod verify;
 
+// #181: reversible PDF-stream recompression. Behind
+// `--features pdf-preflate` because preflate-rs transitively pulls
+// in LGPL `cabac`; see `src/pdf.rs` for the roundtrip API + roadmap.
+#[cfg(feature = "pdf-preflate")]
+#[path = "pdf.rs"]
+pub mod pdf;
+
 // ── Platform-gated modules (also live under `src/platform/`) ──────────────
 #[cfg(target_os = "macos")]
 #[path = "io/bulk_walker.rs"]

@@ -39,6 +39,11 @@ raw-apfs = ["dep:apfs"]
 # (`swiftc`, `codesign`) at build time. Pulls in Keychain support via
 # `security-framework` + runs cbindgen for the Rust↔Swift ABI header.
 fskit = ["dep:security-framework", "dep:cbindgen"]
+# #181: reversible PDF-stream recompression via preflate. Enabling this
+# feature links the LGPL-licensed `cabac` crate transitively through
+# `preflate-rs`; keep it opt-in so the default BSD-3 build stays clean.
+# See `src/pdf.rs` for the roundtrip API.
+pdf-preflate = ["dep:preflate-rs"]
 
 [dependencies]
 # Vendored (patched) APFS parser (MIT, upstream Dil4rd/dpp).
@@ -135,6 +140,10 @@ signal-hook = "0.3"
 # is a thin Rust wrapper over macOS Security.framework — used here to stash
 # AES mount passwords in the user Keychain under a per-mount UUID tag.
 security-framework = { version = "2.11", optional = true }
+# #181: reversible DEFLATE-stream recompression, gated behind
+# `pdf-preflate`. Transitively pulls in the LGPL `cabac` crate, so
+# the default BSD-3 build leaves this opt-in.
+preflate-rs = { version = "0.7", optional = true }
 compcol = { version = "0.8", default-features = false, features = ["zip_shrink", "zip_reduce", "zip_implode", "alloc", "deflate64", "ppmd"] }
 ppmd-rust = "1.5"
 

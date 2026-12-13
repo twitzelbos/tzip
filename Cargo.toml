@@ -262,6 +262,10 @@ path = "tests/zip/roundtrip.rs"
 name = "update"
 path = "tests/zip/update.rs"
 [[test]]
+name = "pdf_preflate"
+path = "tests/zip/pdf_preflate.rs"
+required-features = ["pdf-preflate"]
+[[test]]
 name = "crash_matrix"
 path = "tests/zip/crash_matrix.rs"
 [[test]]

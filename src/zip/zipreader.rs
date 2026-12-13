@@ -1112,6 +1112,35 @@ pub(crate) fn stream_entry_source_to<W: std::io::Write>(
     // MultiDiskSource) ignore the hint (default no-op).
     source.hint_bounded_read(re.comp_size);
 
+    // #181 phase 2b2: tzip-native preflate-recompressed PDF entry.
+    // On the default build (`pdf-preflate` feature OFF) we surface
+    // a clear "install with that feature to decode" error; with the
+    // feature on, materialise the body, reverse the pipeline, and
+    // stream the reconstructed PDF to dst.
+    if re.method_on_wire == crate::zipformat::METHOD_TZIP_PDF_PREFLATE {
+        #[cfg(not(feature = "pdf-preflate"))]
+        {
+            anyhow::bail!(
+                "entry {} uses the tzip-native pdf-preflate method (65533); \
+                 rebuild tzip with `--features pdf-preflate` to extract it",
+                re.name
+            );
+        }
+        #[cfg(feature = "pdf-preflate")]
+        {
+            let mut blob: Vec<u8> = Vec::with_capacity(re.comp_size as usize);
+            (&mut *source)
+                .take(re.comp_size)
+                .read_to_end(&mut blob)
+                .with_context(|| format!("read preflated-PDF blob for {}", re.name))?;
+            let pdf = crate::pdf::decode_preflated_pdf(&blob)
+                .with_context(|| format!("decode preflated-PDF blob for {}", re.name))?;
+            std::io::Write::write_all(dst, &pdf)
+                .with_context(|| format!("write reconstructed PDF {}", re.name))?;
+            return Ok(pdf.len() as u64);
+        }
+    }
+
     let inner_method = method_from_id(re.inner_method, re.gp_flags)
         .ok_or_else(|| anyhow!("unsupported compression method {} on {}", re.inner_method, re.name))?;
 

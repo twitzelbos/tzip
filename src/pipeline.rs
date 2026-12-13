@@ -61,6 +61,7 @@ pub(crate) fn encode_item(
     want_sha256: bool,
     index_terms_match: bool,
     want_facet_body: bool,
+    pdf_recompress: bool,
 ) -> Result<EncodedEntry> {
     encode_one(
         raw,
@@ -73,6 +74,7 @@ pub(crate) fn encode_item(
         want_sha256,
         index_terms_match,
         want_facet_body,
+        pdf_recompress,
     )
 }
 
@@ -645,6 +647,7 @@ pub fn run(opts: Options) -> Result<()> {
     let level = opts.level;
     let want_md5 = opts.write_md5;
     let want_sha256 = opts.write_sha256;
+    let pdf_recompress = opts.pdf_recompress;
     // Share `--index-terms` globs across worker threads. Compiled once
     // here; each worker checks per-entry whether the name matches any
     // of them and tokenises the plaintext when it does.
@@ -735,6 +738,7 @@ pub fn run(opts: Options) -> Result<()> {
                     want_sha256,
                     index_terms_match,
                     want_facet_body,
+                    pdf_recompress,
                 )?;
                 if let Some(t) = &tui_handle {
                     let elapsed = started.elapsed().as_secs_f64();
@@ -1278,9 +1282,11 @@ fn encode_one(
     want_sha256: bool,
     index_terms_match: bool,
     want_facet_body: bool,
+    pdf_recompress: bool,
 ) -> Result<EncodedEntry> {
     let RawItem { index, item, bytes } = raw;
     let uncompressed_size = bytes.len() as u64;
+    let _ = pdf_recompress; // may be unused on non-feature builds
 
     // Fused plaintext pass: CRC-32 + optional MD5 + optional SHA-256
     // (+ optional term tokenization) in one sweep so each extra
@@ -1325,20 +1331,54 @@ fn encode_one(
         None
     };
 
-    // Store-method fast path: bypass `compress`'s per-call memcpy and
-    // hand the input Vec straight through. For `Owned` reads this is
-    // a zero-copy move; `Mapped` still needs a copy to materialise an
-    // owned body for the writer. Combined, this halves memory traffic
-    // on `-m store` for small-to-medium corpora.
-    let out = if single_file_parallel {
-        compress::compress_parallel_deflate(&bytes, level)?
+    // #181 phase 2b2: preflate-recompress .pdf entries when the
+    // user opted in with `--pdf-recompress` AND the feature is
+    // built in. On success the entry is stored with the tzip-
+    // native method 65533; on `None` (no FlateDecode streams, or
+    // preflate couldn't model one of them) we fall through to the
+    // regular method dispatch.
+    #[cfg(feature = "pdf-preflate")]
+    let preflated: Option<Vec<u8>> =
+        if pdf_recompress && item.name_in_archive.to_ascii_lowercase().ends_with(".pdf") {
+            crate::pdf::encode_preflated_pdf(&bytes[..])?
+        } else {
+            None
+        };
+    #[cfg(not(feature = "pdf-preflate"))]
+    let preflated: Option<Vec<u8>> = None;
+
+    let (out, inner_method, version_needed) = if let Some(blob) = preflated {
+        // Stored verbatim as method 65533; no separate deflate pass.
+        (
+            compress::CompressOut { data: blob, gp_bit1: false },
+            crate::zipformat::METHOD_TZIP_PDF_PREFLATE,
+            20,
+        )
+    } else if single_file_parallel {
+        (
+            compress::compress_parallel_deflate(&bytes, level)?,
+            compress::method_id(method),
+            compress::version_needed(method),
+        )
     } else if matches!(method, Method::Store) {
-        compress::CompressOut { data: bytes.into_vec(), gp_bit1: false }
+        // Store-method fast path: bypass `compress`'s per-call memcpy
+        // and hand the input Vec straight through. For `Owned` reads
+        // this is a zero-copy move; `Mapped` still needs a copy to
+        // materialise an owned body for the writer. Combined, this
+        // halves memory traffic on `-m store` for small-to-medium
+        // corpora.
+        (
+            compress::CompressOut { data: bytes.into_vec(), gp_bit1: false },
+            compress::method_id(method),
+            compress::version_needed(method),
+        )
     } else {
-        compress::compress(method, level, &bytes, scratch)?
+        (
+            compress::compress(method, level, &bytes, scratch)?,
+            compress::method_id(method),
+            compress::version_needed(method),
+        )
     };
-    let inner_method = compress::method_id(method);
-    let version_needed = compress::version_needed(method);
 
     let (body, encrypted, method_on_wire) = match password {
         Some(pw) if !pw.is_empty() => {

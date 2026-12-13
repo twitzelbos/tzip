@@ -703,6 +703,13 @@ fn find_entry_index(arch: &Archive, name: &str) -> Result<usize> {
 }
 
 fn method_label(e: &ReadEntry) -> &'static str {
+    // #181: tzip-native method ID for preflate-recompressed PDF.
+    // Checked before the standard method_from_id lookup so `tzip ls`
+    // shows "tzip-pdf" rather than the fallback "?" for these
+    // entries.
+    if e.method_on_wire == crate::zipformat::METHOD_TZIP_PDF_PREFLATE {
+        return "tzip-pdf";
+    }
     match method_from_id(e.inner_method, e.gp_flags) {
         Some(m) => m.label(),
         None => "?",

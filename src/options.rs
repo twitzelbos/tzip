@@ -99,4 +99,11 @@ pub struct Options {
     /// zero. Default (false): the run completes and a one-line
     /// summary is printed to stderr.
     pub strict_columnar: bool,
+    /// #181 phase 2b2: when true (requires `--features
+    /// pdf-preflate`), `.pdf` entries are reversible-recompressed
+    /// via preflate before storage. Stored with the tzip-native
+    /// method `METHOD_TZIP_PDF_PREFLATE = 65533`. Default: false.
+    /// Non-PDF entries fall through to the regular `-m` method
+    /// unchanged.
+    pub pdf_recompress: bool,
 }

@@ -763,6 +763,7 @@ impl ServeState {
             facet: Vec::new(),
             write_columnar: None,
             strict_columnar: false,
+            pdf_recompress: false,
         }
     }
 

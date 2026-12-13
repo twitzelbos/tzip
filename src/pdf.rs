@@ -174,6 +174,180 @@ pub fn find_deflate_streams(pdf: &[u8]) -> Vec<DeflateStream> {
 /// - **decode**: `replacements` = preflate-reconstructed DEFLATE
 ///   streams, byte-identical to the originals — so the vec this
 ///   returns IS byte-identical to the original PDF.
+/// Zstd compression level used for the tzip-native preflated-PDF
+/// blob. Level 10 picks a thoughtful middle: better ratio than
+/// default (3) on text-heavy PDF plaintext bodies, well under
+/// level-22's cost. Encoders can override at the Options level if
+/// the project grows a knob.
+const PREFLATE_BLOB_ZSTD_LEVEL: i32 = 10;
+
+const BLOB_MAGIC: &[u8; 4] = b"TPDF";
+const BLOB_VERSION: u16 = 1;
+
+/// Encode a PDF into the tzip-native preflate blob (zstd-wrapped).
+/// `Ok(None)` when the PDF carries no FlateDecode streams the
+/// encoder can handle — caller should fall back to regular
+/// compression.
+///
+/// The on-disk format (pre-zstd):
+///
+/// ```text
+/// Magic:       4 bytes  "TPDF"
+/// Version:     2 bytes  u16 LE (currently 1)
+/// N streams:   4 bytes  u32 LE
+/// For each stream:
+///   splice_offset:  8 bytes u64 LE — offset in splice_out_pdf
+///   plaintext_len:  4 bytes u32 LE — bytes starting at splice_offset
+///   corr_len:       4 bytes u32 LE
+///   corrections:    corr_len bytes
+/// Trailer:
+///   splice_out_pdf — the input PDF with each FlateDecode stream body
+///                    replaced by its preflate plaintext (variable len).
+/// ```
+///
+/// The result is zstd-compressed before being stored in the entry
+/// body because the splice-out PDF is HIGHLY compressible (it's
+/// text + plaintext DEFLATE inflations).
+pub fn encode_preflated_pdf(pdf: &[u8]) -> Result<Option<Vec<u8>>> {
+    let streams = find_deflate_streams(pdf);
+    if streams.is_empty() {
+        return Ok(None);
+    }
+
+    // Decompose every stream. If any fails, bail out whole (the
+    // caller falls back to a regular store/deflate entry).
+    let mut plaintexts: Vec<Vec<u8>> = Vec::with_capacity(streams.len());
+    let mut corrections: Vec<Vec<u8>> = Vec::with_capacity(streams.len());
+    for s in &streams {
+        let body = &pdf[s.offset..s.offset + s.len];
+        match preflate_decompose(body) {
+            Ok((p, c)) => {
+                plaintexts.push(p);
+                corrections.push(c);
+            }
+            // preflate couldn't model this stream (unusual
+            // compressor settings, truncated, …). Fall back.
+            Err(_) => return Ok(None),
+        }
+    }
+
+    // Splice in the plaintexts.
+    let splice_out = splice_streams(pdf, &streams, &plaintexts)?;
+
+    // Compute each stream's offset in the splice_out PDF.
+    let mut cursor_shift: i64 = 0;
+    let splice_offsets: Vec<u64> = streams
+        .iter()
+        .zip(plaintexts.iter())
+        .map(|(s, p)| {
+            let out_off = (s.offset as i64 + cursor_shift) as u64;
+            cursor_shift += p.len() as i64 - s.len as i64;
+            out_off
+        })
+        .collect();
+
+    // Build the pre-zstd blob.
+    let mut blob: Vec<u8> = Vec::new();
+    blob.extend_from_slice(BLOB_MAGIC);
+    blob.extend_from_slice(&BLOB_VERSION.to_le_bytes());
+    blob.extend_from_slice(&(streams.len() as u32).to_le_bytes());
+    for (i, _s) in streams.iter().enumerate() {
+        blob.extend_from_slice(&splice_offsets[i].to_le_bytes());
+        blob.extend_from_slice(&(plaintexts[i].len() as u32).to_le_bytes());
+        blob.extend_from_slice(&(corrections[i].len() as u32).to_le_bytes());
+        blob.extend_from_slice(&corrections[i]);
+    }
+    blob.extend_from_slice(&splice_out);
+
+    // Compress with zstd.
+    let compressed = zstd::stream::encode_all(&blob[..], PREFLATE_BLOB_ZSTD_LEVEL)
+        .context("zstd-compress preflated PDF blob")?;
+    Ok(Some(compressed))
+}
+
+/// Reverse `encode_preflated_pdf`. Returns the ORIGINAL PDF bytes
+/// — byte-identical, or it's a bug. Any blob parse failure is a
+/// hard error (readers that can't decode a tzip-native method
+/// payload shouldn't silently paper over the issue).
+pub fn decode_preflated_pdf(zstd_blob: &[u8]) -> Result<Vec<u8>> {
+    let blob = zstd::stream::decode_all(zstd_blob)
+        .context("zstd-decompress preflated PDF blob")?;
+    let mut cursor = 0usize;
+    anyhow::ensure!(
+        blob.len() >= 10 && &blob[..4] == BLOB_MAGIC,
+        "preflated-PDF blob: bad magic (want TPDF)"
+    );
+    cursor += 4;
+    let version = u16::from_le_bytes([blob[cursor], blob[cursor + 1]]);
+    anyhow::ensure!(
+        version == BLOB_VERSION,
+        "preflated-PDF blob: unsupported version {version}"
+    );
+    cursor += 2;
+    let n_streams = u32::from_le_bytes([
+        blob[cursor],
+        blob[cursor + 1],
+        blob[cursor + 2],
+        blob[cursor + 3],
+    ]) as usize;
+    cursor += 4;
+
+    let mut streams: Vec<(u64, u32, u32, Vec<u8>)> = Vec::with_capacity(n_streams);
+    for i in 0..n_streams {
+        anyhow::ensure!(
+            cursor + 16 <= blob.len(),
+            "preflated-PDF blob: truncated header for stream {i}"
+        );
+        let splice_off = u64::from_le_bytes([
+            blob[cursor], blob[cursor + 1], blob[cursor + 2], blob[cursor + 3],
+            blob[cursor + 4], blob[cursor + 5], blob[cursor + 6], blob[cursor + 7],
+        ]);
+        cursor += 8;
+        let plaintext_len = u32::from_le_bytes([
+            blob[cursor], blob[cursor + 1], blob[cursor + 2], blob[cursor + 3],
+        ]);
+        cursor += 4;
+        let corr_len = u32::from_le_bytes([
+            blob[cursor], blob[cursor + 1], blob[cursor + 2], blob[cursor + 3],
+        ]);
+        cursor += 4;
+        anyhow::ensure!(
+            cursor + corr_len as usize <= blob.len(),
+            "preflated-PDF blob: truncated corrections for stream {i}"
+        );
+        let corrections = blob[cursor..cursor + corr_len as usize].to_vec();
+        cursor += corr_len as usize;
+        streams.push((splice_off, plaintext_len, corr_len, corrections));
+    }
+
+    let splice_out = &blob[cursor..];
+
+    // Reconstruct each DEFLATE stream from its preflate plaintext
+    // + corrections, then splice back into the splice_out PDF (at
+    // the splice_out offsets). Because splice_streams takes the
+    // ranges inside the splice_out, we hand it offsets rooted in
+    // splice_out — not the original PDF.
+    let mut reconstructed: Vec<Vec<u8>> = Vec::with_capacity(streams.len());
+    let mut splice_ranges: Vec<DeflateStream> = Vec::with_capacity(streams.len());
+    for (splice_off, plain_len, _corr_len, corr) in &streams {
+        let start = *splice_off as usize;
+        let end = start + *plain_len as usize;
+        anyhow::ensure!(
+            end <= splice_out.len(),
+            "preflated-PDF blob: stream plaintext past splice_out end"
+        );
+        let plaintext = &splice_out[start..end];
+        let deflate = preflate_reconstruct(plaintext, corr)?;
+        reconstructed.push(deflate);
+        splice_ranges.push(DeflateStream {
+            offset: start,
+            len: *plain_len as usize,
+        });
+    }
+
+    splice_streams(splice_out, &splice_ranges, &reconstructed)
+}
+
 pub fn splice_streams(
     src: &[u8],
     streams: &[DeflateStream],
@@ -656,6 +830,86 @@ mod tests {
             .unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("sorted and non-overlapping"), "{msg}");
+    }
+
+    // ── encode_preflated_pdf / decode_preflated_pdf round-trip (phase 2b) ─
+
+    fn make_pdf_with_streams(bodies: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.4\n");
+        for (i, body) in bodies.iter().enumerate() {
+            out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            out.extend_from_slice(
+                format!(
+                    "<< /Length {} /Filter /FlateDecode >>\n",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+            out.extend_from_slice(b"stream\n");
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendstream\nendobj\n");
+        }
+        out.extend_from_slice(b"%%EOF\n");
+        out
+    }
+
+    fn deflate(body: &[u8], level: flate2::Compression) -> Vec<u8> {
+        use std::io::Write;
+        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), level);
+        enc.write_all(body).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn encode_decode_single_stream_roundtrip() {
+        let payload: Vec<u8> =
+            b"PDF-ish text content: lots of words that deflate compresses nicely. "
+                .repeat(50);
+        let stream = deflate(&payload, flate2::Compression::default());
+        let pdf = make_pdf_with_streams(&[&stream]);
+
+        let encoded = encode_preflated_pdf(&pdf).unwrap().expect("some blob");
+        let decoded = decode_preflated_pdf(&encoded).unwrap();
+        assert_eq!(decoded, pdf, "byte-identical PDF must roundtrip");
+    }
+
+    #[test]
+    fn encode_decode_multiple_streams_roundtrip() {
+        let a = deflate(&b"first stream body ".repeat(80), flate2::Compression::best());
+        let b = deflate(&b"second stream, different Huffman table ".repeat(60), flate2::Compression::fast());
+        let c = deflate(&b"third stream".repeat(5), flate2::Compression::default());
+        let pdf = make_pdf_with_streams(&[&a, &b, &c]);
+
+        let encoded = encode_preflated_pdf(&pdf).unwrap().expect("some blob");
+        let decoded = decode_preflated_pdf(&encoded).unwrap();
+        assert_eq!(decoded, pdf, "multi-stream PDF must roundtrip byte-identical");
+    }
+
+    #[test]
+    fn encode_returns_none_when_no_streams() {
+        // A PDF with no FlateDecode streams (ASCII-only text).
+        let pdf = b"%PDF-1.4\n1 0 obj\n<< /Length 4 >>\nstream\nhoho\nendstream\nendobj\n%%EOF\n";
+        assert!(encode_preflated_pdf(pdf).unwrap().is_none());
+    }
+
+    #[test]
+    fn encode_is_smaller_than_raw_for_text_heavy_pdf() {
+        // A deflate-compressed body containing text that compresses
+        // well under zstd. The preflate pipeline should beat the
+        // original deflate size — that's the whole point.
+        let payload: Vec<u8> =
+            b"the quick brown fox jumps over the lazy dog ".repeat(2000);
+        let stream = deflate(&payload, flate2::Compression::default());
+        let pdf = make_pdf_with_streams(&[&stream]);
+        let encoded = encode_preflated_pdf(&pdf).unwrap().unwrap();
+        assert!(
+            encoded.len() < pdf.len(),
+            "preflate-recompressed blob {} bytes >= raw PDF {} — the payoff \
+             hypothesis fails on this text-heavy input",
+            encoded.len(),
+            pdf.len(),
+        );
     }
 
     /// End-to-end preflate round-trip through the PDF splicer:

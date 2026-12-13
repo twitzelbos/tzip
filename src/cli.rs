@@ -236,14 +236,10 @@ pub struct CreateArgs {
     #[arg(long)]
     pub index_names: bool,
 
-    /// Build a hashed inverted term index over text entries whose
-    /// name matches this glob (repeatable). Stored as `.tzip/terms.v1`
-    /// inside the archive. Later `tzip grep LITERAL archive.zip`
-    /// consults the index to find the set of entries that could
-    /// contain each literal token, then runs its regex scan only
-    /// against those — sub-second grep across archives where the
-    /// term is rare. Regex queries that don't contain any literal
-    /// tokens fall back to full linear scan.
+    /// Hashed inverted term index over entries matching this glob
+    /// (repeatable). Stored as `.tzip/terms.v1`; `tzip grep` consults
+    /// it to narrow the scan. Queries without literal tokens fall
+    /// back to full scan.
     #[arg(long, value_name = "GLOB")]
     pub index_terms: Vec<String>,
 
@@ -269,6 +265,10 @@ pub struct CreateArgs {
     /// Default: one-line summary to stderr. See #194.
     #[arg(long, requires = "write_columnar")]
     pub strict_columnar: bool,
+
+    /// Reversible PDF recompression (needs `--features pdf-preflate`). #181.
+    #[arg(long)]
+    pub pdf_recompress: bool,
 }
 
 // ── Update ─────────────────────────────────────────────────────────────────
@@ -399,6 +399,10 @@ pub struct UpdateArgs {
     /// Exit non-zero on any JSON parse error in columnar indexing. See #194.
     #[arg(long, requires = "write_columnar")]
     pub strict_columnar: bool,
+
+    /// Reversible PDF recompression via preflate. See #181.
+    #[arg(long)]
+    pub pdf_recompress: bool,
 }
 
 // ── Reader (ls / cat / x) ──────────────────────────────────────────────────
@@ -1169,6 +1173,7 @@ impl CreateArgs {
                 None
             },
             strict_columnar: self.strict_columnar,
+            pdf_recompress: self.pdf_recompress,
         })
     }
 }
@@ -1264,6 +1269,7 @@ impl UpdateArgs {
                 None
             },
             strict_columnar: self.strict_columnar,
+            pdf_recompress: self.pdf_recompress,
         })
     }
 }

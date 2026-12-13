@@ -33,6 +33,18 @@ pub const TZIP_HASH_EXTRA_ID: u16 = 0x7A68;
 pub const TZIP_HASH_ALGO_MD5: u8 = 1;
 pub const TZIP_HASH_ALGO_SHA256: u8 = 2;
 
+/// Storage method 65533 — tzip-native "pdf-preflated" payload
+/// (#181). Entry body is a zstd-compressed tzip-native blob
+/// carrying the splice-out PDF + per-stream preflate corrections;
+/// extraction reverses the pipeline to recover the ORIGINAL PDF
+/// byte-for-byte. Other ZIP tools see an unsupported method and
+/// bail cleanly rather than silently extracting corrupt bytes.
+/// 65533 picked because APPNOTE §4.4.5 reserves 0-14 and 93-99 for
+/// standard methods; the high end past 100 is "reserved" in
+/// spec, de-facto free for implementations; 65533/65534 sit in the
+/// range most readers already map to "unknown method, refuse".
+pub const METHOD_TZIP_PDF_PREFLATE: u16 = 65533;
+
 /// Parsed central-directory entry — the shape both the reader
 /// (`Archive`) and the writer (`ZipWriter::carry_existing_entry`,
 /// `ZipWriter::record_existing`) agree on. Lives here, not in

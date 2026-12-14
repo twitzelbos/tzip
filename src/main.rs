@@ -6,7 +6,7 @@
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches};
 
-use tzip::{aggregate, bench, cli, diff, find, grep, hash, jq, mount, pipeline, query, reader, serve, tail, update, update_http, update_s3, verify};
+use tzip::{aggregate, bench, cli, diff, find, grep, hash, ingest, jq, mount, pipeline, query, reader, serve, tail, update, update_http, update_s3, verify};
 
 fn main() -> Result<()> {
     // Restore Unix's default SIGPIPE behaviour: when stdout
@@ -82,6 +82,7 @@ fn main() -> Result<()> {
             let code = verify::run(args.into_options()?)?;
             std::process::exit(code);
         }
+        cli::Cmd::Ingest(args) => ingest::run(args),
     }
 }
 

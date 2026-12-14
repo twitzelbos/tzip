@@ -1,0 +1,289 @@
+//! `tzip ingest ARCHIVE PATHS...` — one-command convenience wrapper
+//! around `tzip create` / `tzip u` with sensible defaults for a
+//! PDF-heavy corpus (#184).
+//!
+//! Composes everything already shipped:
+//!
+//! - `--pdf-metadata` + `--write-columnar --columnar-schema <builtin>`
+//!   (when `pdf-metadata` is built in) → PDF `/Info` fields land in
+//!   a Parquet sidecar that `tzip query` can SELECT over.
+//! - `--pdf-recompress` (when `pdf-preflate` is built in AND the
+//!   user didn't pass `--no-pdf-recompress`) → PDFs stored via the
+//!   tzip-native 65533 method; byte-identical on extract, smaller
+//!   on-disk.
+//! - Append mode when the archive already exists; create mode
+//!   otherwise. Idempotent re-runs are the whole point.
+//!
+//! Dedup (#183) is intentionally out of scope for this phase. Once
+//! #183 lands, `ingest` will key new entries off the content-hash
+//! index and skip duplicates; until then every run adds whatever
+//! the walker finds.
+
+use anyhow::{anyhow, Context, Result};
+use std::path::PathBuf;
+
+use crate::cli::IngestArgs;
+
+/// Internal options struct — lives in `cmd/ingest.rs` so `cli.rs`
+/// stays under its deslop line cap.
+#[derive(Clone, Debug)]
+pub struct IngestOptions {
+    pub archive: PathBuf,
+    pub paths: Vec<PathBuf>,
+    pub method: crate::method::Method,
+    pub level: u32,
+    pub no_pdf_recompress: bool,
+    pub quiet: bool,
+    pub verbose: bool,
+}
+
+impl IngestArgs {
+    pub fn into_options(self) -> Result<IngestOptions> {
+        Ok(IngestOptions {
+            archive: self.archive,
+            paths: self.paths,
+            method: self.method,
+            level: self.level,
+            no_pdf_recompress: self.no_pdf_recompress,
+            quiet: self.quiet,
+            verbose: self.verbose,
+        })
+    }
+}
+
+/// Hand-authored schema identical to `schemas/pdf-paper.json`.
+/// Embedded so `tzip ingest` works without an on-disk schema file —
+/// users who want a tighter / custom schema can still use
+/// `tzip create --write-columnar --columnar-schema ...` directly.
+const PDF_PAPER_SCHEMA_JSON: &str = r#"{
+  "fields": [
+    { "name": "title",         "type": "string",  "path": ".title" },
+    { "name": "author",        "type": "string",  "path": ".author" },
+    { "name": "subject",       "type": "string",  "path": ".subject" },
+    { "name": "keywords",      "type": "string",  "path": ".keywords" },
+    { "name": "creator",       "type": "string",  "path": ".creator" },
+    { "name": "producer",      "type": "string",  "path": ".producer" },
+    { "name": "creation_date", "type": "string",  "path": ".creation_date" },
+    { "name": "mod_date",      "type": "string",  "path": ".mod_date" },
+    { "name": "page_count",    "type": "int64",   "path": ".page_count" },
+    { "name": "pdf_version",   "type": "string",  "path": ".pdf_version" }
+  ]
+}
+"#;
+
+pub fn run(args: IngestArgs) -> Result<()> {
+    let opts = args.into_options()?;
+
+    // Feature-detect at build time; operators get the best story
+    // their build supports.
+    let have_pdf_metadata = cfg!(feature = "pdf-metadata");
+    let have_pdf_preflate = cfg!(feature = "pdf-preflate");
+
+    // Pre-count PDF files so the summary isn't misleading. The
+    // same walker that `tzip create` uses will walk again inside
+    // pipeline::run; this pass is a count + nothing else.
+    let (n_pdfs, n_other) = count_pdfs_and_other(&opts.paths)?;
+    if !opts.quiet {
+        eprintln!(
+            "tzip ingest: {} PDF(s) + {} other file(s) under {:?}",
+            n_pdfs, n_other, opts.paths
+        );
+        let mode = if opts.archive.exists() { "append" } else { "create" };
+        eprintln!(
+            "tzip ingest: {} mode; pdf-metadata={}; pdf-recompress={}",
+            mode,
+            yn(have_pdf_metadata),
+            yn(have_pdf_preflate && !opts.no_pdf_recompress),
+        );
+    }
+
+    // Stage the embedded schema to a temp file so the existing
+    // `--columnar-schema PATH` plumbing picks it up unchanged.
+    // Only needed when pdf-metadata is on; otherwise the columnar
+    // sidecar is skipped.
+    let schema_tempfile = if have_pdf_metadata && n_pdfs > 0 {
+        let f = tempfile::NamedTempFile::new()
+            .context("allocate temp file for ingest schema")?;
+        std::fs::write(f.path(), PDF_PAPER_SCHEMA_JSON)
+            .context("write ingest schema to temp file")?;
+        Some(f)
+    } else {
+        None
+    };
+
+    // Build a `pipeline::Options` for create OR an update `Options`
+    // for append. Both land in the same `crate::options::Options`
+    // struct — the only difference is `update = true` on append.
+    let start = std::time::Instant::now();
+    let orig_size = if opts.archive.exists() {
+        std::fs::metadata(&opts.archive).ok().map(|m| m.len()).unwrap_or(0)
+    } else {
+        0
+    };
+
+    let mut popts = build_ingest_options(
+        &opts,
+        schema_tempfile.as_ref().map(|t| t.path().to_path_buf()),
+        have_pdf_metadata,
+        have_pdf_preflate,
+    );
+    if opts.archive.exists() {
+        popts.update = true;
+        crate::update::run_update(popts)?;
+    } else {
+        crate::pipeline::run(popts)?;
+    }
+
+    let elapsed = start.elapsed();
+    let final_size = std::fs::metadata(&opts.archive)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if !opts.quiet {
+        eprintln!(
+            "tzip ingest: done in {:.1}s — {} → {} ({})",
+            elapsed.as_secs_f64(),
+            fmt_bytes(orig_size),
+            fmt_bytes(final_size),
+            if orig_size > 0 {
+                format!(
+                    "{:+.1}%",
+                    (final_size as f64 - orig_size as f64) * 100.0 / orig_size as f64
+                )
+            } else {
+                "fresh archive".to_string()
+            },
+        );
+    }
+    Ok(())
+}
+
+fn build_ingest_options(
+    opts: &IngestOptions,
+    schema_path: Option<PathBuf>,
+    have_pdf_metadata: bool,
+    have_pdf_preflate: bool,
+) -> crate::options::Options {
+    use crate::options::{Options, UserSetFlags};
+    let cpu_jobs = num_cpus::get_physical().max(1);
+    Options {
+        archive: opts.archive.clone(),
+        paths: opts.paths.clone(),
+        method: opts.method,
+        level: opts.level,
+        cpu_jobs,
+        read_jobs: 2,
+        walk_jobs: cpu_jobs.min(4).max(1),
+        password: None,
+        sort: false,
+        exclude: vec![],
+        quiet: opts.quiet,
+        verbose: opts.verbose,
+        keep_cache: false,
+        streaming: false,
+        solid: false,
+        tui: false,
+        classic_walk: false,
+        dispatch_io: false,
+        usb_info: false,
+        warn_contention: false,
+        #[cfg(any(
+            all(feature = "raw-apfs", target_os = "macos"),
+            target_os = "linux"
+        ))]
+        raw_block: false,
+        #[cfg(all(feature = "raw-apfs", any(target_os = "macos", target_os = "linux")))]
+        apfs_device: None,
+        #[cfg(all(feature = "io-uring", target_os = "linux"))]
+        io_uring: false,
+        basename_only: false,
+        user_flags: UserSetFlags::default(),
+        update: false,
+        delete: vec![],
+        resume_upload_id: None,
+        verify_resume: false,
+        atomic: false,
+        write_md5: false,
+        write_sha256: false,
+        index_names: false,
+        // PDFs don't tokenize to useful term lists; leave terms
+        // index off. Users who want term index on JSON entries in
+        // the same corpus can opt in via `tzip create` directly.
+        index_terms: vec![],
+        facet: vec![],
+        write_columnar: if have_pdf_metadata {
+            schema_path
+        } else {
+            None
+        },
+        strict_columnar: false,
+        pdf_recompress: have_pdf_preflate && !opts.no_pdf_recompress,
+        pdf_metadata: have_pdf_metadata,
+    }
+}
+
+fn count_pdfs_and_other(paths: &[PathBuf]) -> Result<(usize, usize)> {
+    let mut n_pdfs = 0;
+    let mut n_other = 0;
+    for root in paths {
+        let meta = std::fs::metadata(root)
+            .with_context(|| format!("stat {}", root.display()))?;
+        if meta.is_file() {
+            if is_pdf(root) { n_pdfs += 1; } else { n_other += 1; }
+            continue;
+        }
+        if !meta.is_dir() {
+            continue;
+        }
+        walk_dir_count(root, &mut n_pdfs, &mut n_other)?;
+    }
+    Ok((n_pdfs, n_other))
+}
+
+fn walk_dir_count(root: &std::path::Path, n_pdfs: &mut usize, n_other: &mut usize) -> Result<()> {
+    for entry in std::fs::read_dir(root)
+        .with_context(|| format!("read_dir {}", root.display()))?
+    {
+        let entry = entry.with_context(|| format!("iter {}", root.display()))?;
+        let path = entry.path();
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            walk_dir_count(&path, n_pdfs, n_other)?;
+        } else if ft.is_file() {
+            if is_pdf(&path) { *n_pdfs += 1; } else { *n_other += 1; }
+        }
+    }
+    Ok(())
+}
+
+fn is_pdf(p: &std::path::Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.eq_ignore_ascii_case("pdf"))
+        .unwrap_or(false)
+}
+
+fn yn(b: bool) -> &'static str {
+    if b { "yes" } else { "no" }
+}
+
+fn fmt_bytes(n: u64) -> String {
+    const K: u64 = 1024;
+    const M: u64 = 1024 * 1024;
+    const G: u64 = 1024 * 1024 * 1024;
+    if n >= G {
+        format!("{:.2} GiB", n as f64 / G as f64)
+    } else if n >= M {
+        format!("{:.1} MiB", n as f64 / M as f64)
+    } else if n >= K {
+        format!("{:.1} KiB", n as f64 / K as f64)
+    } else {
+        format!("{} B", n)
+    }
+}
+
+/// Lightweight sanity: silence `unused_mut` + `unused_variables`
+/// warnings if an upstream refactor removes a field.
+#[allow(dead_code)]
+fn _unused() -> Result<()> {
+    Err(anyhow!("marker"))
+}

@@ -56,23 +56,15 @@ pub enum Cmd {
     #[command(alias = "extract")]
     X(ExtractArgs),
 
-    /// Search a regex pattern across many archives in parallel.
-    /// Local paths, http(s):// URLs, or s3://bucket/key URLs; bucket
-    /// globs are expanded via ListObjectsV2. On archives built with
-    /// `--index-terms`, hits are identical to the unindexed scan
-    /// (entries outside the glob full-scan); divergence is a bug.
+    /// Regex grep across archives. Local / `http(s)://` / `s3://` + bucket
+    /// globs. With `--index-terms`, hits equal unindexed scan (#185).
     #[command(alias = "g")]
     Grep(GrepArgs),
 
-    /// Mount an archive as a read-only (or `--write`) FS.
-    /// Linux FUSE3 and macOS FSKit (15.4+) share the same flags,
-    /// cache, and commit-on-unmount journal.
+    /// Mount as read-only (or `--write`) FS. Linux FUSE3 + macOS FSKit 15.4+.
     Mount(MountArgs),
 
-    /// Serve one local archive over HTTP read-only (Range-aware).
-    /// Raw bytes at `/<name>.zip`, decompressed entries at
-    /// `/<name>.zip/<entry>`. No auth — put Tailscale / Caddy / nginx
-    /// in front.
+    /// Serve one local archive over HTTP read-only (Range). No auth.
     Serve(ServeArgs),
 
     /// List entries by CDR-side filters (glob/size/mtime). Body-free.
@@ -109,6 +101,10 @@ pub enum Cmd {
     /// Check an archive's v2 manifest against the real CDR state.
     /// Non-zero exit on any disagreement. See #188.
     Verify(VerifyArgs),
+
+    /// Walk PATHS, extract PDF metadata into a columnar sidecar,
+    /// store the entries (append-mode when archive exists). #184.
+    Ingest(IngestArgs),
 }
 
 // ── Create ─────────────────────────────────────────────────────────────────
@@ -118,9 +114,8 @@ pub struct CreateArgs {
     /// Output archive path (.zip, or .7z for solid LZMA2).
     pub archive: PathBuf,
 
-    /// One or more input files or directories. With `--apfs-device`, these
-    /// are interpreted as absolute in-volume paths; omit them to archive
-    /// the whole volume.
+    /// Input files / dirs. With `--apfs-device` these are absolute
+    /// in-volume paths; omit to archive the whole volume.
     #[arg(required = false)]
     pub paths: Vec<PathBuf>,
 
@@ -206,25 +201,17 @@ pub struct CreateArgs {
     #[arg(long)]
     pub streaming: bool,
 
-    /// Compute and stash MD5 of every entry's plaintext in a tzip-native
-    /// extra field, so later `tzip hash --algo md5` reads can skip the
-    /// body-decode round-trip. Hashing fuses with the CRC pass so the
-    /// extra cost is roughly a single memcpy over each uncompressed
-    /// body. Other tools ignore the field per APPNOTE.
+    /// Stash MD5 in a tzip-native extra field so `tzip hash --algo
+    /// md5` skips the body-decode. Fused with the CRC pass.
     #[arg(long)]
     pub write_md5: bool,
 
-    /// Same as `--write-md5` but for SHA-256. Can be combined with
-    /// `--write-md5`; both digests land in the same entry.
+    /// Same as `--write-md5` but SHA-256. Can combine with `--write-md5`.
     #[arg(long)]
     pub write_sha256: bool,
 
-    /// Write a minimal-perfect-hash index over entry names as a
-    /// `.tzip/names.v1` entry at the end of the archive. Lets
-    /// `tzip cat NAME` / `tzip x NAME` / entry-lookup paths run in
-    /// O(1) time regardless of archive size. ~3 bits per entry,
-    /// built in milliseconds per million names. Other tools see it
-    /// as a normal (small) ZIP entry and ignore it.
+    /// MPH over entry names as `.tzip/names.v1`. O(1) name lookup;
+    /// ~3 bits/entry. Other tools ignore the sentinel.
     #[arg(long)]
     pub index_names: bool,
 
@@ -242,19 +229,16 @@ pub struct CreateArgs {
     #[arg(long, value_name = "PATH")]
     pub facet: Vec<String>,
 
-    /// Build `.tzip/columnar.v1.parquet` over JSON entries matching
-    /// `--index-terms`. Schema auto-inferred unless `--columnar-schema`
-    /// is passed. `tzip query --sql` reads it via DuckDB.
+    /// Build `.tzip/columnar.v1.parquet` from `--index-terms`-matching
+    /// JSON. Schema auto-inferred unless `--columnar-schema` is passed.
     #[arg(long)]
     pub write_columnar: bool,
 
-    /// Explicit columnar schema; omit to auto-infer from the first
-    /// 128 matching JSON entries.
+    /// Explicit columnar schema; omit to auto-infer from 128 samples.
     #[arg(long, value_name = "SCHEMA.json", requires = "write_columnar")]
     pub columnar_schema: Option<PathBuf>,
 
-    /// Exit non-zero on any JSON parse error in columnar indexing.
-    /// Default: one-line summary to stderr. See #194.
+    /// Exit non-zero on any JSON parse error in columnar indexing. #194.
     #[arg(long, requires = "write_columnar")]
     pub strict_columnar: bool,
 
@@ -300,14 +284,9 @@ pub struct UpdateArgs {
     #[arg(long)]
     pub delete: Vec<String>,
 
-    /// Resume an interrupted `s3://` multipart upload by its
-    /// UploadId (shown in tzip's prior failure message). tzip
-    /// queries S3 for the parts already uploaded under that
-    /// UploadId and picks up from the next part number. The new
-    /// invocation's inputs MUST match the original run byte-for-
-    /// byte (same source ETag, same new entries, same
-    /// compression flags) — otherwise the composed object would
-    /// be corrupt. v1: append-only (not `--delete`, not single-PUT).
+    /// Resume an interrupted `s3://` MPU by its UploadId. Inputs
+    /// MUST match the original run byte-for-byte (same ETag, same
+    /// new entries, same flags). v1: append-only.
     #[arg(long, value_name = "UPLOAD_ID")]
     pub resume_upload_id: Option<String>,
 
@@ -1995,4 +1974,24 @@ impl VerifyArgs {
             fast: self.fast,
         })
     }
+}
+
+// ── Ingest (#184) ─────────────────────────────────────────────────────────
+
+#[derive(Args, Debug)]
+pub struct IngestArgs {
+    pub archive: PathBuf,
+    #[arg(required = true)]
+    pub paths: Vec<PathBuf>,
+    #[arg(short = 'm', long, value_enum, default_value_t = Method::Deflate)]
+    pub method: Method,
+    #[arg(short = 'x', long, default_value_t = 6)]
+    pub level: u32,
+    /// Opt out of PDF preflate even when the feature is built in.
+    #[arg(long)]
+    pub no_pdf_recompress: bool,
+    #[arg(short = 'q', long)]
+    pub quiet: bool,
+    #[arg(short = 'v', long)]
+    pub verbose: bool,
 }

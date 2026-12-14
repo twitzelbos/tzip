@@ -108,6 +108,8 @@ pub mod report;
 pub mod serve;
 #[path = "cmd/verify.rs"]
 pub mod verify;
+#[path = "cmd/ingest.rs"]
+pub mod ingest;
 
 // #181: reversible PDF-stream recompression. Behind
 // `--features pdf-preflate` because preflate-rs transitively pulls

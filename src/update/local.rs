@@ -1056,6 +1056,7 @@ pub(crate) fn encode_items_into_writer<W: Write + Seek>(
 
     let method = opts.method;
     let pdf_recompress = opts.pdf_recompress;
+    let pdf_metadata = opts.pdf_metadata;
     let level = opts.level;
     let password = opts.password.clone();
     let want_md5 = opts.write_md5;
@@ -1102,6 +1103,7 @@ pub(crate) fn encode_items_into_writer<W: Write + Seek>(
                     index_terms_match,
                     want_facet_body,
                     pdf_recompress,
+                    pdf_metadata,
                 )?;
                 if enc_tx.send(entry).is_err() {
                     break;
@@ -1225,6 +1227,7 @@ fn encode_items_to_map(
 
     let method = opts.method;
     let pdf_recompress = opts.pdf_recompress;
+    let pdf_metadata = opts.pdf_metadata;
     let level = opts.level;
     let password = opts.password.clone();
     let want_md5 = opts.write_md5;
@@ -1253,6 +1256,7 @@ fn encode_items_to_map(
                     false, // update mode doesn't index terms (see Phase 4)
                     false, // facets likewise deferred to Phase 4
                     pdf_recompress,
+                    pdf_metadata,
                 )?;
                 if enc_tx.send(entry).is_err() {
                     break;

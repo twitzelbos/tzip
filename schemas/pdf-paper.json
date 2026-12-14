@@ -1,0 +1,14 @@
+{
+  "fields": [
+    { "name": "title",         "type": "string",  "path": ".title" },
+    { "name": "author",        "type": "string",  "path": ".author" },
+    { "name": "subject",       "type": "string",  "path": ".subject" },
+    { "name": "keywords",      "type": "string",  "path": ".keywords" },
+    { "name": "creator",       "type": "string",  "path": ".creator" },
+    { "name": "producer",      "type": "string",  "path": ".producer" },
+    { "name": "creation_date", "type": "string",  "path": ".creation_date" },
+    { "name": "mod_date",      "type": "string",  "path": ".mod_date" },
+    { "name": "page_count",    "type": "int64",   "path": ".page_count" },
+    { "name": "pdf_version",   "type": "string",  "path": ".pdf_version" }
+  ]
+}

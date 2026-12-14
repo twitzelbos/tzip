@@ -764,6 +764,7 @@ impl ServeState {
             write_columnar: None,
             strict_columnar: false,
             pdf_recompress: false,
+            pdf_metadata: false,
         }
     }
 

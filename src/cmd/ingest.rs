@@ -33,6 +33,7 @@ pub struct IngestOptions {
     pub method: crate::method::Method,
     pub level: u32,
     pub no_pdf_recompress: bool,
+    pub dedup: bool,
     pub quiet: bool,
     pub verbose: bool,
 }
@@ -45,6 +46,7 @@ impl IngestArgs {
             method: self.method,
             level: self.level,
             no_pdf_recompress: self.no_pdf_recompress,
+            dedup: self.dedup,
             quiet: self.quiet,
             verbose: self.verbose,
         })
@@ -218,6 +220,7 @@ fn build_ingest_options(
         strict_columnar: false,
         pdf_recompress: have_pdf_preflate && !opts.no_pdf_recompress,
         pdf_metadata: have_pdf_metadata,
+        content_addressed: opts.dedup,
     }
 }
 

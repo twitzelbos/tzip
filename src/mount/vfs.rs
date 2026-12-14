@@ -1288,6 +1288,7 @@ impl VirtualFs {
             strict_columnar: false,
             pdf_recompress: false,
             pdf_metadata: false,
+            content_addressed: false,
         })
     }
 }

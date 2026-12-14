@@ -116,6 +116,12 @@ pub mod verify;
 #[path = "pdf.rs"]
 pub mod pdf;
 
+// #182: PDF metadata extraction via lopdf. Behind `--features
+// pdf-metadata` so the default build doesn't pay the parser cost.
+#[cfg(feature = "pdf-metadata")]
+#[path = "pdf_metadata.rs"]
+pub mod pdf_metadata;
+
 // ── Platform-gated modules (also live under `src/platform/`) ──────────────
 #[cfg(target_os = "macos")]
 #[path = "io/bulk_walker.rs"]

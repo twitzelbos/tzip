@@ -44,6 +44,11 @@ fskit = ["dep:security-framework", "dep:cbindgen"]
 # `preflate-rs`; keep it opt-in so the default BSD-3 build stays clean.
 # See `src/pdf.rs` for the roundtrip API.
 pdf-preflate = ["dep:preflate-rs"]
+# #182 phase 1: PDF metadata extraction (/Info dict, page count, pdf
+# version) via `lopdf`. Enables `tzip create --pdf-metadata` which
+# writes extracted fields into the Parquet columnar sidecar.
+# Independent of `pdf-preflate` — a user can enable either or both.
+pdf-metadata = ["dep:lopdf"]
 
 [dependencies]
 # Vendored (patched) APFS parser (MIT, upstream Dil4rd/dpp).
@@ -144,6 +149,10 @@ security-framework = { version = "2.11", optional = true }
 # `pdf-preflate`. Transitively pulls in the LGPL `cabac` crate, so
 # the default BSD-3 build leaves this opt-in.
 preflate-rs = { version = "0.7", optional = true }
+# #182: PDF metadata extraction, gated behind `pdf-metadata`. The
+# default BSD-3 build leaves this opt-in so operators who don't
+# care about PDF-shaped archives don't pay the dependency cost.
+lopdf = { version = "0.48", optional = true, default-features = false }
 compcol = { version = "0.8", default-features = false, features = ["zip_shrink", "zip_reduce", "zip_implode", "alloc", "deflate64", "ppmd"] }
 ppmd-rust = "1.5"
 

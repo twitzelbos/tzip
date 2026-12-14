@@ -260,6 +260,39 @@ impl<W: Write + Seek> ZipWriter<W> {
         });
     }
 
+    /// #183: record a CDR entry pointing at an existing LFH+body
+    /// written by a prior `write_entry` call. Used by the
+    /// `--content-addressed` dedup pipeline when the main thread
+    /// finds that `e.sha256_digest` already matches a prior entry's
+    /// body — no new bytes are written; the new entry just shares
+    /// the prior's LFH offset. Standard ZIP readers see a normal
+    /// multi-entry archive where two CDR records happen to point at
+    /// the same LFH; extraction materialises two files with the
+    /// same body.
+    pub fn record_dedup_entry(
+        &mut self,
+        e: &EncodedEntry,
+        shared_lfh_offset: u64,
+        shared_comp_size: u64,
+    ) {
+        self.entries.push(CentralEntry {
+            name: e.name.as_bytes().to_vec(),
+            method_on_wire: e.method_on_wire,
+            inner_method: e.inner_method,
+            encrypted: e.encrypted,
+            gp_bit1: e.gp_bit1,
+            version_needed: e.version_needed,
+            crc32: e.crc32,
+            comp_size: shared_comp_size,
+            uncomp_size: e.uncompressed_size,
+            lfh_offset: shared_lfh_offset,
+            mtime: e.mtime,
+            external_attr: e.external_attr,
+            md5_digest: e.md5_digest,
+            sha256_digest: e.sha256_digest,
+        });
+    }
+
     /// Stream-copy an old entry's LFH + body into the writer at the
     /// current `pos`, then record its central entry at the new offset.
     /// Used by rebuild mode. `src` must be seekable and `re.lfh_total_size`

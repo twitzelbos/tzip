@@ -1,0 +1,165 @@
+//! #183: content-addressed dedup. `tzip create --content-addressed`
+//! writes a single LFH+body for duplicate plaintexts; subsequent
+//! entries get CDR records pointing at the shared offset.
+//!
+//! Verified by: (a) archive byte size is substantially smaller than
+//! 2× the body size when two large duplicate files are archived,
+//! (b) standard-ZIP extraction still materialises both files with
+//! the correct bytes.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn tzip_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_tzip"))
+}
+
+fn run_tzip(cwd: &Path, args: &[&str]) {
+    let out = Command::new(tzip_bin())
+        .current_dir(cwd)
+        .args(args)
+        .output()
+        .expect("run tzip");
+    assert!(
+        out.status.success(),
+        "tzip failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+fn extract_with_zip_crate(archive: &Path, out_dir: &Path) {
+    let f = fs::File::open(archive).unwrap();
+    let mut zf = zip::ZipArchive::new(f).unwrap();
+    for i in 0..zf.len() {
+        let mut e = zf.by_index(i).unwrap();
+        let out_path = out_dir.join(e.name());
+        if e.is_dir() {
+            fs::create_dir_all(&out_path).unwrap();
+            continue;
+        }
+        if let Some(p) = out_path.parent() {
+            fs::create_dir_all(p).unwrap();
+        }
+        let mut w = fs::File::create(&out_path).unwrap();
+        std::io::copy(&mut e, &mut w).unwrap();
+    }
+}
+
+// Deterministic-but-poorly-compressible body so dedup savings (not
+// compression) dominate the archive-size signal.
+fn dup_body() -> Vec<u8> {
+    let mut rng = 0x1234_5678_u32;
+    let mut out = Vec::with_capacity(256 * 1024);
+    for _ in 0..(256 * 1024) {
+        rng = rng.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        out.push((rng >> 16) as u8);
+    }
+    out
+}
+
+fn make_dup_corpus(root: &Path) -> Vec<u8> {
+    fs::create_dir_all(root).unwrap();
+    let body = dup_body();
+    fs::write(root.join("a.bin"), &body).unwrap();
+    fs::write(root.join("b.bin"), &body).unwrap();
+    fs::write(root.join("c.bin"), &body).unwrap();
+    fs::write(root.join("unique.bin"), b"this one is different\n").unwrap();
+    body
+}
+
+#[test]
+fn content_addressed_dedups_bodies() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("corpus");
+    let body = make_dup_corpus(&src);
+
+    // Baseline: without --content-addressed, three copies of the
+    // body hit disk.
+    run_tzip(
+        tmp.path(),
+        &["create", "plain.zip", "corpus", "-m", "store", "-q"],
+    );
+    let plain_size = fs::metadata(tmp.path().join("plain.zip")).unwrap().len();
+
+    // Dedup on: a single body should back all three a/b/c entries.
+    run_tzip(
+        tmp.path(),
+        &[
+            "create",
+            "dedup.zip",
+            "corpus",
+            "-m",
+            "store",
+            "--content-addressed",
+            "-q",
+        ],
+    );
+    let dedup_size = fs::metadata(tmp.path().join("dedup.zip")).unwrap().len();
+
+    // Dedup should save at least ~1.5× the body size (we drop 2 of
+    // 3 copies, ~512 KB). Leaves plenty of room for CDR overhead
+    // without the test going flaky.
+    let saved = plain_size.saturating_sub(dedup_size);
+    assert!(
+        saved as usize >= body.len() + body.len() / 2,
+        "expected ≥1.5× body saved; plain={}, dedup={}, saved={}, body={}",
+        plain_size,
+        dedup_size,
+        saved,
+        body.len(),
+    );
+
+    // Extract with a standard ZIP reader: all three dup entries +
+    // the unique one must round-trip bytewise.
+    let out = tmp.path().join("extracted");
+    fs::create_dir(&out).unwrap();
+    extract_with_zip_crate(&tmp.path().join("dedup.zip"), &out);
+    for name in ["a.bin", "b.bin", "c.bin"] {
+        let got = fs::read(out.join("corpus").join(name)).unwrap();
+        assert_eq!(got, body, "{} body mismatch after dedup", name);
+    }
+    let unique_bytes = fs::read(out.join("corpus").join("unique.bin")).unwrap();
+    assert_eq!(unique_bytes, b"this one is different\n");
+}
+
+#[test]
+fn content_addressed_without_dups_matches_plain_size() {
+    // Sanity check: when nothing dedups, the archive isn't any
+    // smaller — we should pay no size penalty for flipping the flag
+    // on a corpus of unique bodies.
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("corpus");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.txt"), b"alpha\n").unwrap();
+    fs::write(src.join("b.txt"), b"beta\n").unwrap();
+    fs::write(src.join("c.txt"), b"gamma\n").unwrap();
+
+    run_tzip(
+        tmp.path(),
+        &["create", "plain.zip", "corpus", "-m", "store", "-q"],
+    );
+    run_tzip(
+        tmp.path(),
+        &[
+            "create",
+            "dedup.zip",
+            "corpus",
+            "-m",
+            "store",
+            "--content-addressed",
+            "-q",
+        ],
+    );
+    let plain = fs::metadata(tmp.path().join("plain.zip")).unwrap().len();
+    let dedup = fs::metadata(tmp.path().join("dedup.zip")).unwrap().len();
+    // Dedup archive may be slightly larger (SHA-256 extra fields on
+    // every entry) but not drastically so. Allow 1 KB slack.
+    assert!(
+        dedup <= plain + 1024,
+        "dedup={} exceeded plain={} + 1 KB slack",
+        dedup,
+        plain,
+    );
+}

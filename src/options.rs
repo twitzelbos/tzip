@@ -114,4 +114,11 @@ pub struct Options {
     /// schema that matches the PDF-metadata column set, e.g.
     /// `schemas/pdf-paper.json`). Default: false.
     pub pdf_metadata: bool,
+    /// #183: content-addressed storage. When two entries share the
+    /// same plaintext SHA-256, only the first entry's LFH + body
+    /// bytes are written; subsequent entries get CDR records
+    /// pointing at the shared LFH offset. Standard ZIP-compatible:
+    /// extraction reads the shared body N times (one per entry
+    /// name). Default: false; opt-in via `--content-addressed`.
+    pub content_addressed: bool,
 }

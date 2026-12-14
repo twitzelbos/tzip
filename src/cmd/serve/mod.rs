@@ -765,6 +765,7 @@ impl ServeState {
             strict_columnar: false,
             pdf_recompress: false,
             pdf_metadata: false,
+            content_addressed: false,
         }
     }
 
@@ -1274,18 +1275,11 @@ impl ServeState {
         Ok(Reply::bytes(200, body.into_bytes()).header("Content-Type", "application/xml"))
     }
 
-    /// `POST /<key>?uploadId=U` with a `<CompleteMultipartUpload>`
-    /// XML body listing parts in order with their ETags. Server:
-    ///
-    /// 1. Parses the XML + validates every listed part exists and
-    ///    its ETag matches what UploadPart/Copy stored.
-    /// 2. Honors `If-Match` against the current live archive ETag
-    ///    — a concurrent writer gets 412.
-    /// 3. Concatenates parts in order into a tempfile under the
-    ///    archive's parent dir.
-    /// 4. Validates it opens as a ZIP.
-    /// 5. Atomic rename over the live archive.
-    /// 6. Invalidates the snapshot cache + removes staging.
+    /// `POST /<key>?uploadId=U` CompleteMultipartUpload: parse XML
+    /// + ETag-validate parts, honor If-Match on archive ETag (else
+    /// 412), concat parts into a tempfile under the archive's
+    /// parent dir, validate ZIP, atomic rename, invalidate snapshot
+    /// cache + remove staging.
     fn s3_subset_complete_mpu(
         &self,
         req: &mut tiny_http::Request,

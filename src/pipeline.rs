@@ -92,6 +92,37 @@ fn profile(enabled: bool, stage: &str, start: std::time::Instant) {
     }
 }
 
+// #183: write-or-dedup. When `content_addressed` is on and the
+// entry carries a plaintext SHA-256 we've already seen, record a
+// CDR record pointing at the prior entry's LFH+body instead of
+// writing new bytes. Otherwise write normally and remember the
+// resulting (lfh_offset, comp_size) so later duplicates can share
+// it. Dedup savings are accumulated so the final summary can
+// report how many bytes the mode saved.
+fn write_entry_maybe_dedup<W: std::io::Write + std::io::Seek>(
+    zw: &mut ZipWriter<W>,
+    entry: EncodedEntry,
+    content_addressed: bool,
+    seen: &mut std::collections::HashMap<[u8; 32], (u64, u64)>,
+    savings: &mut u64,
+) -> Result<()> {
+    if content_addressed {
+        if let Some(hash) = entry.sha256_digest {
+            if let Some(&(prior_lfh, prior_comp)) = seen.get(&hash) {
+                *savings = savings.saturating_add(prior_comp);
+                zw.record_dedup_entry(&entry, prior_lfh, prior_comp);
+                return Ok(());
+            }
+            zw.write_entry(entry)?;
+            if let Some(loc) = zw.last_entry_location() {
+                seen.insert(hash, (loc.lfh_offset, loc.comp_size));
+            }
+            return Ok(());
+        }
+    }
+    zw.write_entry(entry)
+}
+
 pub fn run(opts: Options) -> Result<()> {
     let profile_on = std::env::var("TZIP_PROFILE").ok().as_deref() == Some("1");
     let overall_start = std::time::Instant::now();
@@ -648,9 +679,14 @@ pub fn run(opts: Options) -> Result<()> {
     let method = opts.method;
     let level = opts.level;
     let want_md5 = opts.write_md5;
-    let want_sha256 = opts.write_sha256;
+    // #183: content-addressed mode needs the plaintext SHA-256 on
+    // every entry so the main thread can detect dedups. Force the
+    // hash on when the mode is on, regardless of whether the user
+    // asked for `--write-sha256` explicitly.
+    let want_sha256 = opts.write_sha256 || opts.content_addressed;
     let pdf_recompress = opts.pdf_recompress;
     let pdf_metadata = opts.pdf_metadata;
+    let content_addressed = opts.content_addressed;
     // Share `--index-terms` globs across worker threads. Compiled once
     // here; each worker checks per-entry whether the name matches any
     // of them and tokenises the plaintext when it does.
@@ -798,6 +834,14 @@ pub fn run(opts: Options) -> Result<()> {
         .iter()
         .map(|spec| crate::facets::FacetBuilder::new(spec))
         .collect::<Result<Vec<_>>>()?;
+    // #183: per-archive seen-bodies map for `--content-addressed`
+    // dedup. Keyed on the plaintext SHA-256 the worker stamped on
+    // the EncodedEntry; value is the first-written entry's shared
+    // (lfh_offset, comp_size). Empty when content_addressed is off.
+    let mut seen_hashes: std::collections::HashMap<[u8; 32], (u64, u64)> =
+        std::collections::HashMap::new();
+    let mut dedup_savings_bytes: u64 = 0;
+
     if opts.sort {
         use std::collections::HashMap;
         let mut pending: HashMap<u64, EncodedEntry> = HashMap::new();
@@ -827,7 +871,13 @@ pub fn run(opts: Options) -> Result<()> {
                         cb.add_body(&body)?;
                     }
                 }
-                zw.write_entry(e)?;
+                write_entry_maybe_dedup(
+                    &mut zw,
+                    e,
+                    content_addressed,
+                    &mut seen_hashes,
+                    &mut dedup_savings_bytes,
+                )?;
                 progress.inc(plain_size);
                 progress.set_msg(msg);
                 next_idx += 1;
@@ -857,10 +907,24 @@ pub fn run(opts: Options) -> Result<()> {
                     cb.add_body(&body)?;
                 }
             }
-            zw.write_entry(entry)?;
+            write_entry_maybe_dedup(
+                &mut zw,
+                entry,
+                content_addressed,
+                &mut seen_hashes,
+                &mut dedup_savings_bytes,
+            )?;
             progress.inc(plain_size);
             progress.set_msg(msg);
         }
+    }
+
+    if content_addressed && dedup_savings_bytes > 0 && !opts.quiet {
+        eprintln!(
+            "tzip: content-addressed dedup saved {} bytes across {} entries",
+            dedup_savings_bytes,
+            seen_hashes.len(),
+        );
     }
 
     // Snapshot facet field names + columnar-presence BEFORE the

@@ -248,6 +248,9 @@ pub struct CreateArgs {
     /// PDF metadata extraction. Needs `--features pdf-metadata`. #182.
     #[arg(long)]
     pub pdf_metadata: bool,
+    /// Content-addressed storage: dedup same-SHA256 bodies. #183.
+    #[arg(long)]
+    pub content_addressed: bool,
 }
 
 // ── Update ─────────────────────────────────────────────────────────────────
@@ -276,11 +279,8 @@ pub struct UpdateArgs {
     #[arg(long)]
     pub walk_jobs: Option<usize>,
 
-    /// Delete archive entries matching this glob. Repeatable.
-    /// Works against local archives and `s3://bucket/key.zip` targets;
-    /// an `s3://` delete rewrites the CDR with shifted offsets and
-    /// assembles the composed object server-side via UploadPartCopy
-    /// over surviving byte ranges.
+    /// Delete entries matching this glob (repeatable). Local + `s3://`;
+    /// s3 rewrites CDR + composes via UploadPartCopy.
     #[arg(long)]
     pub delete: Vec<String>,
 
@@ -347,22 +347,17 @@ pub struct UpdateArgs {
     #[arg(long)]
     pub index_names: bool,
 
-    /// Append a new term-index segment covering newly added entries
-    /// whose name matches `glob` (repeatable). `tzip grep` unions
-    /// posting lists from every segment before narrowing candidates.
+    /// Append a term-index segment for new entries matching `glob`.
+    /// `tzip grep` unions posting lists across segments.
     #[arg(long, value_name = "GLOB")]
     pub index_terms: Vec<String>,
 
-    /// Append a new facet segment accumulating counts on added
-    /// entries for jq-style field path. Multiple segments per
-    /// field are summed at `tzip aggregate` time.
+    /// Append a facet segment on jq-path. Summed at `tzip aggregate`.
     #[arg(long, value_name = "PATH")]
     pub facet: Vec<String>,
 
-    /// Append a `.tzip/columnar.v1.parquet.segN` segment from added
-    /// entries' JSON bodies; `tzip query` unions base + every segment
-    /// via DuckDB. Schema auto-loaded from the base sidecar (must be
-    /// built once with `tzip create --write-columnar`).
+    /// Append a columnar segment. Schema auto-loaded from the base
+    /// sidecar unless `--columnar-schema` is passed.
     #[arg(long)]
     pub write_columnar: bool,
 
@@ -1152,6 +1147,7 @@ impl CreateArgs {
             strict_columnar: self.strict_columnar,
             pdf_recompress: self.pdf_recompress,
             pdf_metadata: self.pdf_metadata,
+            content_addressed: self.content_addressed,
         })
     }
 }
@@ -1249,6 +1245,8 @@ impl UpdateArgs {
             strict_columnar: self.strict_columnar,
             pdf_recompress: self.pdf_recompress,
             pdf_metadata: self.pdf_metadata,
+            // #183 update-mode dedup is a follow-up; create-only for now.
+            content_addressed: false,
         })
     }
 }
@@ -1990,6 +1988,9 @@ pub struct IngestArgs {
     /// Opt out of PDF preflate even when the feature is built in.
     #[arg(long)]
     pub no_pdf_recompress: bool,
+    /// Content-addressed dedup; skip duplicate bodies (#183).
+    #[arg(long)]
+    pub dedup: bool,
     #[arg(short = 'q', long)]
     pub quiet: bool,
     #[arg(short = 'v', long)]

@@ -275,6 +275,10 @@ name = "pdf_preflate"
 path = "tests/zip/pdf_preflate.rs"
 required-features = ["pdf-preflate"]
 [[test]]
+name = "pdf_metadata"
+path = "tests/zip/pdf_metadata.rs"
+required-features = ["pdf-metadata"]
+[[test]]
 name = "crash_matrix"
 path = "tests/zip/crash_matrix.rs"
 [[test]]

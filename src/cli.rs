@@ -41,9 +41,8 @@ pub enum Cmd {
     #[command(alias = "a")]
     Create(CreateArgs),
 
-    /// Modify an existing ZIP: add / replace / `--delete` entries.
-    /// Works on local + `s3://`; S3 updates are atomic (CompleteMPU
-    /// + If-Match), no local staging.
+    /// Modify an existing ZIP: add / replace / `--delete`. Local +
+    /// `s3://` (S3 uses CompleteMPU + If-Match, no local staging).
     U(UpdateArgs),
 
     /// List entries in an archive.
@@ -76,26 +75,22 @@ pub enum Cmd {
     /// in front.
     Serve(ServeArgs),
 
-    /// List entries matching CDR-side filters (name glob, size, mtime).
-    /// Body-free — free on remote archives. Same shard fan-out as grep.
+    /// List entries by CDR-side filters (glob/size/mtime). Body-free.
     #[command(alias = "f")]
     Find(FindArgs),
 
     /// Last N entries by CDR order or mtime. Body-free; shard fan-out.
     Tail(TailArgs),
 
-    /// Benchmark tzip against system `7z` / `zip` / `unzip` on a
-    /// reproducible corpus. External tools auto-detected / skipped.
+    /// Benchmark tzip vs system `7z` / `zip` / `unzip` on a reproducible corpus.
     Bench(BenchArgs),
 
-    /// Body-free CDR comparison. Reports added / removed / changed
-    /// entries. Local / http(s):// / s3:// URLs. Exit: 0 identical,
-    /// 1 differ, 2 error.
+    /// Body-free CDR comparison. Local / http(s):// / s3://. Exit
+    /// 0 identical, 1 differ, 2 error.
     #[command(alias = "d")]
     Diff(DiffArgs),
 
-    /// Hash entries. `--algo crc32` reads straight from CDR (zero body
-    /// I/O); `--algo md5|sha256` streams bodies through the hasher.
+    /// Hash entries. `--algo crc32` is CDR-only; md5/sha256 stream bodies.
     #[command(alias = "h")]
     Hash(HashArgs),
 
@@ -104,14 +99,11 @@ pub enum Cmd {
     #[command(alias = "agg")]
     Aggregate(AggregateArgs),
 
-    /// SQL over an archive's columnar sidecar via system `duckdb`
-    /// (Parquet registered as view `tzip`). Grouping, date_trunc,
-    /// percentiles, joins. Needs `duckdb` on PATH.
+    /// SQL over the columnar sidecar via system `duckdb` (needed on PATH).
     Query(QueryArgs),
 
-    /// Stream JSON entries through a jq filter. Applies to every
-    /// entry matching `--include` (default `*.json` + `*.jsonl`).
-    /// `-r/--raw-output` mirrors real jq; shard fan-out supported.
+    /// Stream JSON entries through a jq filter. Default include glob:
+    /// `*.json` + `*.jsonl`. Shard fan-out supported.
     Jq(JqArgs),
 
     /// Check an archive's v2 manifest against the real CDR state.
@@ -266,9 +258,12 @@ pub struct CreateArgs {
     #[arg(long, requires = "write_columnar")]
     pub strict_columnar: bool,
 
-    /// Reversible PDF recompression (needs `--features pdf-preflate`). #181.
+    /// PDF preflate recompression. Needs `--features pdf-preflate`. #181.
     #[arg(long)]
     pub pdf_recompress: bool,
+    /// PDF metadata extraction. Needs `--features pdf-metadata`. #182.
+    #[arg(long)]
+    pub pdf_metadata: bool,
 }
 
 // ── Update ─────────────────────────────────────────────────────────────────
@@ -400,9 +395,12 @@ pub struct UpdateArgs {
     #[arg(long, requires = "write_columnar")]
     pub strict_columnar: bool,
 
-    /// Reversible PDF recompression via preflate. See #181.
+    /// PDF preflate recompression. See #181.
     #[arg(long)]
     pub pdf_recompress: bool,
+    /// PDF metadata extraction. See #182.
+    #[arg(long)]
+    pub pdf_metadata: bool,
 }
 
 // ── Reader (ls / cat / x) ──────────────────────────────────────────────────
@@ -1174,6 +1172,7 @@ impl CreateArgs {
             },
             strict_columnar: self.strict_columnar,
             pdf_recompress: self.pdf_recompress,
+            pdf_metadata: self.pdf_metadata,
         })
     }
 }
@@ -1270,6 +1269,7 @@ impl UpdateArgs {
             },
             strict_columnar: self.strict_columnar,
             pdf_recompress: self.pdf_recompress,
+            pdf_metadata: self.pdf_metadata,
         })
     }
 }

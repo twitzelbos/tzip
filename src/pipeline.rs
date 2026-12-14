@@ -62,6 +62,7 @@ pub(crate) fn encode_item(
     index_terms_match: bool,
     want_facet_body: bool,
     pdf_recompress: bool,
+    pdf_metadata: bool,
 ) -> Result<EncodedEntry> {
     encode_one(
         raw,
@@ -75,6 +76,7 @@ pub(crate) fn encode_item(
         index_terms_match,
         want_facet_body,
         pdf_recompress,
+        pdf_metadata,
     )
 }
 
@@ -648,6 +650,7 @@ pub fn run(opts: Options) -> Result<()> {
     let want_md5 = opts.write_md5;
     let want_sha256 = opts.write_sha256;
     let pdf_recompress = opts.pdf_recompress;
+    let pdf_metadata = opts.pdf_metadata;
     // Share `--index-terms` globs across worker threads. Compiled once
     // here; each worker checks per-entry whether the name matches any
     // of them and tokenises the plaintext when it does.
@@ -726,7 +729,15 @@ pub fn run(opts: Options) -> Result<()> {
                 // facet or columnar extraction is on AND the name
                 // matched the term-index glob (bodies on this glob
                 // are assumed JSON for structured-field purposes).
-                let want_facet_body = (want_facet || want_columnar) && index_terms_match;
+                let is_pdf_for_metadata = pdf_metadata
+                    && raw.item.name_in_archive.to_ascii_lowercase().ends_with(".pdf");
+                // #182: PDFs flow through the columnar builder too
+                // when `--pdf-metadata` is on, independent of the
+                // `--index-terms` glob gating (encode_one synthesises
+                // the facet_body from PDF metadata JSON, not raw
+                // bytes).
+                let want_facet_body = ((want_facet || want_columnar) && index_terms_match)
+                    || (want_columnar && is_pdf_for_metadata);
                 let entry = encode_one(
                     raw,
                     method,
@@ -739,6 +750,7 @@ pub fn run(opts: Options) -> Result<()> {
                     index_terms_match,
                     want_facet_body,
                     pdf_recompress,
+                    pdf_metadata,
                 )?;
                 if let Some(t) = &tui_handle {
                     let elapsed = started.elapsed().as_secs_f64();
@@ -1283,10 +1295,12 @@ fn encode_one(
     index_terms_match: bool,
     want_facet_body: bool,
     pdf_recompress: bool,
+    pdf_metadata: bool,
 ) -> Result<EncodedEntry> {
     let RawItem { index, item, bytes } = raw;
     let uncompressed_size = bytes.len() as u64;
     let _ = pdf_recompress; // may be unused on non-feature builds
+    let _ = pdf_metadata; // may be unused on non-feature builds
 
     // Fused plaintext pass: CRC-32 + optional MD5 + optional SHA-256
     // (+ optional term tokenization) in one sweep so each extra
@@ -1325,7 +1339,34 @@ fn encode_one(
     // Facet extraction is cross-entry (each facet accumulates across
     // every matching entry) and runs best serially, so the worker
     // just hands plaintext over.
-    let facet_body: Option<Vec<u8>> = if want_facet_body {
+    //
+    // #182 phase 2: for PDFs with `--pdf-metadata` on, the body
+    // shipped to the columnar builder is NOT the raw PDF bytes —
+    // it's the synthesised JSON from `pdf_metadata::extract`. That
+    // way the columnar builder's existing JSON-body path picks up
+    // the PDF's /Info fields exactly like a real JSON entry.
+    #[cfg(feature = "pdf-metadata")]
+    let is_pdf_for_metadata =
+        pdf_metadata && item.name_in_archive.to_ascii_lowercase().ends_with(".pdf");
+    #[cfg(not(feature = "pdf-metadata"))]
+    let is_pdf_for_metadata = false;
+
+    let facet_body: Option<Vec<u8>> = if is_pdf_for_metadata {
+        #[cfg(feature = "pdf-metadata")]
+        {
+            match crate::pdf_metadata::extract(&bytes[..]) {
+                Ok(m) => Some(crate::pdf_metadata::to_json(&m).into_bytes()),
+                // Malformed PDFs: skip metadata rather than fail the
+                // whole encode. Non-indexable PDFs are still stored
+                // fine; they just miss the columnar row.
+                Err(_) => None,
+            }
+        }
+        #[cfg(not(feature = "pdf-metadata"))]
+        {
+            None
+        }
+    } else if want_facet_body {
         Some(bytes[..].to_vec())
     } else {
         None

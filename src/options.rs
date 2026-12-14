@@ -106,4 +106,12 @@ pub struct Options {
     /// Non-PDF entries fall through to the regular `-m` method
     /// unchanged.
     pub pdf_recompress: bool,
+    /// #182 phase 2: extract metadata (/Info dict, page count,
+    /// pdf version) from `.pdf` entries and route the synthesised
+    /// JSON through the columnar builder so `tzip query` can
+    /// SELECT over the metadata columns. Requires
+    /// `--features pdf-metadata` AND `--write-columnar` (with a
+    /// schema that matches the PDF-metadata column set, e.g.
+    /// `schemas/pdf-paper.json`). Default: false.
+    pub pdf_metadata: bool,
 }

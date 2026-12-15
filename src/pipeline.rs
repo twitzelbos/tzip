@@ -63,6 +63,7 @@ pub(crate) fn encode_item(
     want_facet_body: bool,
     pdf_recompress: bool,
     pdf_metadata: bool,
+    pdf_fulltext: bool,
 ) -> Result<EncodedEntry> {
     encode_one(
         raw,
@@ -77,6 +78,7 @@ pub(crate) fn encode_item(
         want_facet_body,
         pdf_recompress,
         pdf_metadata,
+        pdf_fulltext,
     )
 }
 
@@ -686,6 +688,7 @@ pub fn run(opts: Options) -> Result<()> {
     let want_sha256 = opts.write_sha256 || opts.content_addressed;
     let pdf_recompress = opts.pdf_recompress;
     let pdf_metadata = opts.pdf_metadata;
+    let pdf_fulltext = opts.pdf_fulltext;
     let content_addressed = opts.content_addressed;
     // Share `--index-terms` globs across worker threads. Compiled once
     // here; each worker checks per-entry whether the name matches any
@@ -787,6 +790,7 @@ pub fn run(opts: Options) -> Result<()> {
                     want_facet_body,
                     pdf_recompress,
                     pdf_metadata,
+                    pdf_fulltext,
                 )?;
                 if let Some(t) = &tui_handle {
                     let elapsed = started.elapsed().as_secs_f64();
@@ -826,6 +830,11 @@ pub fn run(opts: Options) -> Result<()> {
     // builder with the final CDR-order entry index as the posting
     // identifier.
     let mut term_builder = crate::termidx::TermIndexBuilder::new();
+    // #182 phase 2 per-page PDF builder. Workers ship per-page token
+    // sets via `EncodedEntry.pdf_pages`; drained here with the final
+    // CDR index so posting entries point at the right CDR row.
+    #[cfg(feature = "pdf-metadata")]
+    let mut pdf_pages_builder = crate::pdf_pages::PdfPageIndexBuilder::new();
     // Phase 3 facet builders. One per `--facet` path. Workers ship
     // plaintext up via `EncodedEntry.facet_body`; this loop feeds
     // every requested facet from every matching entry.
@@ -871,6 +880,15 @@ pub fn run(opts: Options) -> Result<()> {
                         cb.add_body(&body)?;
                     }
                 }
+                #[cfg(feature = "pdf-metadata")]
+                if let Some(pages) = e.pdf_pages.take() {
+                    let cdr_pos = (wrote_files - 1) as u32;
+                    for (page, tokens) in pages {
+                        let set: std::collections::HashSet<Vec<u8>> =
+                            tokens.into_iter().collect();
+                        pdf_pages_builder.add_prepared(cdr_pos, page, set);
+                    }
+                }
                 write_entry_maybe_dedup(
                     &mut zw,
                     e,
@@ -905,6 +923,15 @@ pub fn run(opts: Options) -> Result<()> {
                 }
                 if let Some(cb) = columnar_builder.as_mut() {
                     cb.add_body(&body)?;
+                }
+            }
+            #[cfg(feature = "pdf-metadata")]
+            if let Some(pages) = entry.pdf_pages.take() {
+                let cdr_pos = (wrote_files - 1) as u32;
+                for (page, tokens) in pages {
+                    let set: std::collections::HashSet<Vec<u8>> =
+                        tokens.into_iter().collect();
+                    pdf_pages_builder.add_prepared(cdr_pos, page, set);
                 }
             }
             write_entry_maybe_dedup(
@@ -1004,6 +1031,21 @@ pub fn run(opts: Options) -> Result<()> {
         }
     }
 
+    // #182 phase 2: emit `.tzip/pdf-pages.v1` sentinel when the
+    // builder collected at least one posting.
+    #[cfg(feature = "pdf-metadata")]
+    let mut pdf_pages_was_present = false;
+    #[cfg(feature = "pdf-metadata")]
+    if opts.pdf_fulltext && !pdf_pages_builder.is_empty() {
+        let payload = pdf_pages_builder.finish()?;
+        let name = crate::pdf_pages::INDEX_ENTRY_NAME.to_string();
+        if opts.index_names {
+            indexed_names.push(name.clone());
+        }
+        pdf_pages_was_present = true;
+        crate::sentinel::emit(&mut zw, &opts, &name, payload)?;
+    }
+
     // --index-names: emit one synthetic entry after all user
     // entries carrying the MPH over the names we just wrote. Readers
     // that know about `.tzip/names.v1` pick it up; readers that don't
@@ -1036,6 +1078,10 @@ pub fn run(opts: Options) -> Result<()> {
         }
         if columnar_builder_was_present {
             b = b.with_columnar_segments(1);
+        }
+        #[cfg(feature = "pdf-metadata")]
+        if pdf_pages_was_present {
+            b = b.with_pdf_pages_segments(1);
         }
         for field in facet_field_names.iter() {
             b = b.with_facet(field.clone(), 1);
@@ -1360,11 +1406,13 @@ fn encode_one(
     want_facet_body: bool,
     pdf_recompress: bool,
     pdf_metadata: bool,
+    pdf_fulltext: bool,
 ) -> Result<EncodedEntry> {
     let RawItem { index, item, bytes } = raw;
     let uncompressed_size = bytes.len() as u64;
     let _ = pdf_recompress; // may be unused on non-feature builds
     let _ = pdf_metadata; // may be unused on non-feature builds
+    let _ = pdf_fulltext; // may be unused on non-feature builds
 
     // Fused plaintext pass: CRC-32 + optional MD5 + optional SHA-256
     // (+ optional term tokenization) in one sweep so each extra
@@ -1435,6 +1483,35 @@ fn encode_one(
     } else {
         None
     };
+
+    // #182 phase 2: per-page PDF text extraction + tokenization in
+    // the worker. Shipped to the main thread for coalescing into
+    // the `.tzip/pdf-pages.v1` sidecar, same pattern as index_terms.
+    // Malformed PDFs or lopdf parse failures: `None` — storage still
+    // happens, just no full-text contribution.
+    #[cfg(feature = "pdf-metadata")]
+    let pdf_pages: Option<Vec<(u32, Vec<Vec<u8>>)>> = if pdf_fulltext
+        && item.name_in_archive.to_ascii_lowercase().ends_with(".pdf")
+    {
+        match crate::pdf_fulltext::extract_pages(&bytes[..]) {
+            Ok(pages) => {
+                let mut out: Vec<(u32, Vec<Vec<u8>>)> = Vec::with_capacity(pages.len());
+                for (page, text) in pages {
+                    let mut set = std::collections::HashSet::new();
+                    crate::termidx::tokenize(text.as_bytes(), &mut set);
+                    if !set.is_empty() {
+                        out.push((page, set.into_iter().collect()));
+                    }
+                }
+                if out.is_empty() { None } else { Some(out) }
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    #[cfg(not(feature = "pdf-metadata"))]
+    let pdf_pages: Option<Vec<(u32, Vec<Vec<u8>>)>> = None;
 
     // #181 phase 2b2: preflate-recompress .pdf entries when the
     // user opted in with `--pdf-recompress` AND the feature is
@@ -1519,6 +1596,7 @@ fn encode_one(
         sha256_digest,
         index_terms,
         facet_body,
+        pdf_pages,
     })
 }
 

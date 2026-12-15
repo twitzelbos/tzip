@@ -121,4 +121,11 @@ pub struct Options {
     /// extraction reads the shared body N times (one per entry
     /// name). Default: false; opt-in via `--content-addressed`.
     pub content_addressed: bool,
+    /// #182 phase 2: per-page full-text indexing for `.pdf` entries.
+    /// When on (and the `pdf-metadata` feature is built), the encode
+    /// worker extracts page text via lopdf and emits a
+    /// `.tzip/pdf-pages.v1` sidecar with `(entry_idx, page)` postings.
+    /// `tzip pdf-search` queries it. Default: false; opt-in via
+    /// `--pdf-fulltext`. `tzip ingest` enables it by default.
+    pub pdf_fulltext: bool,
 }

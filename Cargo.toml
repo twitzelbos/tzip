@@ -282,6 +282,10 @@ name = "pdf_metadata"
 path = "tests/zip/pdf_metadata.rs"
 required-features = ["pdf-metadata"]
 [[test]]
+name = "pdf_fulltext"
+path = "tests/zip/pdf_fulltext.rs"
+required-features = ["pdf-metadata"]
+[[test]]
 name = "ingest"
 path = "tests/cmd/ingest.rs"
 required-features = ["pdf-metadata"]

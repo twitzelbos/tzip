@@ -563,6 +563,14 @@ impl Archive {
         self.read_segment_bodies(crate::columnar::INDEX_ENTRY_NAME)
     }
 
+    /// Enumerate every `.tzip/pdf-pages.v1[.segN]` body in segment-
+    /// number order (#182 phase 2). `tzip pdf-search` parses each
+    /// one and unions matching postings across segments.
+    #[cfg(feature = "pdf-metadata")]
+    pub fn pdf_pages_segment_bodies(&mut self) -> Vec<Vec<u8>> {
+        self.read_segment_bodies(crate::pdf_pages::INDEX_ENTRY_NAME)
+    }
+
     /// `(name, body_offset, body_len)` triples for every columnar
     /// sidecar segment the archive carries, in segment-number
     /// order. Used by `tzip query --sql`'s range-read prune path

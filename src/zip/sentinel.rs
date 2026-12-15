@@ -71,6 +71,7 @@ pub fn emit<W: Write + Seek>(
         sha256_digest: None,
         index_terms: None,
         facet_body: None,
+        pdf_pages: None,
     };
     zw.write_entry(e)?;
     // Stash on the writer so the manifest harvester can stamp the

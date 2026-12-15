@@ -33,6 +33,7 @@ pub struct IngestOptions {
     pub method: crate::method::Method,
     pub level: u32,
     pub no_pdf_recompress: bool,
+    pub no_pdf_fulltext: bool,
     pub dedup: bool,
     pub quiet: bool,
     pub verbose: bool,
@@ -46,6 +47,7 @@ impl IngestArgs {
             method: self.method,
             level: self.level,
             no_pdf_recompress: self.no_pdf_recompress,
+            no_pdf_fulltext: self.no_pdf_fulltext,
             dedup: self.dedup,
             quiet: self.quiet,
             verbose: self.verbose,
@@ -221,6 +223,11 @@ fn build_ingest_options(
         pdf_recompress: have_pdf_preflate && !opts.no_pdf_recompress,
         pdf_metadata: have_pdf_metadata,
         content_addressed: opts.dedup,
+        // `tzip ingest` is the "do the right thing for a PDF corpus"
+        // front-end, so full-text indexing is on by default when the
+        // feature is built. Users who don't want it can drop to
+        // `tzip create` directly.
+        pdf_fulltext: have_pdf_metadata && !opts.no_pdf_fulltext,
     }
 }
 

@@ -766,6 +766,7 @@ impl ServeState {
             pdf_recompress: false,
             pdf_metadata: false,
             content_addressed: false,
+            pdf_fulltext: false,
         }
     }
 

@@ -109,6 +109,7 @@ impl ServeState {
                 sha256_digest: None,
                 index_terms: None,
                 facet_body: None,
+                pdf_pages: None,
             }).with_context(|| format!("write dir marker {:?}", marker_name))?;
 
             writer.finish().context("finish mkcol rewrite")?;

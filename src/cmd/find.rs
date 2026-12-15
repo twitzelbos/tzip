@@ -58,15 +58,96 @@ fn process_archive(
     // Buffer this archive's hits so a single lock-and-write emits them
     // contiguously — avoids interleaving many archives mid-line.
     let mut buf: Vec<u8> = Vec::new();
-    for re in driver.iter_entries() {
-        if !entry_passes_filters(re, &opts) {
-            continue;
+    if opts.duplicates {
+        emit_duplicates(&mut buf, url, &driver, &opts)?;
+    } else {
+        for re in driver.iter_entries() {
+            if !entry_passes_filters(re, &opts) {
+                continue;
+            }
+            emit(&mut buf, url, re, &opts)?;
         }
-        emit(&mut buf, url, re, &opts)?;
     }
     if !buf.is_empty() {
         let mut out = out.lock().unwrap();
         out.write_all(&buf)?;
+    }
+    Ok(())
+}
+
+/// #183 follow-up: walk the CDR, group entries by shared LFH
+/// offset (content-addressed dedup produces these clusters), and
+/// emit one line per cluster of 2+ entries.
+///
+/// A cluster's *shared body* is what the archive stored once but
+/// gets materialised N times on extraction; `shared_body_bytes` is
+/// `comp_size * (copies - 1)`, i.e. the on-disk bytes dedup saved
+/// vs. storing each copy independently. Entries skip the cluster
+/// entirely when include/exclude/size/date filters reject them,
+/// matching the normal find flow.
+fn emit_duplicates(
+    buf: &mut Vec<u8>,
+    url: &str,
+    driver: &crate::reader::OpenedArchive,
+    opts: &FindOptions,
+) -> Result<()> {
+    use std::collections::BTreeMap;
+    // Group by lfh_offset. BTreeMap for a stable (offset-ordered)
+    // report across runs.
+    let mut by_offset: BTreeMap<u64, Vec<&ReadEntry>> = BTreeMap::new();
+    for re in driver.iter_entries() {
+        if !entry_passes_filters(re, opts) {
+            continue;
+        }
+        // Sentinels under `.tzip/` aren't user payload — skip them
+        // so the duplicate report doesn't lead with manifest noise.
+        if re.name.starts_with(".tzip/") {
+            continue;
+        }
+        by_offset.entry(re.lfh_offset).or_default().push(re);
+    }
+    for (offset, entries) in by_offset {
+        if entries.len() < 2 {
+            continue;
+        }
+        let comp_size = entries[0].comp_size;
+        let copies = entries.len();
+        let shared = comp_size.saturating_mul((copies as u64).saturating_sub(1));
+        if opts.json {
+            let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+            #[derive(serde::Serialize)]
+            struct DupRecord<'a> {
+                archive: &'a str,
+                lfh_offset: u64,
+                copies: usize,
+                comp_size: u64,
+                shared_body_bytes: u64,
+                entries: Vec<&'a str>,
+            }
+            let rec = DupRecord {
+                archive: url,
+                lfh_offset: offset,
+                copies,
+                comp_size,
+                shared_body_bytes: shared,
+                entries: names,
+            };
+            let line = serde_json::to_string(&rec).context("serialize dup JSON")?;
+            writeln!(buf, "{}", line)?;
+        } else {
+            // Tab-separated entry names, then a parenthetical with
+            // the cluster stats.
+            let names = entries
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>()
+                .join("\t");
+            writeln!(
+                buf,
+                "{}\t{}\t({} copies, {} bytes shared)",
+                url, names, copies, shared,
+            )?;
+        }
     }
     Ok(())
 }

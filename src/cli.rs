@@ -563,6 +563,12 @@ pub struct FindArgs {
     #[arg(long, conflicts_with = "names_only")]
     pub json: bool,
 
+    /// Report dup clusters: entries that share an LFH offset (#183
+    /// content-addressed dedup groups them). Overrides per-entry
+    /// emission; include/exclude/size filters still apply first.
+    #[arg(long, conflicts_with = "names_only")]
+    pub duplicates: bool,
+
     #[arg(short = 'q', long)]
     pub quiet: bool,
     #[arg(short = 'v', long)]
@@ -993,6 +999,7 @@ pub struct FindOptions {
     pub until: Option<i64>,
     pub names_only: bool,
     pub json: bool,
+    pub duplicates: bool,
     pub quiet: bool,
     pub verbose: bool,
 }
@@ -1361,6 +1368,7 @@ impl FindArgs {
             until,
             names_only: self.names_only,
             json: self.json,
+            duplicates: self.duplicates,
             quiet: self.quiet,
             verbose: self.verbose,
         })
@@ -1660,12 +1668,9 @@ pub struct AggregateArgs {
     #[arg(long, value_name = "MB")]
     pub cache_ram_mb: Option<u64>,
 
-    /// Password for AES-encrypted archives. Required to read
-    /// the `.tzip/facets.v1/*` sentinels on password-protected
-    /// archives — PR #69 fix #2 encrypts those sentinels so
-    /// their facet values stay confidential, which means
-    /// aggregate needs the password to decrypt them. Not
-    /// needed on plain archives.
+    /// Password for AES-encrypted archives. Needed to decrypt
+    /// `.tzip/facets.v1/*` sentinels (PR #69 fix #2). Not needed
+    /// on plain archives.
     #[arg(short = 'p', long)]
     pub password: Option<String>,
 
@@ -1726,12 +1731,9 @@ impl AggregateArgs {
 
 #[derive(Args, Debug)]
 pub struct QueryArgs {
-    /// Archives to query (Phase 7 shard fan-out). Local paths,
-    /// `http(s)://` URLs, and `s3://bucket/key.zip` URLs are all
-    /// accepted; `s3://bucket/shards/*.zip` is expanded via
-    /// `ListObjectsV2`. Multiple shards are UNION'd via DuckDB's
-    /// `read_parquet([...])` under the `tzip` view, so one SELECT
-    /// sees every row across every shard.
+    /// Archives to query. Local, `http(s)://`, `s3://bucket/key.zip`
+    /// (shard globs expand via ListObjectsV2). Shards UNION'd under
+    /// the DuckDB `tzip` view for one SELECT across every shard.
     #[arg(required = true, value_name = "ARCHIVE")]
     pub archives: Vec<String>,
 
@@ -1754,12 +1756,8 @@ pub struct QueryArgs {
     #[arg(short = 'p', long)]
     pub password: Option<String>,
 
-    /// Keep index entries (name/term/facet/columnar sidecars) in a
-    /// client-side on-disk LRU cache under this directory. First
-    /// query cold-fetches; subsequent queries against the same
-    /// remote archive hit the cache. Default: platform-standard
-    /// cache dir when `--cache-dir=` is given with an empty value,
-    /// or omit the flag entirely to skip caching.
+    /// Client-side on-disk LRU cache for sidecar reads. Empty value
+    /// = platform-standard cache dir; omit the flag to skip caching.
     #[arg(long, value_name = "DIR")]
     pub cache_dir: Option<PathBuf>,
 

@@ -405,3 +405,81 @@ fn find_http_parallel_across_archives() {
         .collect();
     assert_eq!(archives, HashSet::from([a_url.clone(), b_url.clone()]));
 }
+
+// #183 follow-up: --duplicates reports LFH-sharing clusters.
+fn make_dup_corpus(tmp: &Path) -> Vec<u8> {
+    fs::create_dir_all(tmp.join("corpus")).unwrap();
+    // A big incompressible-enough body so dedup savings dominate.
+    let body: Vec<u8> = (0..(64u32 * 1024))
+        .map(|i| i.wrapping_mul(2_654_435_761) as u8)
+        .collect();
+    fs::write(tmp.join("corpus/a.bin"), &body).unwrap();
+    fs::write(tmp.join("corpus/b.bin"), &body).unwrap();
+    fs::write(tmp.join("corpus/c.bin"), &body).unwrap();
+    fs::write(tmp.join("corpus/unique.txt"), b"nothing shared\n").unwrap();
+    body
+}
+
+#[test]
+fn find_duplicates_reports_clusters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _body = make_dup_corpus(tmp.path());
+    run_tzip_create(
+        tmp.path(),
+        &["create", "out.zip", "corpus", "-m", "store", "--content-addressed", "-q"],
+    );
+    let (ok, stdout, stderr) = run_tzip(tmp.path(), &["find", "--duplicates", "out.zip"]);
+    assert!(ok, "find --duplicates failed: {stderr}");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 1, "expected exactly one cluster line, got:\n{stdout}");
+    let line = lines[0];
+    assert!(line.contains("corpus/a.bin"), "expected a.bin in cluster: {line}");
+    assert!(line.contains("corpus/b.bin"), "expected b.bin in cluster: {line}");
+    assert!(line.contains("corpus/c.bin"), "expected c.bin in cluster: {line}");
+    assert!(line.contains("3 copies"), "expected `3 copies` in cluster: {line}");
+    // 64 KiB body × (3-1) copies saved = 131072 bytes shared.
+    assert!(line.contains("131072 bytes shared"), "unexpected cluster stats: {line}");
+    assert!(!line.contains("unique.txt"), "unique entry must not land in a cluster: {line}");
+}
+
+#[test]
+fn find_duplicates_no_clusters_without_dedup() {
+    // Same corpus, but archive built WITHOUT --content-addressed:
+    // every copy lands at its own LFH offset, so nothing clusters.
+    let tmp = tempfile::tempdir().unwrap();
+    let _body = make_dup_corpus(tmp.path());
+    run_tzip_create(tmp.path(), &["create", "out.zip", "corpus", "-m", "store", "-q"]);
+    let (ok, stdout, stderr) = run_tzip(tmp.path(), &["find", "--duplicates", "out.zip"]);
+    assert!(ok, "find --duplicates failed: {stderr}");
+    assert!(
+        stdout.trim().is_empty(),
+        "expected empty output on non-deduped archive, got:\n{stdout}"
+    );
+}
+
+#[test]
+fn find_duplicates_json_carries_cluster_metadata() {
+    let tmp = tempfile::tempdir().unwrap();
+    let _body = make_dup_corpus(tmp.path());
+    run_tzip_create(
+        tmp.path(),
+        &["create", "out.zip", "corpus", "-m", "store", "--content-addressed", "-q"],
+    );
+    let (ok, stdout, stderr) = run_tzip(
+        tmp.path(),
+        &["find", "--duplicates", "--json", "out.zip"],
+    );
+    assert!(ok, "find --duplicates --json failed: {stderr}");
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.is_empty()).collect();
+    assert_eq!(lines.len(), 1, "expected exactly one cluster JSON line, got:\n{stdout}");
+    let rec: serde_json::Value = serde_json::from_str(lines[0]).expect("parse cluster JSON");
+    assert_eq!(rec["copies"], 3);
+    assert_eq!(rec["shared_body_bytes"], 131072);
+    let entries: Vec<&str> = rec["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(entries.len(), 3);
+}

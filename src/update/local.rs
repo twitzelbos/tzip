@@ -495,6 +495,12 @@ pub fn run_update(mut opts: Options) -> Result<()> {
     if existing_sha256 {
         opts.write_sha256 = true;
     }
+    // #183: content-addressed dedup needs the plaintext SHA-256 on
+    // every new entry so the main thread can detect duplicates. Force
+    // write_sha256 on; aligns with pipeline.rs's create-time logic.
+    if opts.content_addressed {
+        opts.write_sha256 = true;
+    }
 
     // Deduplicate within new_items (first wins) to match create-mode behaviour.
     {
@@ -679,6 +685,27 @@ fn run_update_append(
             zw.record_existing(re, re.lfh_offset);
         }
 
+        // #183: APPEND-mode dedup. The key includes
+        // method_on_wire + encrypted so a new entry only shares an
+        // LFH with an existing entry when their wire bytes
+        // compare equal (same compression method, same encryption
+        // envelope). Seed the map from existing entries whose
+        // TZIP_HASH extra carries a SHA-256; new entries then dedup
+        // against both the existing set and each other.
+        let mut seen: std::collections::HashMap<
+            ([u8; 32], u16, bool),
+            (u64, u64),
+        > = std::collections::HashMap::new();
+        let mut dedup_savings_bytes: u64 = 0;
+        if opts.content_addressed {
+            for re in &existing {
+                if let Some(hash) = re.sha256_digest {
+                    let key = (hash, re.method_on_wire, re.encrypted);
+                    seen.entry(key).or_insert((re.lfh_offset, re.comp_size));
+                }
+            }
+        }
+
         // 4. Run the reader/CPU pool on the new items; writes land at
         //    the end of the appended region. Also construct a Phase-4
         //    index segment so new entries' names / terms / facets flow
@@ -694,7 +721,25 @@ fn run_update_append(
         } else {
             None
         };
-        encode_items_into_writer(opts, new_items, &mut zw, &progress, seg.as_mut())?;
+        let dedup_arg = if opts.content_addressed {
+            Some((&mut seen, &mut dedup_savings_bytes))
+        } else {
+            None
+        };
+        encode_items_into_writer(
+            opts,
+            new_items,
+            &mut zw,
+            &progress,
+            seg.as_mut(),
+            dedup_arg,
+        )?;
+        if opts.content_addressed && dedup_savings_bytes > 0 && !opts.quiet {
+            eprintln!(
+                "tzip u: content-addressed dedup saved {} bytes in append mode",
+                dedup_savings_bytes,
+            );
+        }
 
         // 4b. Emit Phase-4 index segments for the newly added entries.
         //     Segment number = (max existing segment of this kind) + 1;
@@ -877,6 +922,17 @@ fn run_update_rebuild(
                 .collect();
             let mut encoded = encode_items_to_map(opts, new_positions, &progress)?;
 
+            // #183: ONE dedup map keyed on
+            // `(hash, method_on_wire, encrypted)` so kept entries
+            // and new entries can share LFH offsets when their
+            // stored bodies are byte-identical. Matching on the
+            // full triple keeps extraction correct across any mix
+            // of methods.
+            let mut seen: std::collections::HashMap<
+                ([u8; 32], u16, bool),
+                (u64, u64),
+            > = std::collections::HashMap::new();
+            let mut dedup_savings_bytes: u64 = 0;
             for (i, m) in mixed.iter().enumerate() {
                 match m {
                     Mixed::Kept(re) => {
@@ -885,7 +941,41 @@ fn run_update_rebuild(
                         populate_lfh_size(&mut arch, &mut re, name)?;
                         let comp_size = re.comp_size;
                         let display_name = re.name.clone();
-                        arch.carry_entry_to(&re, &mut zw)?;
+                        // #183: if dedup is on AND this kept entry
+                        // shares (hash, method, encrypted) with one
+                        // we've already placed, skip the byte copy
+                        // and point this CDR record at the shared
+                        // offset. Matching on the full tuple keeps
+                        // the extracted bytes correct — two entries
+                        // with the same plaintext SHA-256 but
+                        // different compression would NOT share.
+                        let mut deduped = false;
+                        if opts.content_addressed {
+                            if let Some(hash) = re.sha256_digest {
+                                let key = (hash, re.method_on_wire, re.encrypted);
+                                if let Some(&(prior_lfh, prior_comp)) =
+                                    seen.get(&key)
+                                {
+                                    zw.record_existing(&re, prior_lfh);
+                                    dedup_savings_bytes = dedup_savings_bytes
+                                        .saturating_add(prior_comp);
+                                    deduped = true;
+                                }
+                            }
+                        }
+                        if !deduped {
+                            arch.carry_entry_to(&re, &mut zw)?;
+                            if opts.content_addressed {
+                                if let (Some(hash), Some(loc)) =
+                                    (re.sha256_digest, zw.last_entry_location())
+                                {
+                                    let key =
+                                        (hash, re.method_on_wire, re.encrypted);
+                                    seen.entry(key)
+                                        .or_insert((loc.lfh_offset, loc.comp_size));
+                                }
+                            }
+                        }
                         progress.inc(comp_size);
                         progress.set_msg(format!("carried {}", display_name));
                     }
@@ -895,26 +985,86 @@ fn run_update_rebuild(
                             .ok_or_else(|| anyhow!("missing encoded entry at index {}", i))?;
                         let plain = e.uncompressed_size;
                         let msg = format!("added {}", e.name);
-                        zw.write_entry(e)?;
+                        if opts.content_addressed {
+                            crate::pipeline::write_entry_maybe_dedup_keyed(
+                                &mut zw,
+                                e,
+                                true,
+                                &mut seen,
+                                &mut dedup_savings_bytes,
+                            )?;
+                        } else {
+                            zw.write_entry(e)?;
+                        }
                         progress.inc(plain);
                         progress.set_msg(msg);
                     }
                 }
             }
+            if opts.content_addressed && dedup_savings_bytes > 0 && !opts.quiet {
+                eprintln!(
+                    "tzip u: content-addressed dedup saved {} bytes (sorted rebuild)",
+                    dedup_savings_bytes,
+                );
+            }
         } else {
-            // Phase 1: byte-copy kept entries in original CDR order.
+            // Phase 1: byte-copy kept entries in original CDR order,
+            // collapsing kept-kept duplicates when
+            // (hash, method, encrypted) all match.
+            let mut seen: std::collections::HashMap<
+                ([u8; 32], u16, bool),
+                (u64, u64),
+            > = std::collections::HashMap::new();
+            let mut dedup_savings_bytes: u64 = 0;
             for re in &kept {
                 let mut re = re.clone();
                 let name = re.name.clone();
                 populate_lfh_size(&mut arch, &mut re, name)?;
                 let comp_size = re.comp_size;
                 let display_name = re.name.clone();
-                arch.carry_entry_to(&re, &mut zw)?;
+                let mut deduped = false;
+                if opts.content_addressed {
+                    if let Some(hash) = re.sha256_digest {
+                        let key = (hash, re.method_on_wire, re.encrypted);
+                        if let Some(&(prior_lfh, prior_comp)) = seen.get(&key) {
+                            zw.record_existing(&re, prior_lfh);
+                            dedup_savings_bytes =
+                                dedup_savings_bytes.saturating_add(prior_comp);
+                            deduped = true;
+                        }
+                    }
+                }
+                if !deduped {
+                    arch.carry_entry_to(&re, &mut zw)?;
+                    if opts.content_addressed {
+                        if let (Some(hash), Some(loc)) =
+                            (re.sha256_digest, zw.last_entry_location())
+                        {
+                            let key = (hash, re.method_on_wire, re.encrypted);
+                            seen.entry(key)
+                                .or_insert((loc.lfh_offset, loc.comp_size));
+                        }
+                    }
+                }
                 progress.inc(comp_size);
                 progress.set_msg(format!("carried {}", display_name));
             }
-            // Phase 2: parallel encode of new items.
-            encode_items_into_writer(opts, new_items, &mut zw, &progress, None)?;
+            // Phase 2: parallel encode of new items; the shared
+            // `seen` map lets new entries dedup against kept
+            // bodies when their (hash, method, encrypted) tuple
+            // matches (same compression + crypto envelope).
+            let dedup_arg = if opts.content_addressed {
+                Some((&mut seen, &mut dedup_savings_bytes))
+            } else {
+                None
+            };
+            encode_items_into_writer(opts, new_items, &mut zw, &progress, None, dedup_arg)?;
+            if opts.content_addressed && dedup_savings_bytes > 0 && !opts.quiet {
+                eprintln!(
+                    "tzip u: content-addressed dedup saved {} bytes (rebuild)",
+                    dedup_savings_bytes,
+                );
+            }
         }
 
         // ChatGPT review #6: if the source had `.tzip/names.v1`
@@ -1008,6 +1158,18 @@ pub(crate) fn encode_items_into_writer<W: Write + Seek>(
     zw: &mut ZipWriter<W>,
     progress: &Arc<Progress>,
     index_seg: Option<&mut IndexSegment>,
+    // #183: when `Some`, each new entry is routed through
+    // `write_entry_maybe_dedup_keyed` using this map; the caller
+    // pre-seeds it with carried-entry
+    // `(hash, method, encrypted)` tuples for cross-cohort dedup
+    // and reads `dedup_savings` out after the call returns. Keying
+    // on the triple keeps the extraction bytes correct — two entries
+    // can share an LFH offset only when their compression + crypto
+    // envelopes produce byte-identical stored bodies.
+    dedup: Option<(
+        &mut std::collections::HashMap<([u8; 32], u16, bool), (u64, u64)>,
+        &mut u64,
+    )>,
 ) -> Result<()> {
     if items.is_empty() {
         return Ok(());
@@ -1124,6 +1286,8 @@ pub(crate) fn encode_items_into_writer<W: Write + Seek>(
     let mut wrote = 0u64;
     // Reborrow so the closure doesn't move `index_seg`.
     let mut seg = index_seg;
+    let content_addressed = opts.content_addressed;
+    let mut dedup = dedup;
     while let Ok(mut entry) = enc_rx.recv() {
         wrote += 1;
         let plain = entry.uncompressed_size;
@@ -1150,7 +1314,17 @@ pub(crate) fn encode_items_into_writer<W: Write + Seek>(
             }
             s.local_count += 1;
         }
-        zw.write_entry(entry)?;
+        if let Some((seen, savings)) = dedup.as_mut() {
+            crate::pipeline::write_entry_maybe_dedup_keyed(
+                zw,
+                entry,
+                content_addressed,
+                seen,
+                savings,
+            )?;
+        } else {
+            zw.write_entry(entry)?;
+        }
         progress.inc(plain);
         progress.set_msg(msg);
     }

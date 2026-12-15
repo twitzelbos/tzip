@@ -310,3 +310,120 @@ fn bad_filter_errors_out_cleanly() {
         err
     );
 }
+
+// ── #186 incomplete-result reporting ──────────────────────────────────────
+
+/// Build a corpus mixing valid JSON entries with a non-JSON entry
+/// that trips jq's parser. Runs both default + strict modes.
+fn make_mixed_corpus(tmp: &Path) {
+    fs::create_dir_all(tmp.join("corpus")).unwrap();
+    fs::write(
+        tmp.join("corpus/a.json"),
+        b"{\"user\":\"alice\",\"status\":200}\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.join("corpus/b.json"),
+        b"{\"user\":\"bob\",\"status\":403}\n",
+    )
+    .unwrap();
+    // Not valid JSON — triggers record_skip under `jq .user`.
+    fs::write(tmp.join("corpus/broken.json"), b"<not json>\n").unwrap();
+}
+
+/// Default (tolerant): jq runs over the readable entries + emits a
+/// one-line stderr summary naming the skipped entry. Exit stays 0.
+#[test]
+fn jq_default_prints_incomplete_summary_on_parse_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_mixed_corpus(tmp.path());
+    run(
+        tmp.path(),
+        &["create", "a.zip", "corpus", "-m", "deflate", "-q"],
+    );
+    let out = Command::new(tzip_bin())
+        .current_dir(tmp.path())
+        .args(["jq", ".user", "a.zip"])
+        .output()
+        .expect("spawn tzip");
+    assert!(
+        out.status.success(),
+        "default jq should exit 0 on parse errors; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("incomplete"),
+        "expected 'incomplete' summary on stderr; got {stderr}"
+    );
+    assert!(
+        stderr.contains("broken.json"),
+        "summary should name the skipped entry; got {stderr}"
+    );
+    // Stdout still carries the readable entries' outputs.
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("\"alice\""),
+        "readable entries should still produce output; got {stdout}"
+    );
+    assert!(
+        stdout.contains("\"bob\""),
+        "readable entries should still produce output; got {stdout}"
+    );
+}
+
+/// `--strict`: the same invocation exits non-zero. Compliance /
+/// analytical pipelines that need an authoritative answer get an
+/// actionable failure instead of silently-dropped entries.
+#[test]
+fn jq_strict_fails_on_parse_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_mixed_corpus(tmp.path());
+    run(
+        tmp.path(),
+        &["create", "a.zip", "corpus", "-m", "deflate", "-q"],
+    );
+    let out = Command::new(tzip_bin())
+        .current_dir(tmp.path())
+        .args(["jq", ".user", "a.zip", "--strict"])
+        .output()
+        .expect("spawn tzip");
+    assert!(
+        !out.status.success(),
+        "strict jq must exit non-zero when an entry was skipped; \
+         stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--strict"),
+        "strict error should name --strict; got {stderr}"
+    );
+}
+
+/// Clean-run case: no skips, no incomplete summary, no stderr noise.
+#[test]
+fn jq_quiet_on_clean_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(tmp.path().join("corpus")).unwrap();
+    fs::write(
+        tmp.path().join("corpus/a.json"),
+        b"{\"user\":\"alice\"}\n",
+    )
+    .unwrap();
+    run(
+        tmp.path(),
+        &["create", "a.zip", "corpus", "-m", "deflate", "-q"],
+    );
+    let out = Command::new(tzip_bin())
+        .current_dir(tmp.path())
+        .args(["jq", ".user", "a.zip"])
+        .output()
+        .expect("spawn tzip");
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("incomplete"),
+        "clean jq should not emit incomplete summary; got {stderr}"
+    );
+}

@@ -153,13 +153,16 @@ const UNDO_VERSION: u32 = 1;
 pub(crate) fn next_segment_numbers(
     existing: &[ReadEntry],
     facet_specs: &[String],
-) -> (u32, u32, Vec<u32>, u32) {
+) -> (u32, u32, Vec<u32>, u32, u32) {
     let mut name_max: u32 = 0;
     let mut term_max: u32 = 0;
     let mut columnar_max: u32 = 0;
+    let mut pdf_pages_max: u32 = 0;
     let mut facet_max: std::collections::HashMap<String, u32> =
         std::collections::HashMap::new();
     let columnar_seg_prefix = format!("{}.seg", crate::columnar::INDEX_ENTRY_NAME);
+    let pdf_pages_base = ".tzip/pdf-pages.v1";
+    let pdf_pages_seg_prefix = format!("{}.seg", pdf_pages_base);
     for e in existing {
         let n = &e.name;
         if n == crate::nameidx::INDEX_ENTRY_NAME {
@@ -180,6 +183,12 @@ pub(crate) fn next_segment_numbers(
             if let Ok(k) = rest.parse::<u32>() {
                 columnar_max = columnar_max.max(k);
             }
+        } else if n == pdf_pages_base {
+            pdf_pages_max = pdf_pages_max.max(0);
+        } else if let Some(rest) = n.strip_prefix(&pdf_pages_seg_prefix) {
+            if let Ok(k) = rest.parse::<u32>() {
+                pdf_pages_max = pdf_pages_max.max(k);
+            }
         } else if let Some(rest) = n.strip_prefix(".tzip/facets.v1/") {
             let (leaf, seg) = match rest.rsplit_once(".seg") {
                 Some((leaf, num)) => match num.parse::<u32>() {
@@ -197,6 +206,7 @@ pub(crate) fn next_segment_numbers(
     let name_seg = name_max + 1;
     let term_seg = term_max + 1;
     let columnar_seg = columnar_max + 1;
+    let pdf_pages_seg = pdf_pages_max + 1;
     let facet_segs: Vec<u32> = facet_specs
         .iter()
         .map(|spec| {
@@ -206,7 +216,7 @@ pub(crate) fn next_segment_numbers(
             facet_max.get(&short).copied().unwrap_or(0) + 1
         })
         .collect();
-    (name_seg, term_seg, facet_segs, columnar_seg)
+    (name_seg, term_seg, facet_segs, columnar_seg, pdf_pages_seg)
 }
 
 /// Serialize each index-segment builder in `seg` and write it into
@@ -223,6 +233,7 @@ pub(crate) fn write_index_segment_entries<W: Write + Seek>(
     term_seg_n: u32,
     facet_seg_ns: &[u32],
     columnar_seg_n: u32,
+    pdf_pages_seg_n: u32,
 ) -> Result<()> {
     // `seg.names` currently has the K payload-entry names (new
     // files). They occupy CDR positions `[base_idx, base_idx+K)`.
@@ -303,6 +314,28 @@ pub(crate) fn write_index_segment_entries<W: Write + Seek>(
             }
         }
     }
+    // #182 phase 2 follow-up: emit `.tzip/pdf-pages.v1.segN` when
+    // the segment collected any per-page postings on new entries.
+    #[cfg(feature = "pdf-metadata")]
+    if let Some(pb) = seg.pdf_pages_builder.take() {
+        if !pb.is_empty() {
+            let payload = pb.finish()?;
+            if !payload.is_empty() {
+                let name = format!(
+                    "{}.seg{}",
+                    crate::pdf_pages::INDEX_ENTRY_NAME,
+                    pdf_pages_seg_n,
+                );
+                let pos = zw.entry_count() as u32;
+                crate::sentinel::emit(zw, opts, &name, payload)?;
+                if opts.index_names {
+                    named.push((name, pos));
+                }
+            }
+        }
+    }
+    #[cfg(not(feature = "pdf-metadata"))]
+    let _ = pdf_pages_seg_n;
     if opts.index_names && !named.is_empty() {
         let pairs: Vec<(&str, u32)> =
             named.iter().map(|(n, p)| (n.as_str(), *p)).collect();
@@ -374,6 +407,14 @@ pub(crate) struct IndexSegment {
     /// or when the user passes `--write-columnar schema.json`
     /// explicitly; `None` otherwise.
     columnar_builder: Option<crate::columnar::ColumnarBuilder>,
+    /// #182 phase 2 follow-up: per-page PDF index builder. `Some`
+    /// when `--pdf-fulltext` is on AND the `pdf-metadata` feature
+    /// is built. Workers emit per-page token sets via
+    /// `EncodedEntry.pdf_pages`; this loop drains them here with
+    /// the final CDR index so new postings point at the right
+    /// positions.
+    #[cfg(feature = "pdf-metadata")]
+    pdf_pages_builder: Option<crate::pdf_pages::PdfPageIndexBuilder>,
 }
 
 impl IndexSegment {
@@ -398,6 +439,12 @@ impl IndexSegment {
                 .collect::<Result<_>>()?,
             index_terms_globs: Arc::new(opts.index_terms.clone()),
             columnar_builder: columnar_schema.map(crate::columnar::ColumnarBuilder::new),
+            #[cfg(feature = "pdf-metadata")]
+            pdf_pages_builder: if opts.pdf_fulltext {
+                Some(crate::pdf_pages::PdfPageIndexBuilder::new())
+            } else {
+                None
+            },
         })
     }
 
@@ -715,7 +762,8 @@ fn run_update_append(
         let want_any_segment = opts.index_names
             || !opts.index_terms.is_empty()
             || !opts.facet.is_empty()
-            || columnar_schema.is_some();
+            || columnar_schema.is_some()
+            || opts.pdf_fulltext;
         let mut seg = if want_any_segment {
             Some(IndexSegment::new(opts, base_idx, columnar_schema)?)
         } else {
@@ -746,7 +794,7 @@ fn run_update_append(
         //     1 if no existing segment, so segments never collide with
         //     the Phase-1/2/3 unsuffixed base entries.
         if let Some(mut s) = seg.take() {
-            let (name_seg_n, term_seg_n, facet_seg_ns, columnar_seg_n) =
+            let (name_seg_n, term_seg_n, facet_seg_ns, columnar_seg_n, pdf_pages_seg_n) =
                 next_segment_numbers(&existing, &opts.facet);
             write_index_segment_entries(
                 &mut zw,
@@ -756,6 +804,7 @@ fn run_update_append(
                 term_seg_n,
                 &facet_seg_ns,
                 columnar_seg_n,
+                pdf_pages_seg_n,
             )?;
         }
 
@@ -1224,6 +1273,7 @@ pub(crate) fn encode_items_into_writer<W: Write + Seek>(
     let method = opts.method;
     let pdf_recompress = opts.pdf_recompress;
     let pdf_metadata = opts.pdf_metadata;
+    let pdf_fulltext = opts.pdf_fulltext;
     let level = opts.level;
     let password = opts.password.clone();
     let want_md5 = opts.write_md5;
@@ -1271,7 +1321,7 @@ pub(crate) fn encode_items_into_writer<W: Write + Seek>(
                     want_facet_body,
                     pdf_recompress,
                     pdf_metadata,
-                    false, // #182 update-mode pdf-fulltext is a follow-up
+                    pdf_fulltext,
                 )?;
                 if enc_tx.send(entry).is_err() {
                     break;
@@ -1310,6 +1360,16 @@ pub(crate) fn encode_items_into_writer<W: Write + Seek>(
                 }
                 if let Some(cb) = s.columnar_builder.as_mut() {
                     cb.add_body(&body)?;
+                }
+            }
+            #[cfg(feature = "pdf-metadata")]
+            if let (Some(pages), Some(pb)) =
+                (entry.pdf_pages.take(), s.pdf_pages_builder.as_mut())
+            {
+                for (page, tokens) in pages {
+                    let set: std::collections::HashSet<Vec<u8>> =
+                        tokens.into_iter().collect();
+                    pb.add_prepared(abs_pos, page, set);
                 }
             }
             s.local_count += 1;
@@ -1408,6 +1468,7 @@ fn encode_items_to_map(
     let method = opts.method;
     let pdf_recompress = opts.pdf_recompress;
     let pdf_metadata = opts.pdf_metadata;
+    let pdf_fulltext = opts.pdf_fulltext;
     let level = opts.level;
     let password = opts.password.clone();
     let want_md5 = opts.write_md5;
@@ -1437,7 +1498,7 @@ fn encode_items_to_map(
                     false, // facets likewise deferred to Phase 4
                     pdf_recompress,
                     pdf_metadata,
-                    false, // #182 update-mode pdf-fulltext is a follow-up
+                    pdf_fulltext,
                 )?;
                 if enc_tx.send(entry).is_err() {
                     break;

@@ -528,7 +528,7 @@ fn encode_new_tail(
 
     // Emit .segN sentinels for the newly added entries.
     if let Some(mut s) = seg.take() {
-        let (name_seg_n, term_seg_n, facet_seg_ns, columnar_seg_n) =
+        let (name_seg_n, term_seg_n, facet_seg_ns, columnar_seg_n, pdf_pages_seg_n) =
             crate::update::next_segment_numbers(existing, &opts.facet);
         crate::update::write_index_segment_entries(
             &mut zw,
@@ -538,6 +538,7 @@ fn encode_new_tail(
             term_seg_n,
             &facet_seg_ns,
             columnar_seg_n,
+            pdf_pages_seg_n,
         )?;
     }
 
@@ -1383,7 +1384,7 @@ fn encode_delete_tail(
     if let Some(mut s) = seg.take() {
         let existing_for_seg: Vec<crate::zipreader::ReadEntry> =
             kept_spans.iter().map(|k| k.entry.clone()).collect();
-        let (name_seg_n, term_seg_n, facet_seg_ns, columnar_seg_n) =
+        let (name_seg_n, term_seg_n, facet_seg_ns, columnar_seg_n, pdf_pages_seg_n) =
             crate::update::next_segment_numbers(&existing_for_seg, &opts.facet);
         crate::update::write_index_segment_entries(
             &mut zw,
@@ -1393,6 +1394,7 @@ fn encode_delete_tail(
             term_seg_n,
             &facet_seg_ns,
             columnar_seg_n,
+            pdf_pages_seg_n,
         )?;
     }
 

@@ -86,12 +86,14 @@ pub(crate) fn emit_update_manifests<W: Write + Seek>(
     let mut names_n = 0u32;
     let mut terms_n = 0u32;
     let mut columnar_n = 0u32;
+    let mut pdf_pages_n = 0u32;
     let mut facet_counts: std::collections::BTreeMap<String, u32> = Default::default();
     for rec in &records {
         match &rec.kind {
             SegmentKind::Names => names_n += 1,
             SegmentKind::Terms => terms_n += 1,
             SegmentKind::Columnar => columnar_n += 1,
+            SegmentKind::PdfPages => pdf_pages_n += 1,
             SegmentKind::Facet { field } => {
                 *facet_counts.entry(field.clone()).or_insert(0) += 1;
             }
@@ -107,6 +109,9 @@ pub(crate) fn emit_update_manifests<W: Write + Seek>(
     }
     if columnar_n > 0 {
         b = b.with_columnar_segments(columnar_n);
+    }
+    if pdf_pages_n > 0 {
+        b = b.with_pdf_pages_segments(pdf_pages_n);
     }
     for (field, n) in facet_counts {
         b = b.with_facet(field, n);
@@ -1104,6 +1109,7 @@ pub(crate) fn encode_items_into_writer<W: Write + Seek>(
                     want_facet_body,
                     pdf_recompress,
                     pdf_metadata,
+                    false, // #182 update-mode pdf-fulltext is a follow-up
                 )?;
                 if enc_tx.send(entry).is_err() {
                     break;
@@ -1257,6 +1263,7 @@ fn encode_items_to_map(
                     false, // facets likewise deferred to Phase 4
                     pdf_recompress,
                     pdf_metadata,
+                    false, // #182 update-mode pdf-fulltext is a follow-up
                 )?;
                 if enc_tx.send(entry).is_err() {
                     break;

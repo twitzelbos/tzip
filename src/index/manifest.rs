@@ -84,6 +84,8 @@ pub enum SegmentKind {
     Terms,
     /// `.tzip/columnar.v1.parquet[.segN]`.
     Columnar,
+    /// `.tzip/pdf-pages.v1[.segN]` (#182 phase 2).
+    PdfPages,
     /// `.tzip/facets.v1/<leaf>[.segN]`.
     Facet { field: String },
     /// The manifest sentinel(s) themselves. Recorded so a reader
@@ -200,6 +202,9 @@ pub struct Manifest {
     pub(crate) terms_segments: u32,
     /// Number of `.tzip/columnar.v1.parquet[.segN]` sentinels present.
     pub(crate) columnar_segments: u32,
+    /// Number of `.tzip/pdf-pages.v1[.segN]` sentinels present.
+    /// `0` → no per-page PDF index. (#182 phase 2)
+    pub(crate) pdf_pages_segments: u32,
     /// Per-facet-field segment counts, keyed by the facet's leaf
     /// name (the part after `.tzip/facets.v1/`). BTreeMap for a
     /// stable serialisation order — determinism makes
@@ -234,6 +239,10 @@ impl ManifestBuilder {
     }
     pub fn with_columnar_segments(mut self, n: u32) -> Self {
         self.inner.columnar_segments = n;
+        self
+    }
+    pub fn with_pdf_pages_segments(mut self, n: u32) -> Self {
+        self.inner.pdf_pages_segments = n;
         self
     }
     pub fn with_facet(mut self, field: impl Into<String>, segments: u32) -> Self {
@@ -292,7 +301,12 @@ impl Manifest {
         self.names_segments == 0
             && self.terms_segments == 0
             && self.columnar_segments == 0
+            && self.pdf_pages_segments == 0
             && self.facets.is_empty()
+    }
+
+    pub fn has_pdf_pages(&self) -> bool {
+        self.pdf_pages_segments > 0
     }
 
     pub fn facet_fields(&self) -> impl Iterator<Item = &str> {
@@ -471,6 +485,17 @@ impl Manifest {
         if base == crate::columnar::INDEX_ENTRY_NAME {
             return Some(SegmentKind::Columnar);
         }
+        #[cfg(feature = "pdf-metadata")]
+        if base == crate::pdf_pages::INDEX_ENTRY_NAME {
+            return Some(SegmentKind::PdfPages);
+        }
+        // Even without `pdf-metadata` built, a reader may encounter
+        // an archive produced with the feature; classify by literal
+        // so manifest verification works everywhere.
+        #[cfg(not(feature = "pdf-metadata"))]
+        if base == ".tzip/pdf-pages.v1" {
+            return Some(SegmentKind::PdfPages);
+        }
         // `.tzip/facets.v1/<field>` — split the facet field name out
         // and carry it in the SegmentKind.
         let facet_prefix = ".tzip/facets.v1/";
@@ -529,6 +554,7 @@ impl Manifest {
                 SegmentKind::Names => m.names_segments += 1,
                 SegmentKind::Terms => m.terms_segments += 1,
                 SegmentKind::Columnar => m.columnar_segments += 1,
+                SegmentKind::PdfPages => m.pdf_pages_segments += 1,
                 SegmentKind::Facet { field } => {
                     *m.facets.entry(field.clone()).or_insert(0) += 1;
                 }
@@ -553,6 +579,9 @@ impl Manifest {
         }
         if self.columnar_segments > 0 {
             out.push_str(&format!("columnar = {}\n", self.columnar_segments));
+        }
+        if self.pdf_pages_segments > 0 {
+            out.push_str(&format!("pdf_pages = {}\n", self.pdf_pages_segments));
         }
         for (field, n) in &self.facets {
             // Field names come straight from the user's
@@ -589,6 +618,7 @@ impl Manifest {
                 "names" => m.names_segments = parse_u32(val, ln)?,
                 "terms" => m.terms_segments = parse_u32(val, ln)?,
                 "columnar" => m.columnar_segments = parse_u32(val, ln)?,
+                "pdf_pages" => m.pdf_pages_segments = parse_u32(val, ln)?,
                 other if other.starts_with("facets.") => {
                     let field = &other["facets.".len()..];
                     if field.is_empty() {

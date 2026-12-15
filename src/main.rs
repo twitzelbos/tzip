@@ -7,6 +7,8 @@ use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches};
 
 use tzip::{aggregate, bench, cli, diff, find, grep, hash, ingest, jq, mount, pipeline, query, reader, serve, tail, update, update_http, update_s3, verify};
+#[cfg(feature = "pdf-metadata")]
+use tzip::pdf_search;
 
 fn main() -> Result<()> {
     // Restore Unix's default SIGPIPE behaviour: when stdout
@@ -83,6 +85,15 @@ fn main() -> Result<()> {
             std::process::exit(code);
         }
         cli::Cmd::Ingest(args) => ingest::run(args),
+        #[cfg(feature = "pdf-metadata")]
+        cli::Cmd::PdfSearch(args) => pdf_search::run(args),
+        #[cfg(not(feature = "pdf-metadata"))]
+        cli::Cmd::PdfSearch(_) => {
+            anyhow::bail!(
+                "tzip pdf-search requires the `pdf-metadata` feature; \
+                 rebuild with `cargo install --features pdf-metadata tzip`"
+            )
+        }
     }
 }
 

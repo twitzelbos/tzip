@@ -74,6 +74,9 @@ pub mod query;
 pub mod shards;
 #[path = "index/termidx.rs"]
 pub mod termidx;
+#[cfg(feature = "pdf-metadata")]
+#[path = "index/pdf_pages.rs"]
+pub mod pdf_pages;
 
 // ── Read-side I/O primitives (`src/io/`) ──────────────────────────────────
 #[path = "io/progress.rs"]
@@ -110,6 +113,9 @@ pub mod serve;
 pub mod verify;
 #[path = "cmd/ingest.rs"]
 pub mod ingest;
+#[cfg(feature = "pdf-metadata")]
+#[path = "cmd/pdf_search.rs"]
+pub mod pdf_search;
 
 // #181: reversible PDF-stream recompression. Behind
 // `--features pdf-preflate` because preflate-rs transitively pulls
@@ -123,6 +129,12 @@ pub mod pdf;
 #[cfg(feature = "pdf-metadata")]
 #[path = "pdf_metadata.rs"]
 pub mod pdf_metadata;
+
+// #182 phase 2: per-page PDF text extraction (shares the `lopdf`
+// dep with `pdf_metadata`, so same feature gate).
+#[cfg(feature = "pdf-metadata")]
+#[path = "pdf_fulltext.rs"]
+pub mod pdf_fulltext;
 
 // ── Platform-gated modules (also live under `src/platform/`) ──────────────
 #[cfg(target_os = "macos")]

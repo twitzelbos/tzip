@@ -105,6 +105,10 @@ pub enum Cmd {
     /// Walk PATHS, extract PDF metadata into a columnar sidecar,
     /// store the entries (append-mode when archive exists). #184.
     Ingest(IngestArgs),
+
+    /// Search the per-page PDF full-text index (`.tzip/pdf-pages.v1`)
+    /// for a term, printing `file.pdf page N` for each hit. #182.
+    PdfSearch(PdfSearchArgs),
 }
 
 // ── Create ─────────────────────────────────────────────────────────────────
@@ -251,6 +255,9 @@ pub struct CreateArgs {
     /// Content-addressed storage: dedup same-SHA256 bodies. #183.
     #[arg(long)]
     pub content_addressed: bool,
+    /// Per-page PDF full-text index (`.tzip/pdf-pages.v1`). #182.
+    #[arg(long)]
+    pub pdf_fulltext: bool,
 }
 
 // ── Update ─────────────────────────────────────────────────────────────────
@@ -484,13 +491,9 @@ pub struct ServeArgs {
     #[arg(short = 'v', long)]
     pub verbose: bool,
 
-    /// Wire protocol(s) the server speaks. REQUIRED, repeatable;
-    /// each gates its own read+write verbs. Protocols: `tzip-v1`
-    /// (raw bytes + decompressed-entry RO), `s3-subset` (PutObject
-    /// + MPU + If-Match CAS), `tzip-mpu-v1` (native entry verbs +
-    /// resumable chunked upload), `webdav-v1` (DAV 1, 2).
-    /// Stack: `--serve-protocol tzip-v1 --serve-protocol s3-subset`.
-    /// See README `## Serving an archive over HTTP`.
+    /// Wire protocol(s) (REQUIRED, repeatable). Each gates its own
+    /// verbs: `tzip-v1`, `s3-subset`, `tzip-mpu-v1`, `webdav-v1`.
+    /// Stackable. See README `## Serving an archive over HTTP`.
     #[arg(long, value_name = "NAME")]
     pub serve_protocol: Vec<String>,
 
@@ -818,9 +821,8 @@ pub struct MountArgs {
     /// archive path from the journal header).
     #[arg(required_unless_present_any = ["install", "uninstall", "replay_journal"])]
     pub archive: Option<String>,
-    /// Mount point (must exist, be empty, and be writable to the
-    /// current user — standard FUSE requirements). Not required for
-    /// `--install`, `--uninstall`, or `--replay-journal`.
+    /// Mount point (existing + empty + writable; FUSE requirements).
+    /// Not required for `--install`/`--uninstall`/`--replay-journal`.
     #[arg(required_unless_present_any = ["install", "uninstall", "replay_journal"])]
     pub mountpoint: Option<PathBuf>,
 
@@ -834,12 +836,8 @@ pub struct MountArgs {
     #[arg(long)]
     pub allow_other: bool,
 
-    /// Open the mount read-write. Edits (create, write, unlink, mkdir,
-    /// rmdir, truncate) are journaled in memory and committed to the
-    /// archive atomically on unmount via `tzip u`. Linux FUSE3 only in
-    /// this release — a crash before unmount loses the pending
-    /// changes but never corrupts the archive. Local archives only;
-    /// HTTP/S3 mounts stay read-only.
+    /// Read-write mount (Linux FUSE3 only, local archives only).
+    /// Edits are journaled and committed on unmount via `tzip u`.
     #[arg(long)]
     pub write: bool,
 
@@ -851,22 +849,14 @@ pub struct MountArgs {
     #[arg(long, requires = "write")]
     pub no_journal: bool,
 
-    /// Seconds between periodic checkpoints — automatic `commit()`s
-    /// that flush pending edits to the archive and rotate the
-    /// write-journal. A crash between checkpoints replays at most
-    /// this much work instead of everything since mount. `0` disables
-    /// periodic checkpointing (unmount-only commit, the Phase-2
-    /// behaviour). Only meaningful with `--write`; capped to at least
-    /// 10 seconds to avoid thrashing.
+    /// Seconds between periodic checkpoints (auto-commit + journal
+    /// rotation). 0 = unmount-only commit (Phase-2). Capped to ≥6s.
+    /// Only meaningful with `--write`.
     #[arg(long, default_value_t = 300, value_name = "SECONDS")]
     pub checkpoint_every: u64,
 
-    /// Size budget (MiB) for the disk-backed read cache. When
-    /// writable mounts attach a journal, a second cache tier under
-    /// the session dir keeps decompressed entry bodies around so
-    /// large archives don't thrash the RAM LRU. `0` disables
-    /// (RAM-only reads). Only meaningful with `--write` + a journal;
-    /// `--no-journal` skips the disk cache regardless.
+    /// Disk-backed read cache budget (MiB) for `--write` + journal
+    /// sessions. 0 = RAM-only. `--no-journal` disables regardless.
     #[arg(long, default_value_t = 1024, value_name = "MIB")]
     pub read_cache_mb: u64,
 
@@ -881,13 +871,10 @@ pub struct MountArgs {
     #[arg(long)]
     pub uninstall: bool,
 
-    /// Replay a previously-interrupted writable-mount session from
-    /// its on-disk journal (issue #128 Phase 2). Doesn't mount —
-    /// re-applies the recorded mutations against a fresh `VirtualFs`
-    /// over the archive and commits via `tzip u --atomic`. The
-    /// archive path is read from the journal header; override with
-    /// `--archive` on the positional slot if you've moved the file.
-    /// On successful commit, the session dir is deleted.
+    /// Replay an interrupted writable-mount journal (#128 Phase 2).
+    /// Re-applies recorded mutations and commits via `tzip u --atomic`;
+    /// archive path from the journal header unless `--archive` given.
+    /// Deletes the session dir on success.
     #[arg(long, value_name = "SESSION_DIR", conflicts_with_all = ["install", "uninstall", "write"])]
     pub replay_journal: Option<PathBuf>,
 
@@ -1148,6 +1135,7 @@ impl CreateArgs {
             pdf_recompress: self.pdf_recompress,
             pdf_metadata: self.pdf_metadata,
             content_addressed: self.content_addressed,
+            pdf_fulltext: self.pdf_fulltext,
         })
     }
 }
@@ -1247,6 +1235,8 @@ impl UpdateArgs {
             pdf_metadata: self.pdf_metadata,
             // #183 update-mode dedup is a follow-up; create-only for now.
             content_addressed: false,
+            // #182 update-mode pdf-pages is a follow-up; create-only for now.
+            pdf_fulltext: false,
         })
     }
 }
@@ -1988,6 +1978,10 @@ pub struct IngestArgs {
     /// Opt out of PDF preflate even when the feature is built in.
     #[arg(long)]
     pub no_pdf_recompress: bool,
+    /// Opt out of per-page PDF full-text index (default on when
+    /// `pdf-metadata` is built).
+    #[arg(long)]
+    pub no_pdf_fulltext: bool,
     /// Content-addressed dedup; skip duplicate bodies (#183).
     #[arg(long)]
     pub dedup: bool,
@@ -1995,4 +1989,12 @@ pub struct IngestArgs {
     pub quiet: bool,
     #[arg(short = 'v', long)]
     pub verbose: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct PdfSearchArgs {
+    pub term: String,
+    pub archive: PathBuf,
+    #[arg(short = 'q', long)]
+    pub quiet: bool,
 }

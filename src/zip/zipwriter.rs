@@ -69,6 +69,13 @@ pub struct EncodedEntry {
     /// aggregation. `None` otherwise; no overhead when facets are
     /// off.
     pub facet_body: Option<Vec<u8>>,
+    /// #182 phase 2: per-page PDF token sets, prepared by the CPU
+    /// worker when `--pdf-fulltext` is on and the entry is a `.pdf`.
+    /// Shape: `Vec<(page_num, Vec<token_bytes>)>` with `page_num`
+    /// 1-indexed. The main write loop drains these into the
+    /// `PdfPageIndexBuilder` at CDR-emit time so posting entries
+    /// carry the final CDR index.
+    pub pdf_pages: Option<Vec<(u32, Vec<Vec<u8>>)>>,
 }
 
 pub struct ZipWriter<W: Write + Seek> {
@@ -356,6 +363,7 @@ impl<W: Write + Seek> ZipWriter<W> {
             sha256_digest,
             index_terms: _,
             facet_body: _,
+            pdf_pages: _,
         } = e;
         let name_bytes = name.into_bytes();
         let comp_size = body.len() as u64;

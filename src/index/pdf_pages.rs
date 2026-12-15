@@ -225,6 +225,72 @@ impl PdfPageIndex {
         }
         set.into_keys().collect()
     }
+
+    /// Candidate pages for a plaintext literal query, mirroring
+    /// `TermIndex::candidates` but returning `(entry_idx, page)`
+    /// tuples instead of entry indices. Semantics:
+    ///
+    /// - Query is tokenized exactly like a body (`crate::termidx::tokenize`);
+    /// - Each query token resolves to the UNION of postings over every
+    ///   indexed term whose bytes contain it (substring-correct — the
+    ///   query literal `turp` still matches an indexed `turpentine`);
+    /// - Tokens' posting sets are INTERSECTED so the final set is
+    ///   `(entry_idx, page)` tuples containing every query token.
+    ///
+    /// `None` is returned when the query tokenizes to nothing OR any
+    /// token has an empty substring-union — the caller MUST fall
+    /// through to a full-page extraction in both cases because the
+    /// index can't prove the literal is absent.
+    pub fn candidates(&self, query: &str) -> Option<HashSet<PagePosting>> {
+        let mut tokens: HashSet<Vec<u8>> = HashSet::new();
+        crate::termidx::tokenize(query.as_bytes(), &mut tokens);
+        if tokens.is_empty() {
+            return None;
+        }
+        let mut sets: Vec<HashSet<PagePosting>> = Vec::with_capacity(tokens.len());
+        for t in &tokens {
+            let union = self.substring_union(t);
+            if union.is_empty() {
+                return None;
+            }
+            sets.push(union);
+        }
+        sets.sort_by_key(|s| s.len());
+        let mut acc = sets.remove(0);
+        for s in &sets {
+            acc.retain(|k| s.contains(k));
+            if acc.is_empty() {
+                break;
+            }
+        }
+        Some(acc)
+    }
+
+    /// Union of postings for every indexed term whose bytes contain
+    /// `needle` as a substring. Walks all slots — O(n_terms ×
+    /// term_len), which is microseconds for the token counts we see
+    /// in practice. Shared shape with `TermIndex::substring_union`.
+    fn substring_union(&self, needle: &[u8]) -> HashSet<PagePosting> {
+        let mut acc: HashSet<PagePosting> = HashSet::new();
+        for (term, posts) in &self.slots {
+            if term_contains(term, needle) {
+                for p in posts {
+                    acc.insert(*p);
+                }
+            }
+        }
+        acc
+    }
+}
+
+fn term_contains(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > hay.len() {
+        return false;
+    }
+    hay.windows(needle.len()).any(|w| w == needle)
 }
 
 #[cfg(test)]
@@ -283,5 +349,46 @@ mod tests {
         let idx = PdfPageIndex::parse(&blob).unwrap();
         assert!(idx.postings(b"anything").is_none());
         assert!(idx.entries().is_empty());
+    }
+
+    #[test]
+    fn candidates_substring_match_covers_token_prefix() {
+        let mut b = PdfPageIndexBuilder::new();
+        b.add_page(5, 1, b"turpentine diaspora");
+        b.add_page(5, 2, b"nothing relevant here");
+        b.add_page(7, 3, b"something else turpentine");
+        let blob = b.finish().unwrap();
+        let idx = PdfPageIndex::parse(&blob).unwrap();
+        // Query "turp" is a prefix of "turpentine" — the substring
+        // resolver must still return the matching pages.
+        let got = idx.candidates("turp").expect("non-empty result");
+        assert_eq!(got.len(), 2);
+        assert!(got.contains(&PagePosting { entry_idx: 5, page: 1 }));
+        assert!(got.contains(&PagePosting { entry_idx: 7, page: 3 }));
+    }
+
+    #[test]
+    fn candidates_intersection_of_multiple_tokens() {
+        let mut b = PdfPageIndexBuilder::new();
+        b.add_page(1, 1, b"alpha beta gamma");
+        b.add_page(2, 1, b"alpha only");
+        b.add_page(3, 1, b"beta only");
+        let blob = b.finish().unwrap();
+        let idx = PdfPageIndex::parse(&blob).unwrap();
+        // Query with two tokens must intersect: only (1, 1) has both.
+        let got = idx.candidates("alpha beta").expect("non-empty result");
+        assert_eq!(got.len(), 1);
+        assert!(got.contains(&PagePosting { entry_idx: 1, page: 1 }));
+    }
+
+    #[test]
+    fn candidates_returns_none_when_token_missing() {
+        let mut b = PdfPageIndexBuilder::new();
+        b.add_page(1, 1, b"alpha beta gamma");
+        let blob = b.finish().unwrap();
+        let idx = PdfPageIndex::parse(&blob).unwrap();
+        // "zzz" doesn't appear in any indexed token — the caller
+        // must fall through to a full scan rather than claim 0.
+        assert!(idx.candidates("zzz").is_none());
     }
 }

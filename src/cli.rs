@@ -382,6 +382,11 @@ pub struct UpdateArgs {
     /// PDF metadata extraction. See #182.
     #[arg(long)]
     pub pdf_metadata: bool,
+    /// Content-addressed storage: dedup same-SHA256 bodies across
+    /// the final (kept + new) entry set. #183. See also
+    /// `tzip create --content-addressed`.
+    #[arg(long)]
+    pub content_addressed: bool,
 }
 
 // ── Reader (ls / cat / x) ──────────────────────────────────────────────────
@@ -617,11 +622,8 @@ pub enum TailByArg {
     Mtime,
 }
 
-/// Sort key for `tzip tail`. Lives here (next to its clap
-/// counterpart) rather than in `src/cmd/tail.rs` to avoid a
-/// `cli ↔ tail` module cycle — `TailOptions` is defined in
-/// `cli`, so if `tail` owned the enum we'd have cycles in
-/// both directions.
+/// Sort key for `tzip tail`. Lives here next to its clap
+/// counterpart to avoid a `cli` ↔ `tail` module cycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TailBy {
     /// CDR position within the archive. For append-only
@@ -1235,8 +1237,7 @@ impl UpdateArgs {
             strict_columnar: self.strict_columnar,
             pdf_recompress: self.pdf_recompress,
             pdf_metadata: self.pdf_metadata,
-            // #183 update-mode dedup is a follow-up; create-only for now.
-            content_addressed: false,
+            content_addressed: self.content_addressed,
             // #182 update-mode pdf-pages is a follow-up; create-only for now.
             pdf_fulltext: false,
         })

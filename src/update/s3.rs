@@ -515,12 +515,15 @@ fn encode_new_tail(
     } else {
         None
     };
+    // #183: S3 update-mode dedup is a follow-up; pass None for the
+    // dedup map so writes behave exactly like before.
     crate::update::encode_items_into_writer(
         opts,
         new_items,
         &mut zw,
         &progress,
         seg.as_mut(),
+        None,
     )?;
 
     // Emit .segN sentinels for the newly added entries.
@@ -1365,12 +1368,14 @@ fn encode_delete_tail(
     } else {
         None
     };
+    // #183: S3 update-mode dedup is a follow-up.
     crate::update::encode_items_into_writer(
         opts,
         new_items,
         &mut zw,
         &progress,
         seg.as_mut(),
+        None,
     )?;
 
     // `.segN` sentinel numbering needs the kept entries' existing

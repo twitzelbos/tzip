@@ -101,7 +101,7 @@ fn profile(enabled: bool, stage: &str, start: std::time::Instant) {
 // resulting (lfh_offset, comp_size) so later duplicates can share
 // it. Dedup savings are accumulated so the final summary can
 // report how many bytes the mode saved.
-fn write_entry_maybe_dedup<W: std::io::Write + std::io::Seek>(
+pub(crate) fn write_entry_maybe_dedup<W: std::io::Write + std::io::Seek>(
     zw: &mut ZipWriter<W>,
     entry: EncodedEntry,
     content_addressed: bool,
@@ -118,6 +118,38 @@ fn write_entry_maybe_dedup<W: std::io::Write + std::io::Seek>(
             zw.write_entry(entry)?;
             if let Some(loc) = zw.last_entry_location() {
                 seen.insert(hash, (loc.lfh_offset, loc.comp_size));
+            }
+            return Ok(());
+        }
+    }
+    zw.write_entry(entry)
+}
+
+/// #183 update-mode variant: dedup keys on
+/// `(hash, method_on_wire, encrypted)` instead of hash alone so
+/// a new entry only shares an LFH with another entry whose wire
+/// bytes are guaranteed compatible (same compression method and
+/// encryption envelope). Lets update-mode fold new entries and
+/// carried entries into one dedup map without risking a cross-
+/// method byte mismatch.
+pub(crate) fn write_entry_maybe_dedup_keyed<W: std::io::Write + std::io::Seek>(
+    zw: &mut ZipWriter<W>,
+    entry: EncodedEntry,
+    content_addressed: bool,
+    seen: &mut std::collections::HashMap<([u8; 32], u16, bool), (u64, u64)>,
+    savings: &mut u64,
+) -> Result<()> {
+    if content_addressed {
+        if let Some(hash) = entry.sha256_digest {
+            let key = (hash, entry.method_on_wire, entry.encrypted);
+            if let Some(&(prior_lfh, prior_comp)) = seen.get(&key) {
+                *savings = savings.saturating_add(prior_comp);
+                zw.record_dedup_entry(&entry, prior_lfh, prior_comp);
+                return Ok(());
+            }
+            zw.write_entry(entry)?;
+            if let Some(loc) = zw.last_entry_location() {
+                seen.insert(key, (loc.lfh_offset, loc.comp_size));
             }
             return Ok(());
         }

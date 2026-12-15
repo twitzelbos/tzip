@@ -163,3 +163,93 @@ fn content_addressed_without_dups_matches_plain_size() {
         plain,
     );
 }
+
+// ── #183 follow-up: update-mode dedup ─────────────────────────────────────
+
+/// `tzip u --content-addressed` on an archive created with
+/// `--content-addressed`: adding a new entry whose body matches a
+/// kept entry (same method) collapses into the existing LFH. All
+/// three logical entries extract to the correct bytes.
+#[test]
+fn update_content_addressed_dedups_new_entry_against_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("corpus");
+    let body = make_dup_corpus(&src);
+    run_tzip(
+        tmp.path(),
+        &[
+            "create", "dedup.zip", "corpus", "-m", "store",
+            "--content-addressed", "-q",
+        ],
+    );
+    // Prepare one more file with identical body outside the corpus.
+    fs::write(tmp.path().join("new.bin"), &body).unwrap();
+    run_tzip(
+        tmp.path(),
+        &[
+            "u", "dedup.zip", "new.bin", "-m", "store",
+            "--content-addressed", "--atomic", "-q",
+        ],
+    );
+    // find --duplicates should report ONE cluster of size 4
+    // (a.bin, b.bin, c.bin all kept + new.bin added), sharing 3 copies.
+    let out = Command::new(tzip_bin())
+        .current_dir(tmp.path())
+        .args(["find", "--duplicates", "dedup.zip"])
+        .output()
+        .expect("spawn tzip");
+    assert!(out.status.success(),
+        "find --duplicates failed: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let cluster_lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(cluster_lines.len(), 1,
+        "expected a single dup cluster; got {stdout:?}");
+    assert!(cluster_lines[0].contains("new.bin"),
+        "new.bin must land in the kept cluster: {}", cluster_lines[0]);
+    assert!(cluster_lines[0].contains("4 copies"),
+        "expected `4 copies` after update merged new.bin in: {}", cluster_lines[0]);
+
+    // Extract and verify every body matches the original.
+    let out = tmp.path().join("extracted");
+    fs::create_dir(&out).unwrap();
+    extract_with_zip_crate(&tmp.path().join("dedup.zip"), &out);
+    for name in ["corpus/a.bin", "corpus/b.bin", "corpus/c.bin", "new.bin"] {
+        let got = fs::read(out.join(name)).unwrap();
+        assert_eq!(got, body, "{} body mismatch after update dedup", name);
+    }
+}
+
+/// Dedup-aware `tzip u` on an archive that was NOT created with
+/// `--content-addressed` still works — kept entries without
+/// stamped SHA-256 are simply copied, new entries dedup among
+/// themselves, and extraction is correct.
+#[test]
+fn update_content_addressed_on_plain_archive_still_correct() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("corpus");
+    let body = make_dup_corpus(&src);
+    run_tzip(
+        tmp.path(),
+        &["create", "plain.zip", "corpus", "-m", "store", "-q"],
+    );
+    // Add two more duplicates via update. Content-addressed is on,
+    // but kept entries have no SHA-256 extra, so the new entries
+    // only dedup against each other.
+    fs::write(tmp.path().join("n1.bin"), &body).unwrap();
+    fs::write(tmp.path().join("n2.bin"), &body).unwrap();
+    run_tzip(
+        tmp.path(),
+        &[
+            "u", "plain.zip", "n1.bin", "n2.bin", "-m", "store",
+            "--content-addressed", "--atomic", "-q",
+        ],
+    );
+    // Extract and verify every body is correct.
+    let out = tmp.path().join("extracted");
+    fs::create_dir(&out).unwrap();
+    extract_with_zip_crate(&tmp.path().join("plain.zip"), &out);
+    for name in ["corpus/a.bin", "corpus/b.bin", "corpus/c.bin", "n1.bin", "n2.bin"] {
+        let got = fs::read(out.join(name)).unwrap();
+        assert_eq!(got, body, "{} body mismatch", name);
+    }
+}

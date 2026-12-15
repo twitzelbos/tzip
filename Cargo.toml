@@ -286,6 +286,10 @@ name = "pdf_fulltext"
 path = "tests/zip/pdf_fulltext.rs"
 required-features = ["pdf-metadata"]
 [[test]]
+name = "grep_pdf_pages"
+path = "tests/cmd/grep_pdf_pages.rs"
+required-features = ["pdf-metadata"]
+[[test]]
 name = "ingest"
 path = "tests/cmd/ingest.rs"
 required-features = ["pdf-metadata"]

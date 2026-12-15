@@ -256,6 +256,18 @@ fn process_archive(
     // HEAD / signed Range-0-0 round-trip (http/s3) they'd otherwise
     // each perform — same hoist we already do in `tzip x`.
     let worker_hint = crate::reader::hint_from_archive(url, &driver);
+    // #182 phase 2 follow-up: does the archive carry a
+    // `.tzip/pdf-pages.v1` sidecar? If so, PDF entries get the page-
+    // aware scanner — body buffered, text extracted via lopdf per
+    // page, matches tagged with their page number. Costs one CDR
+    // scan per archive; everyone else sees the ordinary line scanner.
+    #[cfg(feature = "pdf-metadata")]
+    let archive_has_pdf_pages: bool = driver
+        .iter_entries()
+        .any(|e| e.name == crate::pdf_pages::INDEX_ENTRY_NAME
+            || e.name.starts_with(&format!("{}.seg", crate::pdf_pages::INDEX_ENTRY_NAME)));
+    #[cfg(not(feature = "pdf-metadata"))]
+    let archive_has_pdf_pages: bool = false;
     drop(driver);
     if filtered.is_empty() {
         return Ok(());
@@ -313,9 +325,16 @@ fn process_archive(
                     // `open_source_for_with_hint` above (which
                     // is a one-shot at worker start) can bail
                     // the whole thread.
-                    if let Err(e) =
-                        scan_entry(&url, &mut *source, &re, &regex, &opts, cp_writer.as_ref(), &out)
-                    {
+                    if let Err(e) = scan_entry(
+                        &url,
+                        &mut *source,
+                        &re,
+                        &regex,
+                        &opts,
+                        cp_writer.as_ref(),
+                        &out,
+                        archive_has_pdf_pages,
+                    ) {
                         eprintln!("tzip grep: {} — {:#}", re.name, e);
                         report.record_skip(format!("{}:{}", url, re.name), format!("{:#}", e));
                     } else {
@@ -345,7 +364,37 @@ fn scan_entry(
     opts: &GrepOptions,
     cp_writer: Option<&Arc<Mutex<File>>>,
     out: &Arc<Mutex<Box<dyn Write + Send>>>,
+    archive_has_pdf_pages: bool,
 ) -> Result<()> {
+    // #182 phase 2 follow-up: PDF-aware branch. When the archive has
+    // a `.tzip/pdf-pages.v1` sidecar AND this entry is a `.pdf` AND
+    // we're not in --exec mode (which still wants raw PDF bytes in
+    // the tempfile), extract page text via lopdf and emit page-
+    // tagged match lines instead of line-scanning PDF container
+    // bytes (which never match anything meaningful).
+    #[cfg(feature = "pdf-metadata")]
+    if archive_has_pdf_pages
+        && opts.exec.is_none()
+        && re.name.to_ascii_lowercase().ends_with(".pdf")
+    {
+        let match_count = scan_pdf_entry(url, source, re, regex, opts, out)
+            .with_context(|| format!("pdf-scan body of {} in {}", re.name, url))?;
+        if let Some(w) = cp_writer {
+            let rec = CheckpointEntry {
+                archive: url.to_string(),
+                entry: re.name.clone(),
+                matches: match_count,
+                ts: unix_now(),
+            };
+            let line = serde_json::to_string(&rec).context("serialize checkpoint entry")?;
+            let mut f = w.lock().unwrap();
+            writeln!(f, "{}", line).context("write checkpoint entry")?;
+            f.sync_data().ok();
+        }
+        return Ok(());
+    }
+    let _ = archive_has_pdf_pages; // non-feature builds: unused.
+
     // For --exec we tee decompress output straight to a tempfile as it
     // comes out, so a 10 GB entry costs ~1 line of RAM in the scanner
     // + whatever decompress needs internally, not 10 GB.
@@ -582,6 +631,7 @@ fn emit_match(
             archive,
             entry,
             line: line_no,
+            page: None,
             r#match: &line_str,
         };
         let ser = serde_json::to_string(&rec).context("serialize match JSON")?;
@@ -593,6 +643,86 @@ fn emit_match(
         writeln!(out, "{}:{}:{}:{}", archive, entry, line_no, line_str)?;
     }
     Ok(())
+}
+
+/// #182 phase 2 follow-up: PDF-aware match emission. Splits the
+/// "page N" location into its own field so JSON consumers can filter
+/// by page, and renders the default plain-text format with the page
+/// before the line number — `archive:entry:page N:line_no:line`.
+#[cfg(feature = "pdf-metadata")]
+fn emit_pdf_match(
+    out: &Arc<Mutex<Box<dyn Write + Send>>>,
+    opts: &GrepOptions,
+    archive: &str,
+    entry: &str,
+    page: u32,
+    line_no: u64,
+    line: &[u8],
+) -> Result<()> {
+    let mut out = out.lock().unwrap();
+    if opts.files_only {
+        writeln!(out, "{}:{}", archive, entry)?;
+        return Ok(());
+    }
+    if opts.json {
+        let line_str = String::from_utf8_lossy(line);
+        let rec = MatchRecord {
+            archive,
+            entry,
+            line: line_no,
+            page: Some(page),
+            r#match: &line_str,
+        };
+        let ser = serde_json::to_string(&rec).context("serialize match JSON")?;
+        writeln!(out, "{}", ser)?;
+    } else {
+        let line_str = String::from_utf8_lossy(line);
+        writeln!(
+            out,
+            "{}:{}:page {}:{}:{}",
+            archive, entry, page, line_no, line_str,
+        )?;
+    }
+    Ok(())
+}
+
+/// #182 phase 2 follow-up: buffer the PDF body, extract text per
+/// page via lopdf, run the regex over each page's lines, and emit
+/// page-tagged matches. Returns the match count for checkpoint.
+#[cfg(feature = "pdf-metadata")]
+fn scan_pdf_entry(
+    url: &str,
+    source: &mut dyn crate::sources::ReadSeek,
+    re: &ReadEntry,
+    regex: &Regex,
+    opts: &GrepOptions,
+    out: &Arc<Mutex<Box<dyn Write + Send>>>,
+) -> Result<u64> {
+    let mut body: Vec<u8> = Vec::new();
+    stream_entry_source_to(source, re, opts.password.as_deref(), &mut body)
+        .with_context(|| format!("read body of {} in {}", re.name, url))?;
+    // Malformed PDFs: report zero matches rather than erroring the
+    // whole grep. The ingest path has the same behaviour.
+    let pages = match crate::pdf_fulltext::extract_pages(&body) {
+        Ok(p) => p,
+        Err(_) => return Ok(0),
+    };
+    let stop_after_first = opts.files_only;
+    let mut match_count: u64 = 0;
+    for (page_num, text) in pages {
+        let mut line_no: u64 = 0;
+        for line in text.split('\n') {
+            line_no += 1;
+            if regex.is_match(line.as_bytes()) {
+                match_count += 1;
+                emit_pdf_match(out, opts, url, &re.name, page_num, line_no, line.as_bytes())?;
+                if stop_after_first {
+                    return Ok(match_count);
+                }
+            }
+        }
+    }
+    Ok(match_count)
 }
 
 // ── CDR filters ────────────────────────────────────────────────────────────
@@ -731,6 +861,10 @@ struct MatchRecord<'a> {
     archive: &'a str,
     entry: &'a str,
     line: u64,
+    /// Page number for PDF hits (#182 phase 2 follow-up); omitted
+    /// on non-PDF matches so the JSON shape stays additive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    page: Option<u32>,
     // `match` is a Rust keyword; serde emits the raw name.
     #[serde(rename = "match")]
     r#match: &'a str,

@@ -19,8 +19,8 @@ use sha2::{Digest, Sha256};
 
 use crate::cli::VerifyOptions;
 use crate::manifest::{
-    Manifest, ManifestActualSegment, ManifestFinding, MANIFEST_ENTRY_NAME,
-    MANIFEST_V2_ENTRY_NAME,
+    Manifest, ManifestActualSegment, ManifestFinding, Validity,
+    MANIFEST_ENTRY_NAME, MANIFEST_V2_ENTRY_NAME,
 };
 use crate::reader::open_archive;
 
@@ -131,7 +131,46 @@ pub fn run(opts: VerifyOptions) -> Result<i32> {
         });
     }
 
-    let findings = manifest.verify_against(&actuals);
+    let mut findings = manifest.verify_against(&actuals);
+
+    // #198: fold in effective-validity findings for segments that
+    // stayed `Fresh` in the manifest but no longer cover the
+    // archive (append-mode left them behind, no re-emit).
+    let user_entry_cdrs: Vec<u32> = arch
+        .iter_entries()
+        .enumerate()
+        .filter_map(|(idx, e)| {
+            if Manifest::classify_sentinel_name(&e.name).is_none() {
+                Some(idx as u32)
+            } else {
+                None
+            }
+        })
+        .collect();
+    for (name, effective) in manifest.compute_effective_validity(&user_entry_cdrs) {
+        if let Validity::Stale { reason } = &effective {
+            findings.push(ManifestFinding::Stale {
+                name,
+                effective: effective.clone(),
+                reason: reason.clone(),
+            });
+        } else if let Validity::Partial { .. } = &effective {
+            findings.push(ManifestFinding::Stale {
+                name,
+                effective: effective.clone(),
+                reason: "partial coverage".to_string(),
+            });
+        }
+    }
+
+    // Count disagreement-class findings (Missing / Extra / Moved /
+    // HashMismatch). Stale is informational — it reflects a known
+    // runtime state, not an archive bug — so it doesn't flip the
+    // exit code. Users who want stale to fail CI can grep stderr.
+    let hard_finding_count = findings
+        .iter()
+        .filter(|f| !matches!(f, ManifestFinding::Stale { .. }))
+        .count();
 
     for f in &findings {
         match f {
@@ -180,10 +219,19 @@ pub fn run(opts: VerifyOptions) -> Result<i32> {
                     name, claimed, actual,
                 );
             }
+            ManifestFinding::Stale { name, reason, .. } => {
+                // #198: informational. Stdout so it lands alongside
+                // the rest of the verify report; doesn't flip exit.
+                println!(
+                    "tzip verify: STALE sentinel {} — {} (informational; \
+                     re-run `tzip u --atomic` to refresh)",
+                    name, reason,
+                );
+            }
         }
     }
 
-    if findings.is_empty() {
+    if hard_finding_count == 0 {
         println!(
             "tzip verify: OK — {} segment(s) accounted for, generation {}.",
             manifest.non_manifest_segment_count(),
@@ -193,7 +241,7 @@ pub fn run(opts: VerifyOptions) -> Result<i32> {
     } else {
         eprintln!(
             "tzip verify: {} disagreement(s) between manifest and CDR.",
-            findings.len()
+            hard_finding_count
         );
         Ok(1)
     }

@@ -33,6 +33,13 @@ use crate::zipreader::{stream_entry_source_to, ReadEntry};
 pub fn run(args: HashArgs) -> Result<()> {
     let password = resolve_password(&args)?;
 
+    // #186: incomplete-result accounting. Every AES-encrypted entry
+    // we can't hash (no password supplied, so no decryption) lands
+    // as a record_skip; same for any body-read failure inside a
+    // worker. The end-of-run finalize emits the one-line stderr
+    // summary; `--strict` then flips the exit code non-zero.
+    let report = crate::report::RunReport::new();
+
     let mut arch = open_archive(&args.archive)
         .with_context(|| format!("open {}", args.archive))?;
 
@@ -116,8 +123,13 @@ pub fn run(args: HashArgs) -> Result<()> {
             // decrypt+decompress) and we must not pretend the
             // zero'd CDR value is a real hash. Emit a visible n/a
             // so the caller sees something's off; `--verbose` adds
-            // a stderr line.
+            // a stderr line. #186: also record in the run report so
+            // the operator gets a summary + `--strict` can fail.
             emit_na_line(&mut direct_out, args.algo, &name, args.json)?;
+            report.record_skip(
+                format!("{}:{}", args.archive, name),
+                "AES-encrypted entry and no password attached",
+            );
             if args.verbose {
                 eprintln!(
                     "tzip hash: {} is AES-encrypted and no password is \
@@ -132,6 +144,16 @@ pub fn run(args: HashArgs) -> Result<()> {
     }
     drop(direct_out);
     if entries.is_empty() {
+        // #186: no body-hash work to do, but we may still have
+        // recorded AES-no-password skips in the direct-output
+        // loop. Fire the end-of-run report before the early return
+        // so the operator sees the summary + `--strict` can fail.
+        if crate::report::finalize(&report, "hash", args.strict, args.json) {
+            anyhow::bail!(
+                "tzip hash: --strict mode and {} entries were skipped",
+                report.skipped_count()
+            );
+        }
         return Ok(());
     }
     let worker_hint = hint_from_archive(&args.archive, &arch);
@@ -212,6 +234,15 @@ pub fn run(args: HashArgs) -> Result<()> {
 
     if !args.quiet && args.verbose {
         eprintln!("hashed {} entries", hashed.into_inner());
+    }
+    // #186: end-of-run completeness report. Stderr summary when
+    // anything was skipped; `--strict` + skipped > 0 → non-zero
+    // exit so compliance pipelines detect the incompleteness.
+    if crate::report::finalize(&report, "hash", args.strict, args.json) {
+        anyhow::bail!(
+            "tzip hash: --strict mode and {} entries were skipped",
+            report.skipped_count()
+        );
     }
     Ok(())
 }

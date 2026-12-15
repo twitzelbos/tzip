@@ -408,3 +408,124 @@ fn hash_include_and_exclude_filter() {
     let map = parse_hash_lines(&String::from_utf8_lossy(&out.stdout));
     assert_eq!(map.len(), 2, "only non-.bin entries");
 }
+
+// ── #186 incomplete-result reporting ──────────────────────────────────────
+
+/// Default (tolerant): hashing an AES archive without the password
+/// emits `n/a` rows AND a one-line stderr summary that names the
+/// `--strict` escape hatch. Exit stays 0 so existing pipelines
+/// aren't broken, but the operator sees that something was dropped.
+#[test]
+fn hash_default_warns_on_aes_without_password() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(&tmp.path().join("corpus"));
+    run_tzip(
+        tmp.path(),
+        &["create", "aes.zip", "corpus", "-m", "deflate", "-p", "hunter2", "-q"],
+    );
+    let out = run_tzip(
+        tmp.path(),
+        &["hash", "aes.zip", "--algo", "sha256"],
+    );
+    assert!(
+        out.status.success(),
+        "default hash should exit 0 on AES-no-password skip; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("incomplete"),
+        "expected 'incomplete' summary on stderr; got {stderr}"
+    );
+    assert!(
+        stderr.contains("AES-encrypted"),
+        "summary should name the reason; got {stderr}"
+    );
+}
+
+/// `--strict`: the same invocation exits non-zero. The compliance
+/// pipelines that need an authoritative answer get an actionable
+/// failure instead of a silent `n/a`.
+#[test]
+fn hash_strict_fails_on_aes_without_password() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(&tmp.path().join("corpus"));
+    run_tzip(
+        tmp.path(),
+        &["create", "aes.zip", "corpus", "-m", "deflate", "-p", "hunter2", "-q"],
+    );
+    // Can't use `run_tzip` here — it asserts status.success(). Spawn
+    // directly so we can inspect the non-zero exit we expect.
+    let out = Command::new(tzip_bin())
+        .current_dir(tmp.path())
+        .args(["hash", "aes.zip", "--algo", "sha256", "--strict"])
+        .output()
+        .expect("run tzip");
+    assert!(
+        !out.status.success(),
+        "strict hash must exit non-zero on AES-no-password; stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--strict"),
+        "strict error should name --strict; got {stderr}"
+    );
+}
+
+/// `--json` emits a trailing `{"report":...}` JSONL object on stdout
+/// when anything was skipped, so downstream JSONL consumers detect
+/// incomplete results without special-casing stderr.
+#[test]
+fn hash_json_emits_trailing_report_when_incomplete() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(&tmp.path().join("corpus"));
+    run_tzip(
+        tmp.path(),
+        &["create", "aes.zip", "corpus", "-m", "deflate", "-p", "hunter2", "-q"],
+    );
+    let out = run_tzip(
+        tmp.path(),
+        &["hash", "aes.zip", "--algo", "sha256", "--json"],
+    );
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let last = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .last()
+        .expect("non-empty stdout");
+    let rec: serde_json::Value = serde_json::from_str(last)
+        .expect("last line should parse as JSON");
+    assert!(rec.get("report").is_some(),
+        "expected trailing {{\"report\":...}} object; got {last}");
+    let report = &rec["report"];
+    assert_eq!(report["complete"], false);
+}
+
+/// Fresh archive (no AES or every entry readable): no stderr summary
+/// and no JSON report trailer. Default pipelines stay quiet.
+#[test]
+fn hash_quiet_on_clean_runs() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(&tmp.path().join("corpus"));
+    run_tzip(
+        tmp.path(),
+        &["create", "plain.zip", "corpus", "-m", "deflate", "-q"],
+    );
+    let out = run_tzip(
+        tmp.path(),
+        &["hash", "plain.zip", "--algo", "sha256"],
+    );
+    assert!(out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("incomplete"),
+        "clean hash should not emit incomplete summary; got {stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("\"report\""),
+        "clean hash --json should not emit report trailer; got {stdout}"
+    );
+}

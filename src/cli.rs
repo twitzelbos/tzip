@@ -847,11 +847,8 @@ pub struct MountArgs {
     #[arg(long)]
     pub write: bool,
 
-    /// Disable the on-disk write-journal that `--write` enables by
-    /// default. The journal lets `tzip mount --replay-journal` recover
-    /// pending edits if the mount process dies before unmount; `--no-
-    /// journal` turns that off at the cost of losing recoverability.
-    /// Only meaningful with `--write`.
+    /// Disable the on-disk write-journal `--write` enables. No
+    /// `--replay-journal` recovery if the mount dies before unmount.
     #[arg(long, requires = "write")]
     pub no_journal: bool,
 
@@ -927,11 +924,9 @@ pub struct ExtractArgs {
     #[arg(long, conflicts_with = "password")]
     pub password_file: Option<PathBuf>,
 
-    /// Phase-6 index cache directory. Caches the central
-    /// directory keyed on `(url, ETag)`. Repeat `tzip x` of a
-    /// few entries from a huge remote archive drop the ~70 B
-    /// × entries CDR refetch to a local read. Local archives
-    /// ignore this.
+    /// Phase-6 index cache dir. Caches CDR keyed on (url, ETag) so
+    /// repeat `tzip x` drops the per-entry CDR refetch. Local
+    /// archives ignore this.
     #[arg(long, value_name = "DIR")]
     pub cache_dir: Option<PathBuf>,
 
@@ -1624,6 +1619,11 @@ pub struct HashArgs {
     pub quiet: bool,
     #[arg(short = 'v', long)]
     pub verbose: bool,
+    /// Fail (exit non-zero) when any entry is skipped (AES-encrypted
+    /// without a password, read error, etc.). Default: skip + warn
+    /// summary on stderr. #186.
+    #[arg(long)]
+    pub strict: bool,
 }
 
 // ── Aggregate ─────────────────────────────────────────────────────────────

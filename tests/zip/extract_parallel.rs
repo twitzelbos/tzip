@@ -289,6 +289,29 @@ fn serve_files(mapping: Vec<(String, PathBuf)>) -> ServerGuard {
     }
 }
 
+fn parse_range_hdr(raw: &str, total: u64) -> Option<(u64, u64)> {
+    let rest = raw.strip_prefix("bytes=")?;
+    if let Some(n_str) = rest.strip_prefix('-') {
+        let n: u64 = n_str.parse().ok()?;
+        if total == 0 {
+            return None;
+        }
+        let want = n.min(total);
+        return Some((total - want, total - 1));
+    }
+    let (s, e) = rest.split_once('-')?;
+    let start: u64 = s.parse().ok()?;
+    let end: u64 = if e.is_empty() {
+        total.saturating_sub(1)
+    } else {
+        e.parse().ok()?
+    };
+    if start >= total || end >= total || start > end {
+        return None;
+    }
+    Some((start, end))
+}
+
 fn serve_body(req: tiny_http::Request, body: &[u8]) {
     use tiny_http::{Header, Response, StatusCode};
     let is_head = matches!(req.method(), tiny_http::Method::Head);
@@ -310,28 +333,18 @@ fn serve_body(req: tiny_http::Request, body: &[u8]) {
         return;
     }
     if let Some(r) = range {
-        if let Some(rest) = r.strip_prefix("bytes=") {
-            if let Some((s, e)) = rest.split_once('-') {
-                let start: u64 = s.parse().unwrap_or(0);
-                let end: u64 = if e.is_empty() {
-                    body.len() as u64 - 1
-                } else {
-                    e.parse().unwrap_or(0)
-                };
-                if start < body.len() as u64 && end < body.len() as u64 && start <= end {
-                    let slice = &body[start as usize..=end as usize];
-                    let resp = Response::from_data(slice.to_vec())
-                        .with_status_code(206)
-                        .with_header(header("Content-Length", &slice.len().to_string()))
-                        .with_header(header(
-                            "Content-Range",
-                            &format!("bytes {}-{}/{}", start, end, body.len()),
-                        ))
-                        .with_header(header("Accept-Ranges", "bytes"));
-                    let _ = req.respond(resp);
-                    return;
-                }
-            }
+        if let Some((start, end)) = parse_range_hdr(&r, body.len() as u64) {
+            let slice = &body[start as usize..=end as usize];
+            let resp = Response::from_data(slice.to_vec())
+                .with_status_code(206)
+                .with_header(header("Content-Length", &slice.len().to_string()))
+                .with_header(header(
+                    "Content-Range",
+                    &format!("bytes {}-{}/{}", start, end, body.len()),
+                ))
+                .with_header(header("Accept-Ranges", "bytes"));
+            let _ = req.respond(resp);
+            return;
         }
     }
     let resp = Response::from_data(body.to_vec())

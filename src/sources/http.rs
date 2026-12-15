@@ -89,29 +89,32 @@ impl Precondition {
 pub const SNAPSHOT_CHANGED_MARKER: &str = "tzip: remote snapshot changed mid-run";
 
 impl HttpSource {
-    /// Open an HTTP(S) archive. Probes the server for `Content-Length` and
-    /// `Accept-Ranges: bytes`. Falls back to a `Range: bytes=0-0` probe if
-    /// the server doesn't answer HEAD well.
+    /// Open an HTTP(S) archive. Issues a single suffix-range GET
+    /// (`Range: bytes=-65536`) which collapses probe + EOCD scan +
+    /// CDR fetch into one request on archives ≤ 64 KiB (#206,
+    /// matching the S3 equivalent at #189-4.1). Falls back to
+    /// HEAD + Range:0-0 only when the server rejects suffix ranges
+    /// with 416 Range Not Satisfiable.
     pub fn open(url: &str) -> Result<Self> {
         let agent = super::shared_agent();
-        let (len, supports_ranges, fingerprint) = probe_length_and_ranges(&agent, url)?;
-        if !supports_ranges {
+        let probe = probe_with_suffix(&agent, url)?;
+        if !probe.supports_ranges {
             bail!(
                 "server at {} does not support Range requests \
-                 (no Accept-Ranges: bytes header and the probe returned the \
-                 whole body instead of a 206 Partial Content)",
+                 (probe returned the whole body as 200 instead of 206 \
+                 Partial Content)",
                 url
             );
         }
-        let precondition = fingerprint.as_deref().map(Precondition::from_fingerprint);
+        let precondition = probe.fingerprint.as_deref().map(Precondition::from_fingerprint);
         Ok(Self {
             url: url.to_string(),
             agent,
-            len,
+            len: probe.len,
             pos: 0,
-            cache_start: 0,
-            cache: Vec::new(),
-            fingerprint,
+            cache_start: probe.cache_start,
+            cache: probe.cache,
+            fingerprint: probe.fingerprint,
             precondition,
             prefetch_window: PREFETCH_MIN,
             read_cap: None,
@@ -371,36 +374,183 @@ impl crate::sources::ReadSeek for HttpSource {
 
 // ── helpers ───────────────────────────────────────────────────────────────
 
-fn probe_length_and_ranges(
-    agent: &ureq::Agent,
-    url: &str,
-) -> Result<(u64, bool, Option<String>)> {
-    // HEAD first.
-    match agent.head(url).call() {
-        Ok(resp) => {
-            let len = resp
-                .header("Content-Length")
-                .and_then(|s| s.parse::<u64>().ok());
-            let accepts = resp
-                .header("Accept-Ranges")
-                .map(|s| s.to_ascii_lowercase());
-            let supports_ranges = accepts.as_deref().map(|s| s.contains("bytes")).unwrap_or(false);
-            let fingerprint = pick_fingerprint(&resp);
-            if let Some(len) = len {
-                return Ok((len, supports_ranges, fingerprint));
-            }
+/// Result of the opening suffix-range probe. Bundles the archive
+/// size, range-support signal, change fingerprint, AND the actual
+/// tail bytes (so the first EOCD scan reads from this cache
+/// instead of kicking off a second GET).
+struct Probe {
+    len: u64,
+    supports_ranges: bool,
+    fingerprint: Option<String>,
+    cache_start: u64,
+    cache: Vec<u8>,
+}
+
+/// Suffix-range of the archive to pull on the opening probe.
+/// Sized so zipreader's first `find_eocd` read (which scans a
+/// 64 KiB tail window + 22 bytes of EOCD) lands entirely inside the
+/// cache the probe seeds — otherwise a second network fetch is
+/// needed for those trailing bytes and the probe's "one round-trip
+/// open" win disappears. 68 KiB covers 65558 bytes + comfortable
+/// headroom; on archives smaller than the suffix the whole file
+/// arrives in this single response.
+const PROBE_SUFFIX: u64 = 68 * 1024;
+
+/// #206: issue `Range: bytes=-65536` as the opener. On archives
+/// ≤ 64 KiB the whole body (including EOCD + CDR) arrives in this
+/// one response, collapsing the historical HEAD + Range:0-0 + EOCD
+/// scan into a single round-trip. Falls back to HEAD + Range:0-0
+/// only when the server returns 416 Range Not Satisfiable (some
+/// origins reject negative-offset ranges). Honours the same retry
+/// policy as later `fetch()` calls so a transient 429/503 on the
+/// opener doesn't fail the whole open.
+fn probe_with_suffix(agent: &ureq::Agent, url: &str) -> Result<Probe> {
+    let range_hdr = format!("bytes=-{}", PROBE_SUFFIX);
+    let retry = RetryPolicy::from_env();
+    let max_attempts = retry.max_attempts;
+    for attempt in 0u32..max_attempts {
+        let is_last = attempt + 1 >= max_attempts;
+        if attempt > 0 {
+            std::thread::sleep(retry.backoff(attempt - 1));
         }
-        Err(e) => {
-            // Some servers refuse HEAD. Fall through to Range probe.
-            if let ureq::Error::Status(405, _) | ureq::Error::Status(501, _) = e {
-                // fine, try range probe
-            } else {
-                return Err(anyhow!(e)).with_context(|| format!("HEAD {}", url));
+        match attempt_probe(agent, url, &range_hdr) {
+            Ok(p) => return Ok(p),
+            Err(ProbeAttemptError::Retry { status, retry_after }) => {
+                match classify_status(
+                    status,
+                    retry_after,
+                    &retry,
+                    attempt,
+                    is_last,
+                    &format!("suffix-range probe GET {}", url),
+                ) {
+                    RetryDecision::Retry(sleep) => {
+                        std::thread::sleep(sleep);
+                        continue;
+                    }
+                    RetryDecision::Terminal(msg) => bail!(msg),
+                }
             }
+            Err(ProbeAttemptError::Terminal(e)) => return Err(e),
         }
     }
+    bail!("suffix-range probe for {} exhausted retries", url)
+}
 
-    // Range probe: fetch first byte and read Content-Range: bytes 0-0/LEN.
+/// Inner-loop result for `probe_with_suffix`. `Retry` carries the
+/// status + Retry-After so `classify_status` can rule on it; any
+/// other failure comes back as `Terminal` and bubbles up directly.
+enum ProbeAttemptError {
+    Retry { status: u16, retry_after: Option<u64> },
+    Terminal(anyhow::Error),
+}
+
+fn attempt_probe(
+    agent: &ureq::Agent,
+    url: &str,
+    range_hdr: &str,
+) -> std::result::Result<Probe, ProbeAttemptError> {
+    let call = agent.get(url).set("Range", range_hdr).call();
+    match call {
+        Ok(resp) => {
+            let status = resp.status();
+            let fingerprint = pick_fingerprint(&resp);
+            if status == 206 {
+                parse_206_probe(resp, fingerprint, url)
+                    .map_err(ProbeAttemptError::Terminal)
+            } else if status == 200 {
+                // Server ignored Range and served the whole body.
+                // Treat as "no Range support" — the open() caller
+                // bails with a clear error, same as before #206.
+                Ok(Probe {
+                    len: 0,
+                    supports_ranges: false,
+                    fingerprint,
+                    cache_start: 0,
+                    cache: Vec::new(),
+                })
+            } else {
+                Err(ProbeAttemptError::Terminal(anyhow!(
+                    "unexpected status {} on suffix-range probe for {}",
+                    status, url,
+                )))
+            }
+        }
+        Err(ureq::Error::Status(416, _)) => {
+            // Server rejects negative-offset ranges (rare but
+            // allowed by RFC 7233). Fall back to the legacy
+            // HEAD + Range:0-0 probe so tzip still opens the
+            // archive — just at the old 3-request cost.
+            probe_legacy(agent, url).map_err(ProbeAttemptError::Terminal)
+        }
+        Err(ureq::Error::Status(status, resp)) => {
+            let retry_after = resp
+                .header("Retry-After")
+                .and_then(parse_retry_after_seconds);
+            Err(ProbeAttemptError::Retry { status, retry_after })
+        }
+        Err(e) => {
+            // Transport-level error (DNS, connection reset). Treat
+            // as retryable via a synthetic 503 — the retry policy's
+            // classifier maps that to a backoff.
+            let _ = e;
+            Err(ProbeAttemptError::Retry { status: 503, retry_after: None })
+        }
+    }
+}
+
+fn parse_206_probe(
+    resp: ureq::Response,
+    fingerprint: Option<String>,
+    url: &str,
+) -> Result<Probe> {
+    let cr = resp
+        .header("Content-Range")
+        .ok_or_else(|| anyhow!("206 without Content-Range from {}", url))?
+        .to_string();
+    let rest = cr
+        .strip_prefix("bytes ")
+        .ok_or_else(|| anyhow!("Content-Range missing 'bytes ' prefix: {:?}", cr))?;
+    let (range_part, total_str) = rest
+        .split_once('/')
+        .ok_or_else(|| anyhow!("Content-Range missing '/': {:?}", cr))?;
+    let (start_str, _) = range_part
+        .split_once('-')
+        .ok_or_else(|| anyhow!("Content-Range range malformed: {:?}", cr))?;
+    let total: u64 = total_str
+        .parse()
+        .with_context(|| format!("parse Content-Range total {:?}", cr))?;
+    let cache_start: u64 = start_str
+        .parse()
+        .with_context(|| format!("parse Content-Range start {:?}", cr))?;
+    let mut cache: Vec<u8> = Vec::new();
+    resp.into_reader().read_to_end(&mut cache)?;
+    Ok(Probe {
+        len: total,
+        supports_ranges: true,
+        fingerprint,
+        cache_start,
+        cache,
+    })
+}
+
+/// Fallback probe for servers that reject negative-offset ranges
+/// with 416. HEAD for size, then `Range: bytes=0-0` to confirm
+/// range support. Only invoked when the suffix probe explicitly
+/// returned 416.
+fn probe_legacy(agent: &ureq::Agent, url: &str) -> Result<Probe> {
+    // HEAD for size + fingerprint.
+    let head = agent
+        .head(url)
+        .call()
+        .map_err(|e| anyhow!(e))
+        .with_context(|| format!("HEAD {}", url))?;
+    let total = head
+        .header("Content-Length")
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(|| anyhow!("HEAD {} missing Content-Length", url))?;
+    let fingerprint = pick_fingerprint(&head);
+    // Range:0-0 to confirm 206.
     let resp = agent
         .get(url)
         .set("Range", "bytes=0-0")
@@ -409,25 +559,24 @@ fn probe_length_and_ranges(
         .with_context(|| format!("Range probe GET {}", url))?;
     let status = resp.status();
     if status == 200 {
-        // Server ignored our Range header and returned the whole body.
-        // That's a "no Range support" signal.
-        return Ok((0, false, None));
+        return Ok(Probe {
+            len: 0,
+            supports_ranges: false,
+            fingerprint: None,
+            cache_start: 0,
+            cache: Vec::new(),
+        });
     }
     if status != 206 {
         bail!("unexpected status {} on Range probe for {}", status, url);
     }
-    let fingerprint = pick_fingerprint(&resp);
-    let content_range = resp
-        .header("Content-Range")
-        .ok_or_else(|| anyhow!("206 without Content-Range from {}", url))?
-        .to_string();
-    // Format: "bytes 0-0/12345" (or "bytes 0-0/*")
-    let total = content_range
-        .split('/')
-        .nth(1)
-        .and_then(|t| t.parse::<u64>().ok())
-        .ok_or_else(|| anyhow!("could not parse Content-Range {:?}", content_range))?;
-    Ok((total, true, fingerprint))
+    Ok(Probe {
+        len: total,
+        supports_ranges: true,
+        fingerprint,
+        cache_start: 0,
+        cache: Vec::new(),
+    })
 }
 
 /// Pick the strongest "did the archive change" fingerprint the

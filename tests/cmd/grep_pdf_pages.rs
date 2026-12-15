@@ -155,3 +155,73 @@ fn grep_pdf_without_sidecar_falls_back_to_line_scan() {
         "unexpected `page` tag without sidecar; got {stdout:?}",
     );
 }
+
+/// Sidecar-driven page pruning (#182 follow-up): when the query is
+/// a plain literal, grep skips pages the sidecar says don't contain
+/// it — even for a PDF that DOES contain the literal on some
+/// pages. Correctness check: the remaining hits are still accurate.
+#[test]
+fn grep_pdf_prunes_pages_absent_from_sidecar() {
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    fs::create_dir_all(&corpus).unwrap();
+    // 2 pages: only page 1 mentions `salamander`, only page 2 the
+    // other noun. The sidecar lets grep prune page 2 for a
+    // salamander query (and vice versa for turpentine).
+    fs::write(
+        corpus.join("paper.pdf"),
+        build_pdf("salamander alpha", "turpentine beta"),
+    )
+    .unwrap();
+    run(
+        tmp.path(),
+        &[
+            "create", "a.zip", "corpus", "-m", "store",
+            "--pdf-fulltext", "-q",
+        ],
+    );
+
+    // Hit should only mention `page 1` for salamander.
+    let out = run(tmp.path(), &["grep", "salamander", "a.zip"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains(":page 1:"),
+        "expected page 1 hit; got {stdout:?}");
+    assert!(!stdout.contains(":page 2:"),
+        "pruning should drop page 2; got {stdout:?}");
+
+    // And mirror: only `page 2` for turpentine.
+    let out = run(tmp.path(), &["grep", "turpentine", "a.zip"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains(":page 2:"),
+        "expected page 2 hit; got {stdout:?}");
+    assert!(!stdout.contains(":page 1:"),
+        "pruning should drop page 1; got {stdout:?}");
+}
+
+/// When the literal doesn't appear in the sidecar at ALL, grep must
+/// not scan ANY page — the body fetch + lopdf extraction is skipped
+/// entirely. We assert the exit is clean and stdout empty.
+#[test]
+fn grep_pdf_skips_entry_when_literal_absent_from_sidecar() {
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    fs::create_dir_all(&corpus).unwrap();
+    fs::write(
+        corpus.join("paper.pdf"),
+        build_pdf("salamander alpha", "turpentine beta"),
+    )
+    .unwrap();
+    run(
+        tmp.path(),
+        &[
+            "create", "a.zip", "corpus", "-m", "store",
+            "--pdf-fulltext", "-q",
+        ],
+    );
+    let out = run(tmp.path(), &["grep", "notpresenthere", "a.zip"]);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).trim().is_empty(),
+        "sidecar-absent literal should produce no hits; got {:?}",
+        String::from_utf8_lossy(&out.stdout),
+    );
+}

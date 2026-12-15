@@ -234,13 +234,13 @@ fn process_archive(
             dropped_by_index,
         );
     }
-    let mut filtered: Vec<ReadEntry> = Vec::with_capacity(candidates.len());
+    let mut filtered: Vec<(u32, ReadEntry)> = Vec::with_capacity(candidates.len());
     for idx in candidates {
         let name = driver.entry(idx).name.clone();
         driver
             .lfh_total_size_of(idx)
             .with_context(|| format!("probe LFH for {} in {}", name, url))?;
-        filtered.push(driver.entry(idx).clone());
+        filtered.push((idx as u32, driver.entry(idx).clone()));
     }
     // Sort by `lfh_offset` ascending so each worker's pulls
     // from the channel land as a mostly-forward sweep through
@@ -250,17 +250,64 @@ fn process_archive(
     // with 100 hits packed near each other, this collapses
     // 100 Range GETs to ≈ 1 — the win the user flagged about
     // "every byte that needs to be transferred costs a lot."
-    filtered.sort_by_key(|re| re.lfh_offset);
+    filtered.sort_by_key(|(_, re)| re.lfh_offset);
     // Build the worker-side source hint from the Archive we already
     // opened. Workers then skip the EOCD scan (local) or length-probe
     // HEAD / signed Range-0-0 round-trip (http/s3) they'd otherwise
     // each perform — same hoist we already do in `tzip x`.
     let worker_hint = crate::reader::hint_from_archive(url, &driver);
-    // #182 phase 2 follow-up: does the archive carry a
-    // `.tzip/pdf-pages.v1` sidecar? If so, PDF entries get the page-
-    // aware scanner — body buffered, text extracted via lopdf per
-    // page, matches tagged with their page number. Costs one CDR
-    // scan per archive; everyone else sees the ordinary line scanner.
+    // #182 phase 2 follow-up: load the `.tzip/pdf-pages.v1` sidecar
+    // bodies for page-level pruning. When the pattern is a plain
+    // literal we compute a per-entry candidate-page set upfront;
+    // workers then skip pages whose tokens can't possibly match the
+    // literal. For non-literal regex patterns the bool-flag path is
+    // still enough — we extract every page's text.
+    #[cfg(feature = "pdf-metadata")]
+    let pdf_page_candidates: Option<
+        Arc<std::collections::HashMap<u32, std::collections::HashSet<u32>>>,
+    > = {
+        let bodies = driver.pdf_pages_segment_bodies();
+        if bodies.is_empty() {
+            None
+        } else if is_plain_literal(&opts.pattern) {
+            let mut union: std::collections::HashMap<u32, std::collections::HashSet<u32>> =
+                std::collections::HashMap::new();
+            let mut any_bail = false;
+            for body in &bodies {
+                let Ok(idx) = crate::pdf_pages::PdfPageIndex::parse(body) else {
+                    continue;
+                };
+                match idx.candidates(&opts.pattern) {
+                    Some(set) => {
+                        for pp in set {
+                            union
+                                .entry(pp.entry_idx)
+                                .or_default()
+                                .insert(pp.page);
+                        }
+                    }
+                    None => {
+                        // Safe-fall-through semantics: a segment
+                        // returning None means it can't rule the
+                        // literal out, so we must scan every page
+                        // of entries it covers.
+                        any_bail = true;
+                    }
+                }
+            }
+            if any_bail {
+                None
+            } else {
+                Some(Arc::new(union))
+            }
+        } else {
+            None
+        }
+    };
+    #[cfg(not(feature = "pdf-metadata"))]
+    let pdf_page_candidates: Option<
+        Arc<std::collections::HashMap<u32, std::collections::HashSet<u32>>>,
+    > = None;
     #[cfg(feature = "pdf-metadata")]
     let archive_has_pdf_pages: bool = driver
         .iter_entries()
@@ -289,9 +336,9 @@ fn process_archive(
     // Backpressure isn't needed here because the Vec is the
     // backpressure: every ReadEntry is already materialised and
     // moving it into the channel is a pointer copy, not an alloc.
-    let (tx, rx) = crossbeam_channel::unbounded::<ReadEntry>();
-    for re in filtered {
-        if tx.send(re).is_err() {
+    let (tx, rx) = crossbeam_channel::unbounded::<(u32, ReadEntry)>();
+    for entry in filtered {
+        if tx.send(entry).is_err() {
             break;
         }
     }
@@ -308,10 +355,11 @@ fn process_archive(
             let url = url.to_string();
             let report = report.clone();
             let worker_hint = worker_hint.clone();
+            let pdf_page_candidates = pdf_page_candidates.clone();
             let handle = scope.spawn(move || -> Result<()> {
                 let mut source = crate::reader::open_source_for_with_hint(&url, worker_hint)
                     .with_context(|| format!("open inner source for {}", url))?;
-                while let Ok(re) = rx.recv() {
+                while let Ok((cdr_idx, re)) = rx.recv() {
                     // Per-entry errors (transient DNS, a
                     // single corrupt entry, a bad password on
                     // one entry out of thousands, …) should
@@ -329,11 +377,13 @@ fn process_archive(
                         &url,
                         &mut *source,
                         &re,
+                        cdr_idx,
                         &regex,
                         &opts,
                         cp_writer.as_ref(),
                         &out,
                         archive_has_pdf_pages,
+                        pdf_page_candidates.as_deref(),
                     ) {
                         eprintln!("tzip grep: {} — {:#}", re.name, e);
                         report.record_skip(format!("{}:{}", url, re.name), format!("{:#}", e));
@@ -360,11 +410,15 @@ fn scan_entry(
     url: &str,
     source: &mut dyn crate::sources::ReadSeek,
     re: &ReadEntry,
+    cdr_idx: u32,
     regex: &Regex,
     opts: &GrepOptions,
     cp_writer: Option<&Arc<Mutex<File>>>,
     out: &Arc<Mutex<Box<dyn Write + Send>>>,
     archive_has_pdf_pages: bool,
+    pdf_page_candidates: Option<
+        &std::collections::HashMap<u32, std::collections::HashSet<u32>>,
+    >,
 ) -> Result<()> {
     // #182 phase 2 follow-up: PDF-aware branch. When the archive has
     // a `.tzip/pdf-pages.v1` sidecar AND this entry is a `.pdf` AND
@@ -377,8 +431,34 @@ fn scan_entry(
         && opts.exec.is_none()
         && re.name.to_ascii_lowercase().ends_with(".pdf")
     {
-        let match_count = scan_pdf_entry(url, source, re, regex, opts, out)
-            .with_context(|| format!("pdf-scan body of {} in {}", re.name, url))?;
+        // Page-level prune (#182 follow-up): if we built a candidate
+        // page map, see what this entry's set says.
+        //   - entry absent from the map: the literal doesn't appear
+        //     in ANY page of this entry per the sidecar — skip the
+        //     body fetch + lopdf parse entirely.
+        //   - entry present: scan only the named pages.
+        //   - no map at all: scan every page (current behaviour).
+        let pages_filter: Option<&std::collections::HashSet<u32>> =
+            pdf_page_candidates.and_then(|m| m.get(&cdr_idx));
+        if pdf_page_candidates.is_some() && pages_filter.is_none() {
+            if let Some(w) = cp_writer {
+                let rec = CheckpointEntry {
+                    archive: url.to_string(),
+                    entry: re.name.clone(),
+                    matches: 0,
+                    ts: unix_now(),
+                };
+                let line = serde_json::to_string(&rec)
+                    .context("serialize checkpoint entry")?;
+                let mut f = w.lock().unwrap();
+                writeln!(f, "{}", line).context("write checkpoint entry")?;
+                f.sync_data().ok();
+            }
+            return Ok(());
+        }
+        let match_count =
+            scan_pdf_entry(url, source, re, regex, opts, out, pages_filter)
+                .with_context(|| format!("pdf-scan body of {} in {}", re.name, url))?;
         if let Some(w) = cp_writer {
             let rec = CheckpointEntry {
                 archive: url.to_string(),
@@ -394,6 +474,8 @@ fn scan_entry(
         return Ok(());
     }
     let _ = archive_has_pdf_pages; // non-feature builds: unused.
+    let _ = cdr_idx;
+    let _ = pdf_page_candidates;
 
     // For --exec we tee decompress output straight to a tempfile as it
     // comes out, so a 10 GB entry costs ~1 line of RAM in the scanner
@@ -689,6 +771,12 @@ fn emit_pdf_match(
 /// #182 phase 2 follow-up: buffer the PDF body, extract text per
 /// page via lopdf, run the regex over each page's lines, and emit
 /// page-tagged matches. Returns the match count for checkpoint.
+///
+/// `pages_filter`: when `Some`, only pages whose number is in the
+/// set get extracted + scanned (sidecar-driven page pruning). Pages
+/// outside the set definitely don't contain the literal per the
+/// sidecar, so skipping them is correctness-safe. `None` scans
+/// every page.
 #[cfg(feature = "pdf-metadata")]
 fn scan_pdf_entry(
     url: &str,
@@ -697,6 +785,7 @@ fn scan_pdf_entry(
     regex: &Regex,
     opts: &GrepOptions,
     out: &Arc<Mutex<Box<dyn Write + Send>>>,
+    pages_filter: Option<&std::collections::HashSet<u32>>,
 ) -> Result<u64> {
     let mut body: Vec<u8> = Vec::new();
     stream_entry_source_to(source, re, opts.password.as_deref(), &mut body)
@@ -710,6 +799,11 @@ fn scan_pdf_entry(
     let stop_after_first = opts.files_only;
     let mut match_count: u64 = 0;
     for (page_num, text) in pages {
+        if let Some(filter) = pages_filter {
+            if !filter.contains(&page_num) {
+                continue;
+            }
+        }
         let mut line_no: u64 = 0;
         for line in text.split('\n') {
             line_no += 1;

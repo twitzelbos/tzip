@@ -186,3 +186,69 @@ fn pdf_search_without_sidecar_is_graceful() {
         "stderr should mention the missing sidecar; got {err:?}",
     );
 }
+
+// ── #182 follow-up: update-mode pdf-fulltext ─────────────────────────────
+
+/// `tzip u --pdf-fulltext`: appending a PDF to an archive that
+/// already carries a `.tzip/pdf-pages.v1` sidecar produces a new
+/// `.tzip/pdf-pages.v1.segN` that covers the newly-added PDF. The
+/// base sidecar stays intact; `tzip pdf-search` now returns hits
+/// for terms on BOTH the original AND the newly-added PDF.
+#[test]
+fn update_pdf_fulltext_appends_segment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    fs::create_dir_all(&corpus).unwrap();
+    fs::write(
+        corpus.join("alpha.pdf"),
+        build_pdf("salamander diaspora", "turpentine quartile"),
+    )
+    .unwrap();
+    // Initial archive carries the base `.tzip/pdf-pages.v1` sidecar.
+    run(
+        tmp.path(),
+        &[
+            "create", "a.zip", "corpus", "-m", "store",
+            "--pdf-fulltext", "-q",
+        ],
+    );
+
+    // Append a second PDF with per-page indexing on.
+    fs::write(
+        tmp.path().join("beta.pdf"),
+        build_pdf("molybdenum rotisserie", "escalator bifurcate"),
+    )
+    .unwrap();
+    // Append mode (no --atomic): parent sidecar stays untouched,
+    // new entry gets its own `.tzip/pdf-pages.v1.seg1`.
+    run(
+        tmp.path(),
+        &[
+            "u", "a.zip", "beta.pdf",
+            "-m", "store",
+            "--pdf-fulltext", "-q",
+        ],
+    );
+
+    // The appended PDF is searchable via the sidecar.
+    let out = run(
+        tmp.path(),
+        &["pdf-search", "molybdenum", "a.zip"],
+    );
+    let hits = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        hits.contains("beta.pdf\tpage 1"),
+        "expected beta.pdf page 1 hit after update; got stdout={hits:?}",
+    );
+
+    // Original PDF still searchable from the base sidecar.
+    let out = run(
+        tmp.path(),
+        &["pdf-search", "turpentine", "a.zip"],
+    );
+    let hits = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        hits.contains("corpus/alpha.pdf\tpage 2"),
+        "expected alpha.pdf page 2 hit via base sidecar; got stdout={hits:?}",
+    );
+}

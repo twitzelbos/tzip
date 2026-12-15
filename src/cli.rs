@@ -387,6 +387,11 @@ pub struct UpdateArgs {
     /// `tzip create --content-addressed`.
     #[arg(long)]
     pub content_addressed: bool,
+    /// Per-page PDF full-text index for newly-added entries;
+    /// emits `.tzip/pdf-pages.v1.segN`. See `tzip create
+    /// --pdf-fulltext` (#182).
+    #[arg(long)]
+    pub pdf_fulltext: bool,
 }
 
 // ── Reader (ls / cat / x) ──────────────────────────────────────────────────
@@ -593,11 +598,8 @@ pub struct TailArgs {
     #[arg(short = 'n', long, default_value_t = 10)]
     pub n: usize,
 
-    /// Which "last" the `-n N` applies to. `added` uses CDR
-    /// position (approximates archive-write order; see
-    /// `src/cmd/tail.rs` for the caveat on rebuilt archives);
-    /// `mtime` uses the DOS mtime stored on each entry (the
-    /// source file's mtime at archive time).
+    /// `-n` ordering key: `added` = CDR position (archive-write
+    /// order), `mtime` = DOS mtime stored on each entry.
     #[arg(long, value_enum, default_value_t = TailByArg::Added)]
     pub by: TailByArg,
 
@@ -1238,8 +1240,7 @@ impl UpdateArgs {
             pdf_recompress: self.pdf_recompress,
             pdf_metadata: self.pdf_metadata,
             content_addressed: self.content_addressed,
-            // #182 update-mode pdf-pages is a follow-up; create-only for now.
-            pdf_fulltext: false,
+            pdf_fulltext: self.pdf_fulltext,
         })
     }
 }

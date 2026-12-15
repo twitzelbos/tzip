@@ -159,10 +159,18 @@ fn serve_file(file_path: PathBuf, support_ranges: bool) -> ServerGuard {
     }
 }
 
-/// Parse `bytes=start-end` and return the inclusive byte count the
-/// server would serve back on a 206. `None` on malformed ranges.
+/// Parse `bytes=start-end` or `bytes=-N` (suffix) and return the
+/// inclusive byte count the server would serve back on a 206.
+/// `None` on malformed ranges.
 fn range_served_bytes(raw: &str, total: u64) -> Option<u64> {
     let rest = raw.strip_prefix("bytes=")?;
+    if let Some(n_str) = rest.strip_prefix('-') {
+        let n: u64 = n_str.parse().ok()?;
+        if total == 0 {
+            return None;
+        }
+        return Some(n.min(total));
+    }
     let (s, e) = rest.split_once('-')?;
     let start: u64 = s.parse().ok()?;
     let end: u64 = if e.is_empty() {
@@ -241,8 +249,19 @@ fn header(name: &str, value: &str) -> tiny_http::Header {
 }
 
 fn parse_bytes_range(raw: &str, total: u64) -> Option<(u64, u64)> {
-    // "bytes=start-end", one range only (tzip only ever sends one).
+    // "bytes=start-end" or suffix "bytes=-N" (last N bytes); tzip's
+    // #206 open uses the suffix form, S3-mirroring.
     let rest = raw.strip_prefix("bytes=")?;
+    if let Some(n_str) = rest.strip_prefix('-') {
+        let n: u64 = n_str.parse().ok()?;
+        if total == 0 {
+            return None;
+        }
+        let want = n.min(total);
+        let start = total - want;
+        let end = total - 1;
+        return Some((start, end));
+    }
     let (s, e) = rest.split_once('-')?;
     let start: u64 = s.parse().ok()?;
     let end: u64 = if e.is_empty() {
@@ -621,5 +640,46 @@ fn http_cat_small_entry_does_not_inflate_to_prefetch_floor() {
         "http cat of a 900-byte stored entry transferred {served} bytes; \
          the bounded-prefetch hint should keep the LFH probe + body fetch \
          close to their actual sizes, not inflate to the 256 KiB floor",
+    );
+}
+
+// ── #206: suffix-range probe collapses sub-64 KiB opens ───────────────────
+
+/// Pre-#206: `tzip ls` on a sub-64 KiB HTTP archive issued HEAD +
+/// Range:0-0 + a tail GET = multiple round-trips. Post-fix: one
+/// `Range: bytes=-65536` fetches the whole archive in a single GET
+/// so `ls` completes with a single Range round-trip.
+#[test]
+fn http_ls_small_archive_uses_one_range_get() {
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    fs::create_dir_all(&corpus).unwrap();
+    // Keep the archive tiny (≪ 64 KiB) so the single suffix fetch
+    // definitely covers everything the lister needs.
+    fs::write(corpus.join("a.txt"), b"alpha\n").unwrap();
+    fs::write(corpus.join("b.txt"), b"beta\n").unwrap();
+    fs::write(corpus.join("c.txt"), b"gamma\n").unwrap();
+    run_tzip(tmp.path(), &["create", "out.zip", "corpus", "-q"]);
+    let archive_size = fs::metadata(tmp.path().join("out.zip")).unwrap().len();
+    assert!(
+        archive_size < 64 * 1024,
+        "fixture archive must fit under the suffix window; got {archive_size}",
+    );
+
+    let server = serve_file(tmp.path().join("out.zip"), true);
+    let url = server.url("/out.zip");
+    let (ok, stdout, stderr) = tzip_run(tmp.path(), &["ls", &url]);
+    assert!(ok, "http ls failed: {stderr}");
+    let stdout = String::from_utf8_lossy(&stdout);
+    assert!(
+        stdout.contains("corpus/a.txt"),
+        "ls output should include corpus entries; got {stdout}"
+    );
+
+    let gets = server.range_get_count();
+    assert_eq!(
+        gets, 1,
+        "expected exactly 1 Range GET for a sub-64 KiB archive after the \
+         suffix-range probe landed; got {gets}",
     );
 }

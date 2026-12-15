@@ -145,6 +145,49 @@ pub enum ManifestFinding {
         claimed: String,
         actual: String,
     },
+    /// #198: segment is structurally fine but doesn't cover the
+    /// current archive. `effective` is the computed state (`Stale`
+    /// or `Partial`); `reason` is a human-readable phrase a reader
+    /// can log verbatim. Informational — does not fail verify.
+    Stale {
+        name: String,
+        effective: Validity,
+        reason: String,
+    },
+}
+
+/// #198: coverage state of a per-segment index at manifest-emit
+/// time. The stored value reflects what the writer knew; readers
+/// should additionally consult `Manifest::compute_effective_validity`
+/// to catch segments that became stale AFTER emit (the append-mode
+/// case where the parent manifest isn't re-written).
+///
+/// - `Fresh`: segment covers every indexable entry present at emit
+///   time. The default; most records in a freshly-created archive.
+/// - `Stale { reason }`: structurally valid but known not to cover
+///   the current archive state (e.g., writer-side bulk mutation
+///   left the segment behind).
+/// - `Partial`: segment covers some but not all entries in a range
+///   the writer wanted to index. Rarely emitted today; reserved
+///   for future indexing modes that stop early on error.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Validity {
+    #[default]
+    Fresh,
+    Stale {
+        reason: String,
+    },
+    Partial {
+        covered_entries: u32,
+        missing_entries: u32,
+    },
+}
+
+impl Validity {
+    pub fn is_fresh(&self) -> bool {
+        matches!(self, Validity::Fresh)
+    }
 }
 
 /// Per-segment record carried in the v2 manifest. One entry per
@@ -152,11 +195,7 @@ pub enum ManifestFinding {
 /// a reader can (a) do a single Range-GET for this segment's body
 /// without first fetching the CDR, (b) detect when a segment claim
 /// contradicts the archive, (c) distinguish fresh vs stale segments
-/// via the `generation` counter.
-///
-/// Phase-1 fields: name, kind, cdr_index, lfh_offset, comp_size,
-/// uncomp_size, generation. Later phases will add content hashes
-/// and validity flags (see #188 comment history).
+/// via the `generation` counter and the `validity` flag.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SegmentRecord {
     /// Full entry name as it appears in the CDR, e.g.
@@ -186,6 +225,15 @@ pub struct SegmentRecord {
     /// as the empty string; the hash check is skipped for those).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub body_sha256: String,
+    /// #198: writer-stamped validity flag. `Fresh` at `tzip create`
+    /// and at any full-rebuild `tzip u`. Append-mode `tzip u`
+    /// doesn't re-emit the manifest, so parent segments keep their
+    /// stamped value — readers should combine this with
+    /// `Manifest::compute_effective_validity` to catch runtime
+    /// staleness. Omitted (defaulted to `Fresh`) in archives built
+    /// before #198.
+    #[serde(default, skip_serializing_if = "Validity::is_fresh")]
+    pub validity: Validity,
 }
 
 /// Private struct fields keep deslop-please's `field-leak` lint
@@ -408,6 +456,59 @@ impl Manifest {
             .filter(|s| !matches!(s.kind, SegmentKind::Manifest))
             .count()
     }
+
+    /// #198: compute effective runtime validity for every non-
+    /// manifest segment, combining the stored `validity` flag with
+    /// what the current CDR reveals.
+    ///
+    /// Promotion rules (stored → effective):
+    /// - `Fresh` + no user entries past the segment's cdr_index →
+    ///   stays `Fresh`.
+    /// - `Fresh` + user entries past the segment's cdr_index →
+    ///   promoted to `Stale { reason: "N newer entries not indexed" }`.
+    ///   This is the append-mode case where the parent manifest
+    ///   wasn't re-written.
+    /// - `Stale` / `Partial` → passed through as-is.
+    ///
+    /// `user_entry_cdr_indices` is every CDR position of a non-
+    /// sentinel entry (user payload) in the live archive. Readers
+    /// get it by walking `arch.iter_entries()` and filtering out
+    /// `.tzip/*` names.
+    pub fn compute_effective_validity(
+        &self,
+        user_entry_cdr_indices: &[u32],
+    ) -> Vec<(String, Validity)> {
+        let max_user: Option<u32> = user_entry_cdr_indices.iter().copied().max();
+        let mut out = Vec::new();
+        for s in &self.segments {
+            if matches!(s.kind, SegmentKind::Manifest) {
+                continue;
+            }
+            // The sentinel sits at `s.cdr_index`. Entries at CDR
+            // positions AFTER `s.cdr_index` landed later — on a
+            // fresh archive, those are other sentinels (names,
+            // manifest). On an archive that had `tzip u` run in
+            // append mode, those are the newly-added user entries,
+            // and the segment is stale for them.
+            let later_user_entries: u32 = user_entry_cdr_indices
+                .iter()
+                .filter(|&&idx| idx > s.cdr_index)
+                .count() as u32;
+            let effective = match &s.validity {
+                Validity::Fresh if later_user_entries > 0 => Validity::Stale {
+                    reason: format!(
+                        "{} user entries past CDR position {} not indexed \
+                         (append-mode update without manifest refresh)",
+                        later_user_entries, s.cdr_index,
+                    ),
+                },
+                other => other.clone(),
+            };
+            let _ = max_user; // retained in signature for future ratio-based Partial detection
+            out.push((s.name.clone(), effective));
+        }
+        out
+    }
 }
 
 /// Walk a slice of `EntryLocation` (one per entry recorded on a
@@ -445,6 +546,12 @@ pub fn harvest_segment_records(
             uncomp_size: loc.uncomp_size,
             generation,
             body_sha256,
+            // #198: writer-side harvest is always fresh — the record
+            // reflects the just-written state. Append-mode promotes
+            // parent manifest records to stale via a separate code
+            // path (none today; see `Manifest::compute_effective_validity`
+            // for the reader-side fallback).
+            validity: Validity::Fresh,
         });
     }
     out
@@ -730,6 +837,7 @@ terms = 2
                 uncomp_size: 2048,
                 generation: 3,
                 body_sha256: "a".repeat(64),
+                validity: Validity::Fresh,
             },
             SegmentRecord {
                 name: ".tzip/facets.v1/status_code".into(),
@@ -740,6 +848,7 @@ terms = 2
                 uncomp_size: 300,
                 generation: 3,
                 body_sha256: "b".repeat(64),
+                validity: Validity::Fresh,
             },
             SegmentRecord {
                 name: ".tzip/names.v1".into(),
@@ -750,6 +859,7 @@ terms = 2
                 uncomp_size: 400,
                 generation: 3,
                 body_sha256: String::new(), // pre-#197 empty case
+                validity: Validity::Fresh,
             },
         ]
     }
@@ -818,6 +928,7 @@ terms = 2
             uncomp_size: 3,
             generation: 0,
             body_sha256: String::new(),
+            validity: Validity::Fresh,
         }];
         let bytes = m.encode_v2().unwrap();
         let back = Manifest::decode_v2(&bytes).unwrap();
@@ -854,6 +965,7 @@ terms = 2
             uncomp_size: 3,
             generation: 0,
             body_sha256: String::new(),
+            validity: Validity::Fresh,
         }];
         let s = String::from_utf8(m.encode_v2().unwrap()).unwrap();
         assert!(!s.contains("body_sha256"),
@@ -874,6 +986,7 @@ terms = 2
             uncomp_size: 50,
             generation: 0,
             body_sha256: "a".repeat(64),
+                validity: Validity::Fresh,
         }];
         let actuals = vec![ManifestActualSegment {
             name: ".tzip/terms.v1".into(),
@@ -910,6 +1023,7 @@ terms = 2
             uncomp_size: 50,
             generation: 0,
             body_sha256: "a".repeat(64),
+                validity: Validity::Fresh,
         }];
         let actuals = vec![ManifestActualSegment {
             name: ".tzip/terms.v1".into(),
@@ -922,5 +1036,96 @@ terms = 2
         let findings = m.verify_against(&actuals);
         assert!(findings.is_empty(),
             "--fast should skip hash check, got findings: {findings:?}");
+    }
+
+    // ── #198 validity flag ─────────────────────────────────────────────
+
+    #[test]
+    fn validity_default_is_fresh_and_omitted_from_wire() {
+        let mut m = Manifest::new();
+        m.segments = vec![SegmentRecord {
+            name: ".tzip/names.v1".into(),
+            kind: SegmentKind::Names,
+            cdr_index: 0,
+            lfh_offset: 0,
+            comp_size: 10,
+            uncomp_size: 10,
+            generation: 0,
+            body_sha256: String::new(),
+            validity: Validity::Fresh,
+        }];
+        let s = String::from_utf8(m.encode_v2().unwrap()).unwrap();
+        assert!(!s.contains("\"validity\""),
+            "Fresh default should not land on wire: {s}");
+    }
+
+    #[test]
+    fn validity_stale_round_trips_through_v2() {
+        let mut m = Manifest::new();
+        m.segments = vec![SegmentRecord {
+            name: ".tzip/terms.v1".into(),
+            kind: SegmentKind::Terms,
+            cdr_index: 5,
+            lfh_offset: 0,
+            comp_size: 10,
+            uncomp_size: 10,
+            generation: 0,
+            body_sha256: String::new(),
+            validity: Validity::Stale { reason: "bulk re-index".into() },
+        }];
+        let bytes = m.encode_v2().unwrap();
+        let round = Manifest::decode_v2(&bytes).unwrap();
+        assert_eq!(round.segments[0].validity,
+            Validity::Stale { reason: "bulk re-index".into() });
+    }
+
+    #[test]
+    fn compute_effective_validity_flags_append_mode_staleness() {
+        // Segment at cdr_index=10 with stored Fresh; archive still
+        // has users at CDR positions 20 + 21 → segment is stale
+        // for those entries.
+        let mut m = Manifest::new();
+        m.segments = vec![SegmentRecord {
+            name: ".tzip/terms.v1".into(),
+            kind: SegmentKind::Terms,
+            cdr_index: 10,
+            lfh_offset: 0,
+            comp_size: 10,
+            uncomp_size: 10,
+            generation: 1,
+            body_sha256: String::new(),
+            validity: Validity::Fresh,
+        }];
+        let users = vec![0, 5, 10, 20, 21];
+        let effective = m.compute_effective_validity(&users);
+        assert_eq!(effective.len(), 1);
+        assert_eq!(effective[0].0, ".tzip/terms.v1");
+        match &effective[0].1 {
+            Validity::Stale { reason } => {
+                assert!(reason.contains("2 user entries"),
+                    "reason should name the count; got {reason}");
+            }
+            other => panic!("expected Stale, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compute_effective_validity_leaves_fresh_when_no_later_entries() {
+        let mut m = Manifest::new();
+        m.segments = vec![SegmentRecord {
+            name: ".tzip/terms.v1".into(),
+            kind: SegmentKind::Terms,
+            cdr_index: 100,
+            lfh_offset: 0,
+            comp_size: 10,
+            uncomp_size: 10,
+            generation: 0,
+            body_sha256: String::new(),
+            validity: Validity::Fresh,
+        }];
+        let users = vec![0, 50, 99]; // all before the segment
+        let effective = m.compute_effective_validity(&users);
+        assert_eq!(effective.len(), 1);
+        assert_eq!(effective[0].1, Validity::Fresh);
     }
 }

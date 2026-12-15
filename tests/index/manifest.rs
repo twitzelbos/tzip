@@ -604,3 +604,63 @@ fn verify_detects_stale_manifest_after_append() {
         "expected EXTRA finding for the new append segment: {stdout}"
     );
 }
+
+/// #198: when `tzip u` appends new user entries WITHOUT re-indexing
+/// (no `--index-terms` on the update), the parent manifest's term
+/// index covers the original entries but not the new ones. `tzip
+/// verify` should report a STALE finding for the sidecar, exit 0,
+/// and name how many entries aren't covered.
+#[test]
+fn verify_reports_stale_sidecar_after_append_without_reindex() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_json_corpus(&tmp.path().join("corpus"));
+    run_tzip(
+        tmp.path(),
+        &[
+            "create", "out.zip", "corpus", "-m", "deflate",
+            "--index-terms", "*.json", "-q",
+        ],
+    );
+    fs::write(tmp.path().join("extra.json"), b"{\"n\":42}\n").unwrap();
+    // No --index-terms on the update: nothing new to extract or emit.
+    run_tzip(tmp.path(), &["u", "out.zip", "extra.json", "-q"]);
+    let out = tzip_raw(tmp.path(), &["verify", "out.zip"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("STALE sentinel .tzip/terms.v1"),
+        "expected STALE finding for parent terms sidecar: stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("not indexed"),
+        "STALE line should name the uncovered entries: stdout={stdout}"
+    );
+    // STALE is informational: verify still exits 0 when it's the
+    // only finding class.
+    assert!(
+        out.status.success(),
+        "STALE alone must not fail verify: stdout={stdout} stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// `tzip create` doesn't emit a STALE finding — every sidecar
+/// covers exactly the user entries present at create time.
+#[test]
+fn verify_reports_no_stale_findings_on_fresh_create() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_json_corpus(&tmp.path().join("corpus"));
+    run_tzip(
+        tmp.path(),
+        &[
+            "create", "out.zip", "corpus", "-m", "deflate",
+            "--index-terms", "*.json", "-q",
+        ],
+    );
+    let out = tzip_raw(tmp.path(), &["verify", "out.zip"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("STALE"),
+        "fresh create should have no STALE findings: {stdout}"
+    );
+    assert!(out.status.success());
+}

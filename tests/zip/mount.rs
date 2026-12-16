@@ -783,3 +783,75 @@ fn mount_write_rename_directory_subtree() {
     assert!(names.iter().any(|n| n == "corpus/renamed/deep/d.txt"),
             "renamed/deep/d.txt missing: {names:?}");
 }
+
+// ── #128 design risk #1: single-writer mount lock ─────────────────────────
+
+/// Two concurrent `tzip mount --write` sessions on the same archive
+/// must NOT be allowed — the second bails with a clear error naming
+/// the lock file. First mount is spawned via the usual MountGuard;
+/// second mount is spawned directly so we can inspect the non-zero
+/// exit + stderr message.
+#[test]
+fn second_writable_mount_fails_with_clear_lock_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(&tmp.path().join("corpus"));
+    run_tzip_create(
+        tmp.path(),
+        &["create", "out.zip", "corpus", "-m", "store", "-q"],
+    );
+    let archive = tmp.path().join("out.zip");
+    let mnt1 = tmp.path().join("mnt1");
+    let _guard = mount(archive.to_str().unwrap(), &mnt1, &["--write", "-q"]);
+
+    // Second attempt on a DIFFERENT mountpoint but same archive
+    // fails at the lock gate before touching FUSE at all.
+    let mnt2 = tmp.path().join("mnt2");
+    std::fs::create_dir_all(&mnt2).unwrap();
+    let out = Command::new(tzip_bin())
+        .args([
+            "mount",
+            archive.to_str().unwrap(),
+            mnt2.to_str().unwrap(),
+            "--write",
+            "-q",
+        ])
+        .output()
+        .expect("spawn second tzip mount");
+    assert!(
+        !out.status.success(),
+        "second writable mount should fail; stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("another writable mount is already active"),
+        "expected single-writer lock error; got {stderr:?}",
+    );
+    assert!(
+        stderr.contains("tzip-mount.lock"),
+        "stderr should name the lock path; got {stderr:?}",
+    );
+}
+
+/// Read-only mounts coexist with a writable mount on the same
+/// archive — the lock only applies to writers. Smoke the invariant:
+/// a reader can attach while a writer holds the lock.
+#[test]
+fn readonly_mount_coexists_with_writable_mount() {
+    let tmp = tempfile::tempdir().unwrap();
+    make_corpus(&tmp.path().join("corpus"));
+    run_tzip_create(
+        tmp.path(),
+        &["create", "out.zip", "corpus", "-m", "store", "-q"],
+    );
+    let archive = tmp.path().join("out.zip");
+
+    let mnt_rw = tmp.path().join("mnt_rw");
+    let _rw = mount(archive.to_str().unwrap(), &mnt_rw, &["--write", "-q"]);
+
+    let mnt_ro = tmp.path().join("mnt_ro");
+    let _ro = mount(archive.to_str().unwrap(), &mnt_ro, &["-q"]);
+    // `mount(..)` panics if the reader didn't come up — reaching
+    // this point IS the assertion that the reader was allowed.
+}

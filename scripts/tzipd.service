@@ -1,0 +1,31 @@
+#
+# Reference systemd user unit for tzipd phase 1 (#190).
+# Install with:
+#
+#     mkdir -p ~/.config/systemd/user
+#     cp scripts/tzipd.service ~/.config/systemd/user/
+#     systemctl --user daemon-reload
+#     systemctl --user enable --now tzipd
+#
+# Then watch:
+#
+#     systemctl --user status tzipd
+#     journalctl --user -u tzipd -f
+#
+# tzipd reads its own config from ~/.config/tzipd/config.json by
+# default (XDG_CONFIG_HOME-aware). Override with --config.
+#
+[Unit]
+Description=tzipd — persistent tzip archive server
+Documentation=https://github.com/twitzelbos/tzip
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.cargo/bin/tzip daemon --pid-file %t/tzipd.pid
+Restart=on-failure
+RestartSec=5
+# Journal catches stdout/stderr automatically; nothing special needed.
+
+[Install]
+WantedBy=default.target

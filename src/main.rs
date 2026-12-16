@@ -6,7 +6,7 @@
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches};
 
-use tzip::{aggregate, bench, cli, diff, find, grep, hash, ingest, jq, mount, pipeline, query, reader, serve, tail, update, update_http, update_s3, verify};
+use tzip::{aggregate, bench, cli, daemon, diff, find, grep, hash, ingest, jq, mount, pipeline, query, reader, serve, tail, update, update_http, update_s3, verify};
 #[cfg(feature = "pdf-metadata")]
 use tzip::pdf_search;
 
@@ -94,6 +94,7 @@ fn main() -> Result<()> {
                  rebuild with `cargo install --features pdf-metadata tzip`"
             )
         }
+        cli::Cmd::Daemon(args) => daemon::run(args),
     }
 }
 

@@ -113,6 +113,8 @@ pub mod serve;
 pub mod verify;
 #[path = "cmd/ingest.rs"]
 pub mod ingest;
+#[path = "cmd/daemon.rs"]
+pub mod daemon;
 #[cfg(feature = "pdf-metadata")]
 #[path = "cmd/pdf_search.rs"]
 pub mod pdf_search;

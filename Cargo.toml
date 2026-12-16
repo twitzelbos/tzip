@@ -294,6 +294,9 @@ name = "ingest"
 path = "tests/cmd/ingest.rs"
 required-features = ["pdf-metadata"]
 [[test]]
+name = "daemon"
+path = "tests/cmd/daemon.rs"
+[[test]]
 name = "crash_matrix"
 path = "tests/zip/crash_matrix.rs"
 [[test]]

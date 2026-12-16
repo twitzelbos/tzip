@@ -109,6 +109,11 @@ pub enum Cmd {
     /// Search the per-page PDF full-text index (`.tzip/pdf-pages.v1`)
     /// for a term, printing `file.pdf page N` for each hit. #182.
     PdfSearch(PdfSearchArgs),
+
+    /// Run the long-lived tzipd daemon: a persistent `tzip serve`
+    /// managed via a JSON config file + PID file. Minimum viable
+    /// phase 1 of #190.
+    Daemon(DaemonArgs),
 }
 
 // ── Create ─────────────────────────────────────────────────────────────────
@@ -411,11 +416,8 @@ pub struct LsArgs {
     #[arg(long, conflicts_with = "password")]
     pub password_file: Option<PathBuf>,
 
-    /// Phase-6 index cache directory. On remote archives
-    /// (`http(s)://`, `s3://`) the central directory itself is
-    /// cached here keyed on `(url, ETag)` — a 1 M-entry
-    /// archive's cold ~70 MB CDR fetch drops to a ~2 KB local
-    /// read on repeat `tzip ls`. Local archives ignore this.
+    /// Phase-6 index cache dir. CDR cached keyed on (url, ETag) so
+    /// repeat `tzip ls` on huge remotes drops to a local read.
     #[arg(long, value_name = "DIR")]
     pub cache_dir: Option<PathBuf>,
 
@@ -507,10 +509,8 @@ pub struct ServeArgs {
     #[arg(long, value_name = "NAME")]
     pub serve_protocol: Vec<String>,
 
-    /// Force every enabled `--serve-protocol` into read-only mode.
-    /// Useful when a write-capable protocol is enabled for its
-    /// reads but writes should be rejected (staging / demos). A
-    /// no-op for RO-only protocols like `tzip-v1`.
+    /// Force every `--serve-protocol` RO (reject writes). No-op for
+    /// RO-only protocols like `tzip-v1`.
     #[arg(long)]
     pub read_only: bool,
 }
@@ -587,10 +587,8 @@ pub struct FindArgs {
 
 #[derive(Args, Debug)]
 pub struct TailArgs {
-    /// Archives to tail. Local paths, `http(s)://` URLs, or
-    /// `s3://bucket/key.zip` URLs. S3 URLs may contain `*` / `?`
-    /// wildcards in the key portion (expanded via ListObjectsV2).
-    /// Results across all shards are merged into one global top-N.
+    /// Archives (local / `http(s)://` / `s3://bucket/key.zip`).
+    /// S3 globs expand via ListObjectsV2; shards merge to one top-N.
     #[arg(required = true)]
     pub archives: Vec<String>,
 
@@ -671,10 +669,8 @@ pub struct DiffArgs {
 
 #[derive(Args, Debug)]
 pub struct BenchArgs {
-    /// Directory to use as the input corpus. If omitted, a
-    /// deterministic synthetic corpus is generated in a tempdir
-    /// (mix of text + random binary, ~50 MB default or ~5 MB with
-    /// `--quick`).
+    /// Input corpus dir. Omit → synthetic tempdir corpus (mix of
+    /// text + binary; ~50 MB, or ~5 MB with `--quick`).
     #[arg(long, value_name = "DIR")]
     pub corpus: Option<PathBuf>,
 
@@ -714,10 +710,8 @@ pub struct GrepArgs {
     /// colored output), pipe through `--exec rg` instead.
     pub pattern: String,
 
-    /// One or more archives. Local paths, `http(s)://` URLs, or
-    /// `s3://bucket/key.zip` URLs. S3 URLs may contain `*` / `?`
-    /// wildcards in the key portion (expanded via ListObjectsV2).
-    /// Local file globs are handled by your shell.
+    /// One or more archives (local / `http(s)://` / `s3://bucket/key.zip`).
+    /// S3 keys may contain `*` / `?` globs (ListObjectsV2-expanded).
     #[arg(required = true)]
     pub archives: Vec<String>,
 
@@ -795,10 +789,8 @@ pub struct GrepArgs {
     #[arg(long, conflicts_with = "password")]
     pub password_file: Option<PathBuf>,
 
-    /// Phase-6 index cache directory; mirrors `tzip query`'s flag.
-    /// Remote archives populate + consult this cache for
-    /// `.tzip/terms.v1` posting lists. Repeated greps across the
-    /// same remote archive skip the term-index Range GET.
+    /// Phase-6 index cache dir; mirrors `tzip query`'s flag. Repeat
+    /// grep on the same remote archive skips the term-index fetch.
     #[arg(long, value_name = "DIR")]
     pub cache_dir: Option<PathBuf>,
 
@@ -825,10 +817,8 @@ pub struct GrepArgs {
 
 #[derive(Args, Debug)]
 pub struct MountArgs {
-    /// Archive. Accepts a local path, `http(s)://` URL, or
-    /// `s3://bucket/key` URL. Not required for `--install`,
-    /// `--uninstall`, or `--replay-journal` (which reads the
-    /// archive path from the journal header).
+    /// Archive (local path, `http(s)://`, or `s3://bucket/key`).
+    /// Not required for `--install` / `--uninstall` / `--replay-journal`.
     #[arg(required_unless_present_any = ["install", "uninstall", "replay_journal"])]
     pub archive: Option<String>,
     /// Mount point (existing + empty + writable; FUSE requirements).
@@ -878,10 +868,8 @@ pub struct MountArgs {
     #[arg(long)]
     pub uninstall: bool,
 
-    /// Replay an interrupted writable-mount journal (#128 Phase 2).
-    /// Re-applies recorded mutations and commits via `tzip u --atomic`;
-    /// archive path from the journal header unless `--archive` given.
-    /// Deletes the session dir on success.
+    /// Replay an interrupted writable-mount journal (#128 Phase 2):
+    /// re-apply mutations, commit via `tzip u --atomic`, drop session dir.
     #[arg(long, value_name = "SESSION_DIR", conflicts_with_all = ["install", "uninstall", "write"])]
     pub replay_journal: Option<PathBuf>,
 
@@ -1895,11 +1883,8 @@ impl JqArgs {
     }
 }
 
-/// Resolve `--cache-dir` + `--cache-size-mb` into an
-/// `IndexCacheSpec`, with an explicit RAM-tier
-/// budget. `ram_mb = Some(0)` disables the RAM tier; `None` uses the
-/// Phase-6b default (64 MB). Called by the subcommands that expose
-/// `--cache-ram-mb`.
+/// `--cache-dir` + `--cache-size-mb` → IndexCacheSpec with explicit
+/// RAM-tier budget. `ram_mb = Some(0)` disables RAM; `None` = 64 MB.
 pub(crate) fn cache_spec_from_flags_with_ram(
     dir: Option<PathBuf>,
     size_mb: u64,
@@ -1997,4 +1982,18 @@ pub struct PdfSearchArgs {
     pub archive: PathBuf,
     #[arg(short = 'q', long)]
     pub quiet: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct DaemonArgs {
+    /// JSON config path. Defaults to `~/.config/tzipd/config.json`.
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+    /// PID file path. Removed on clean exit.
+    #[arg(long, value_name = "PATH")]
+    pub pid_file: Option<PathBuf>,
+    #[arg(short = 'q', long)]
+    pub quiet: bool,
+    #[arg(short = 'v', long)]
+    pub verbose: bool,
 }

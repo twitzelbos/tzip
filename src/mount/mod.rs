@@ -22,6 +22,12 @@ pub mod journal;
 // Walks a persisted journal and re-applies it against a fresh VFS.
 pub mod replay;
 
+// Single-writer lock for `--write` mounts (issue #128 design risk #1).
+// Keeps two concurrent writable mounts from racing each other's
+// journals + commit paths. Unix-only; FUSE and FSKit both link.
+#[cfg(unix)]
+pub mod mount_lock;
+
 #[cfg(target_os = "linux")]
 pub mod fuse3;
 

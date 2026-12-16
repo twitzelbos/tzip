@@ -31,10 +31,6 @@ use crate::reader;
 const TTL: Duration = Duration::from_secs(1);
 
 pub fn mount(opts: MountOptions) -> Result<()> {
-    // Open the archive once using the usual local/URL/S3 dispatch.
-    let archive = reader::open_archive(&opts.archive_spec)
-        .with_context(|| format!("open archive {}", opts.archive_spec))?;
-
     // Writable targets:
     //   * local filesystem path — pipeline::run atomic-rename commit.
     //   * `s3://bucket/key` — multipart-upload + If-Match CAS commit,
@@ -48,6 +44,30 @@ pub fn mount(opts: MountOptions) -> Result<()> {
     let is_http = opts.archive_spec.starts_with("http://")
         || opts.archive_spec.starts_with("https://");
     let writable = opts.write;
+
+    // #128 design risk #1: single-writer lock. Writable local
+    // mounts take an exclusive flock on `<archive>.tzip-mount.lock`
+    // BEFORE opening the archive so two concurrent mount sessions
+    // can't race the journal + commit path. S3 / HTTP mounts rely
+    // on If-Match CAS; read-only mounts have no shared mutable
+    // state to protect. The lock is kept alive by `_mount_lock`
+    // for the whole scope and releases on drop.
+    let _mount_lock = if writable && !is_s3 && !is_http {
+        let archive_path = std::fs::canonicalize(&opts.archive_spec)
+            .with_context(|| {
+                format!("canonicalize archive path {}", opts.archive_spec)
+            })?;
+        Some(
+            crate::mount::mount_lock::MountLock::try_acquire(&archive_path)
+                .context("acquire single-writer mount lock")?,
+        )
+    } else {
+        None
+    };
+
+    // Open the archive once using the usual local/URL/S3 dispatch.
+    let archive = reader::open_archive(&opts.archive_spec)
+        .with_context(|| format!("open archive {}", opts.archive_spec))?;
 
     // Archive path we carry through to commit. For a local writable
     // mount we canonicalize so the commit path still resolves after

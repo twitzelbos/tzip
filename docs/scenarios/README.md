@@ -21,6 +21,12 @@ today — and in published cloud pricing / disk-level numbers.
 - [OSS maintainer distributing release artifacts at zero egress cost](tailscale-funnel-oss-release.md) (Pattern 3)
 - [Two orgs collaborating on a shared archive for a day](tailscale-tailcat-adhoc.md) (Pattern 4, tailcat)
 - [Archiving Claude Code session logs before pruning](claude-sessions-archival.md) — scripts + systemd/launchd units
+- [PDF corpus: 50,000 research papers in one command](pdf-corpus-ingest.md) — `tzip ingest` (#184) + metadata + full-text + preflate + dedup
+- [PDF grep across a decade of filings](pdf-grep-page-pruning.md) — per-page `.tzip/pdf-pages.v1` prunes bodies (#182)
+- [PDF preflate recompression](pdf-preflate-recompress.md) — reserved method 65533 shrinks already-FlateDecode-ed PDFs (#181)
+- [Content-addressed dedup for daily snapshots](content-addressed-dedup.md) — `--content-addressed` across kept + new (#183)
+- [tzipd: `tzip serve` as a managed daemon](tzipd-fleet-serving.md) — config file + PID file + `GET /healthz` (#190)
+- [HTTP suffix-range probe for tiny reads](http-suffix-range-tiny-reads.md) — one GET collapses the cold-open sequence (#206)
 
 Each story covers:
 - What the pain looks like without tzip (specific syscalls / API calls /

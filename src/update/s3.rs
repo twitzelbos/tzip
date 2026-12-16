@@ -169,7 +169,14 @@ pub fn is_s3_archive(archive: &Path) -> bool {
 /// Append-mode update on an `s3://` archive. Thin public wrapper
 /// that builds the `RemoteBackend::S3` variant and delegates to
 /// `run_update_remote_mpu`.
-pub fn run_update_s3(opts: Options) -> Result<()> {
+pub fn run_update_s3(mut opts: Options) -> Result<()> {
+    // #183: content-addressed dedup needs plaintext SHA-256 on
+    // every new entry so the main thread can detect duplicates;
+    // force write_sha256 regardless of what the user passed.
+    // Mirrors the local update path.
+    if opts.content_addressed {
+        opts.write_sha256 = true;
+    }
     let backend = RemoteBackend::from_archive_path(&opts.archive)?;
     run_update_remote_mpu(opts, backend)
 }
@@ -179,7 +186,10 @@ pub fn run_update_s3(opts: Options) -> Result<()> {
 /// `update_http::run_update_http_serve` when MPU is applicable
 /// (no `--atomic`, no `--sort`) to avoid round-tripping the kept
 /// prefix bytes.
-pub fn run_update_http_serve_mpu(opts: Options) -> Result<()> {
+pub fn run_update_http_serve_mpu(mut opts: Options) -> Result<()> {
+    if opts.content_addressed {
+        opts.write_sha256 = true;
+    }
     let backend = RemoteBackend::from_archive_path(&opts.archive)?;
     if !matches!(backend, RemoteBackend::TzipServe { .. }) {
         bail!(
@@ -515,16 +525,44 @@ fn encode_new_tail(
     } else {
         None
     };
-    // #183: S3 update-mode dedup is a follow-up; pass None for the
-    // dedup map so writes behave exactly like before.
+    // #183: S3 append-mode dedup. Seed the map from existing
+    // entries that carry a plaintext SHA-256 in their TZIP_HASH
+    // extra; new entries then dedup against both the existing set
+    // and each other. The key includes method_on_wire + encrypted
+    // so cross-method sharing never produces corrupt extraction
+    // (same rule as local append).
+    let mut seen: std::collections::HashMap<
+        ([u8; 32], u16, bool),
+        (u64, u64),
+    > = std::collections::HashMap::new();
+    let mut dedup_savings_bytes: u64 = 0;
+    if opts.content_addressed {
+        for re in existing {
+            if let Some(hash) = re.sha256_digest {
+                let key = (hash, re.method_on_wire, re.encrypted);
+                seen.entry(key).or_insert((re.lfh_offset, re.comp_size));
+            }
+        }
+    }
+    let dedup_arg = if opts.content_addressed {
+        Some((&mut seen, &mut dedup_savings_bytes))
+    } else {
+        None
+    };
     crate::update::encode_items_into_writer(
         opts,
         new_items,
         &mut zw,
         &progress,
         seg.as_mut(),
-        None,
+        dedup_arg,
     )?;
+    if opts.content_addressed && dedup_savings_bytes > 0 && !opts.quiet {
+        eprintln!(
+            "tzip u (s3): content-addressed dedup saved {} bytes in append mode",
+            dedup_savings_bytes,
+        );
+    }
 
     // Emit .segN sentinels for the newly added entries.
     if let Some(mut s) = seg.take() {
@@ -1369,15 +1407,42 @@ fn encode_delete_tail(
     } else {
         None
     };
-    // #183: S3 update-mode dedup is a follow-up.
+    // #183: S3 delete-path dedup. Mirror the append path: seed from
+    // the kept entries' (hash, method, encrypted) triples, dedup new
+    // encoded entries against that set.
+    let mut seen: std::collections::HashMap<
+        ([u8; 32], u16, bool),
+        (u64, u64),
+    > = std::collections::HashMap::new();
+    let mut dedup_savings_bytes: u64 = 0;
+    if opts.content_addressed {
+        for span in kept_spans {
+            if let Some(hash) = span.entry.sha256_digest {
+                let key = (hash, span.entry.method_on_wire, span.entry.encrypted);
+                seen.entry(key)
+                    .or_insert((span.new_lfh_offset, span.entry.comp_size));
+            }
+        }
+    }
+    let dedup_arg = if opts.content_addressed {
+        Some((&mut seen, &mut dedup_savings_bytes))
+    } else {
+        None
+    };
     crate::update::encode_items_into_writer(
         opts,
         new_items,
         &mut zw,
         &progress,
         seg.as_mut(),
-        None,
+        dedup_arg,
     )?;
+    if opts.content_addressed && dedup_savings_bytes > 0 && !opts.quiet {
+        eprintln!(
+            "tzip u (s3): content-addressed dedup saved {} bytes (delete rebuild)",
+            dedup_savings_bytes,
+        );
+    }
 
     // `.segN` sentinel numbering needs the kept entries' existing
     // segment numbers. Build a `ReadEntry` slice from kept_spans.

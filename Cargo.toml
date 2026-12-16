@@ -297,6 +297,9 @@ required-features = ["pdf-metadata"]
 name = "daemon"
 path = "tests/cmd/daemon.rs"
 [[test]]
+name = "serve_healthz"
+path = "tests/cmd/serve_healthz.rs"
+[[test]]
 name = "crash_matrix"
 path = "tests/zip/crash_matrix.rs"
 [[test]]

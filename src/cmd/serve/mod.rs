@@ -24,10 +24,8 @@ use rand::RngCore;
 use crate::zipformat::ReadEntry;
 use crate::zipreader::{stream_entry_source_to, Archive};
 
-/// stderr logging that never panics. `eprintln!` panics when stderr
-/// is gone (e.g. `tzip serve … 2>&1 | head -1` after `head` exits),
-/// which would take down a worker thread; a server should keep
-/// serving with nobody reading its log.
+/// stderr logger that never panics: workers keep serving after
+/// stderr closes (e.g. `tzip serve … | head -1`).
 macro_rules! log {
     ($($arg:tt)*) => {{
         use std::io::Write as _;
@@ -53,12 +51,8 @@ pub struct ServeOptions {
     pub read_only: bool,
 }
 
-/// Wire protocols `tzip serve` can speak. Each protocol gates
-/// BOTH reads and writes of its own verb shapes; see #160 for the
-/// three-adapter plan — v1 landed `TzipV1` + `S3Subset`, v4 added
-/// `TzipMpuV1` (tzip-native entry verbs so clients don't have to
-/// re-encode ZIP structure for small edits); WebDAV tracks as
-/// follow-up.
+/// Wire protocols `tzip serve` can speak. Each gates its own
+/// read + write verbs. See #160 for the three-adapter plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServeProtocol {
     /// #159 shape: raw archive bytes + the decompressed per-entry
@@ -67,9 +61,8 @@ pub enum ServeProtocol {
     /// S3 REST subset: raw archive as one object (GET/HEAD/PUT)
     /// + multipart verbs (#160 phases 1-3).
     S3Subset,
-    /// Tzip-native entry verbs: POST/DELETE under
-    /// `/<archive>/_entries/<name>` (#160 phase 4). Lets small
-    /// commits skip the CDR-parse work s3-subset forces.
+    /// Tzip-native entry verbs: POST/DELETE under `/<archive>/_entries/<name>`
+    /// (#160 phase 4). Small commits skip s3-subset CDR-parse.
     TzipMpuV1,
     /// WebDAV: OPTIONS, PROPFIND, PUT, DELETE, MKCOL (#160 phase 5).
     /// Lets Finder / davfs2 / Cyberduck mount a tzip archive.
@@ -141,6 +134,7 @@ pub fn run(opts: ServeOptions) -> Result<()> {
         snapshot: Mutex::new(None),
         serve_protocols: opts.serve_protocols.clone(),
         read_only: opts.read_only,
+        started_at: std::time::Instant::now(),
         commit_lock: Mutex::new(()),
         mpu: Mutex::new(HashMap::new()),
         resumable: Mutex::new(HashMap::new()),
@@ -248,6 +242,8 @@ struct ServeState {
     /// gates BOTH its read and write verbs.
     serve_protocols: Vec<ServeProtocol>,
     read_only: bool,
+    /// Server start time; `/healthz` subtracts for `uptime_seconds`.
+    started_at: std::time::Instant,
     /// Serialises commits; held across body + validate + rename.
     commit_lock: Mutex<()>,
     /// In-flight s3-subset MPUs; parts on disk under `mpu_dir()`.
@@ -258,12 +254,8 @@ struct ServeState {
     pub(super) webdav_locks: LockRegistry,
 }
 
-/// One in-flight multipart upload. Parts are keyed by partNumber
-/// so a client can re-upload a part before Complete — the latest
-/// write wins. The `BTreeMap` gives us ordered iteration for free.
-///
-/// Part bodies live as files on disk (sibling to the archive);
-/// the registry only tracks metadata needed to validate Complete.
+/// In-flight multipart upload: parts keyed by partNumber (last
+/// write wins); part bodies on disk sibling to the archive.
 #[derive(Debug)]
 struct MpuUpload {
     /// ETag at CreateMultipartUpload time — default
@@ -293,11 +285,46 @@ impl ServeState {
         !self.read_only && self.protocol_enabled(p)
     }
 
-    /// Comma-joined list for the `X-Tzip-Serve-Protocols`
-    /// response header. Client-side tzip-mpu-v1 adoption probes
-    /// this on HEAD to pick its wire protocol.
+    /// Comma-joined list for the `X-Tzip-Serve-Protocols` header
+    /// (tzip-mpu-v1 adoption probes this on HEAD).
     fn protocols_header_value(&self) -> String {
         self.serve_protocols.iter().map(|p| p.name()).collect::<Vec<_>>().join(", ")
+    }
+
+    /// #190 phase 2: `GET /healthz` body. 200 + JSON when the
+    /// snapshot opens; 503 + JSON error otherwise — orchestrators
+    /// wire the status code into out-of-pool actions.
+    fn healthz_reply(&self) -> Reply {
+        use serde_json::json;
+        let uptime = self.started_at.elapsed().as_secs();
+        let protos: Vec<&str> = self.serve_protocols.iter().map(|p| p.name()).collect();
+        let (status, body) = match self.open_current() {
+            Ok(_) => {
+                let v = json!({
+                    "status": "ok",
+                    "archive": self.basename,
+                    "uptime_seconds": uptime,
+                    "protocols": protos,
+                    "read_only": self.read_only,
+                });
+                (200u16, v.to_string())
+            }
+            Err(e) => {
+                let v = json!({
+                    "status": "unhealthy",
+                    "archive": self.basename,
+                    "uptime_seconds": uptime,
+                    "protocols": protos,
+                    "read_only": self.read_only,
+                    "error": format!("{:#}", e),
+                });
+                (503u16, v.to_string())
+            }
+        };
+        Reply::bytes(status, body.into_bytes())
+            .header("Content-Type", "application/json")
+            // Health probes must not race with intermediaries' caches.
+            .header("Cache-Control", "no-store")
     }
 
     /// Base staging dir for in-flight MPUs (sibling to archive
@@ -317,9 +344,7 @@ impl ServeState {
     }
 }
 
-/// Generate an opaque upload id: 32 hex chars of CSPRNG output.
-/// Short enough to fit in a URL cleanly, long enough that a
-/// cross-upload collision is astronomically unlikely.
+/// Fresh opaque upload id: 32 hex chars from the CSPRNG.
 fn fresh_upload_id() -> String {
     let mut bytes = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut bytes);
@@ -330,11 +355,8 @@ fn fresh_upload_id() -> String {
     out
 }
 
-/// Parse a URL's raw query string into a key→value map. Values
-/// are percent-decoded; a key without `=` maps to an empty
-/// string. `?uploads` therefore shows up as `{"uploads": ""}`.
-///
-/// Returns an empty map when the URL has no `?`.
+/// Parse a URL's raw query into a key→value map (percent-decoded).
+/// `?uploads` maps to `{"uploads": ""}`; no `?` → empty map.
 fn parse_query(url: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let Some(q_start) = url.find('?') else {
@@ -415,6 +437,27 @@ impl ServeState {
         let method = req.method().clone();
         let url = req.url().to_string();
         let protos = self.protocols_header_value();
+
+        // #190 phase 2: protocol-agnostic health endpoint. Mounted
+        // at `/healthz` so any orchestrator (Synology container
+        // manager dashboard, docker-compose healthcheck, systemd
+        // socket-activated probe, Tailscale sidecar liveness check)
+        // can confirm the daemon is live + the archive is openable
+        // without speaking any of the four wire protocols. Always
+        // GET + always answers 200 when we can parse the snapshot;
+        // 503 otherwise so load-balancers correctly take us out.
+        if url == "/healthz" {
+            let reply = self
+                .healthz_reply()
+                .header("X-Tzip-Serve-Protocols", &protos);
+            if self.verbose {
+                log!("tzip serve: {} {} -> {} (healthz)", method, url, reply.status);
+            }
+            if let Err(e) = reply.send(req) {
+                log!("tzip serve: send {} {} failed: {}", method, url, e);
+            }
+            return;
+        }
 
         // WebDAV-specific verbs go first — PROPFIND/MKCOL would
         // otherwise fall through to the 405 path.
@@ -505,11 +548,9 @@ impl ServeState {
         }
     }
 
-    /// Route an s3-subset request. `Some(reply)` when the
-    /// verb+query shape belongs to s3-subset; `None` to fall
-    /// through. Shapes match real S3: `POST ?uploads`,
-    /// `POST ?uploadId`, `PUT ?partNumber&uploadId`, `PUT`,
-    /// `DELETE ?uploadId`, `GET ?uploadId`.
+    /// Route an s3-subset request. `Some(reply)` if the verb+query
+    /// matches real S3's shape (POST ?uploads, POST ?uploadId,
+    /// PUT ?partNumber&uploadId, PUT, DELETE ?uploadId, GET ?uploadId).
     fn s3_subset_dispatch(
         &self,
         method: &tiny_http::Method,
@@ -588,11 +629,8 @@ impl ServeState {
         }
     }
 
-
-    /// Add one entry. Body = raw bytes; server deflates and
-    /// (if `--password` is set) encrypts. Honors `If-Match`
-    /// (412 on ETag mismatch) and `If-None-Match: *` (412 if
-    /// the entry already exists). Response: 200 + new ETag.
+    /// Add one entry (deflate + optional AES). If-Match + If-None-Match
+    /// honored (412). Response 200 + new ETag.
     fn tzip_mpu_v1_put_entry(
         &self,
         req: &mut tiny_http::Request,
@@ -661,9 +699,8 @@ impl ServeState {
         Ok(Reply::text(200, &format!("added {:?}\n", name)).header("ETag", &new_etag))
     }
 
-    /// Remove one entry. Honors `If-Match` (412 on mismatch).
-    /// Returns 200 + new ETag on success; 404 when the entry
-    /// doesn't exist.
+    /// Remove one entry. Honors If-Match (412). 200 + new ETag on
+    /// success; 404 when the entry doesn't exist.
     fn tzip_mpu_v1_delete_entry(
         &self,
         req: &mut tiny_http::Request,
@@ -708,8 +745,7 @@ impl ServeState {
         Ok(Reply::text(200, &format!("deleted {:?}\n", name)).header("ETag", &new_etag))
     }
 
-    /// Build an `Options` struct for an in-server `run_update` call.
-    /// Mirrors `mount/vfs.rs::commit_options` — minimal, deflate
+    /// `Options` for an in-server `run_update` call. Minimal, deflate
     /// level 6, local-atomic, inherits the server's password.
     fn build_update_opts(
         &self,
@@ -770,9 +806,8 @@ impl ServeState {
         }
     }
 
-    /// Route a WebDAV-specific verb. Returns `None` for GET/HEAD
-    /// and the archive-level PUT/DELETE so s3-subset can claim
-    /// `PUT /<archive>` as PutObject.
+    /// Route a WebDAV verb. `None` for GET/HEAD + archive-level
+    /// PUT/DELETE (s3-subset claims those as PutObject).
     fn webdav_dispatch(
         &self,
         method: &tiny_http::Method,
@@ -817,9 +852,8 @@ impl ServeState {
         }
     }
 
-    /// Resolve `url` to an archive-relative entry name. `None`
-    /// for the archive root (caller falls through so s3-subset
-    /// claims `PUT /<archive>`) or a traversal-shaped name.
+    /// Archive-relative entry name from `url`; `None` for the root
+    /// or a traversal-shaped name.
     fn webdav_entry_name(&self, url: &str) -> Option<String> {
         let raw = url.split(['?', '#']).next().unwrap_or("").trim_start_matches('/');
         let rest = raw.strip_prefix(&self.basename).map(|r| r.trim_start_matches('/')).unwrap_or(raw);
@@ -902,11 +936,8 @@ impl ServeState {
         self.webdav_mkcol_write_marker(&name)
     }
 
-    /// `PROPFIND` → Multi-Status (207) XML listing resources
-    /// under `url`. Honors the `Depth` header: `0` lists only
-    /// the target resource, `1` lists the target plus its
-    /// immediate children (default), `infinity` is NOT supported
-    /// and is rejected with 403 per RFC 4918 §9.1.
+    /// `PROPFIND` → Multi-Status (207) XML. Depth: 0 = target,
+    /// 1 = target + children (default); `infinity` → 403 (RFC 4918).
     fn webdav_propfind(
         &self,
         url: &str,
@@ -1000,9 +1031,8 @@ impl ServeState {
                 {
                     return Ok(Reply::text(404, "no such entry\n"));
                 }
-                // Entry ETags change whenever the archive does; the
-                // local-header offset makes them unique within it
-                // (CRC wouldn't: AES AE-2 entries all store 0).
+                // Entry ETag = archive ETag + LFH offset (CRC
+                // wouldn't do — AES AE-2 entries all store 0).
                 let etag = format!(
                     "\"{}-{:x}\"",
                     archive_etag.trim_matches('"'),
@@ -1017,15 +1047,9 @@ impl ServeState {
         }
     }
 
-    /// S3-subset `PutObject` handler — Phase 1 scope of #160.
-    /// Reads the request body into a staging tempfile under the
-    /// commit lock, validates it parses as a ZIP archive, then
-    /// atomic-renames over the live archive. Honours `If-Match`:
-    /// `POST /<key>?uploads` → open a new multipart upload.
-    /// Snapshots the current archive ETag so later UploadPartCopy
-    /// calls can enforce a `x-amz-copy-source-if-match`. Returns
-    /// a fresh opaque upload id in the standard
-    /// `<InitiateMultipartUploadResult>` XML body.
+    /// S3-subset `POST /<key>?uploads` CreateMultipartUpload:
+    /// snapshot current ETag + open a fresh opaque upload id;
+    /// returns the `<InitiateMultipartUploadResult>` XML body.
     fn s3_subset_create_mpu(&self, _req: &mut tiny_http::Request) -> Result<Reply> {
         self.gc_stale_mpu_uploads();
         let (_f, id) = self.open_current()?;
@@ -1060,10 +1084,7 @@ impl ServeState {
         Ok(Reply::bytes(200, body.into_bytes()).header("Content-Type", "application/xml"))
     }
 
-    /// `PUT /<key>?partNumber=N&uploadId=U` — either an inline
-    /// `UploadPart` (body carries the part bytes) OR an
-    /// `UploadPartCopy` (no body; `x-amz-copy-source*` headers
-    /// name a byte range in the current archive to copy).
+    /// `PUT /<key>?partNumber=N&uploadId=U` — UploadPart or Copy.
     fn s3_subset_upload_part(
         &self,
         req: &mut tiny_http::Request,
@@ -1140,10 +1161,8 @@ impl ServeState {
         Ok(Reply::bytes(200, Vec::new()).header("ETag", &format!("\"{}\"", md5_hex)))
     }
 
-    /// Server-side range-copy from the live archive into a part
-    /// file. Honors `x-amz-copy-source-if-match` against the
-    /// current archive ETag, falling back to the upload's initial
-    /// archive ETag when the client didn't send one.
+    /// Server-side range-copy from live archive into a part.
+    /// Honors `x-amz-copy-source-if-match`.
     fn s3_subset_upload_part_copy(
         &self,
         req: &mut tiny_http::Request,
@@ -1227,9 +1246,8 @@ impl ServeState {
         Ok(Reply::bytes(200, body.into_bytes()).header("Content-Type", "application/xml"))
     }
 
-    /// `DELETE /<key>?uploadId=U` → forget the upload + clean
-    /// its staging directory. Idempotent: deleting an unknown
-    /// upload id returns 204 so retries don't error.
+    /// `DELETE /<key>?uploadId=U` → forget + clean staging.
+    /// Idempotent (unknown id → 204).
     fn s3_subset_abort_mpu(&self, query: &HashMap<String, String>) -> Result<Reply> {
         let upload_id = query
             .get("uploadId")
@@ -1244,10 +1262,8 @@ impl ServeState {
         Ok(Reply::bytes(204, Vec::new()))
     }
 
-    /// `GET /<key>?uploadId=U` → the standard
-    /// `<ListPartsResult>` XML listing every part the server
-    /// currently knows about for this upload, ordered by
-    /// partNumber. 404 when the upload id is unknown.
+    /// `GET /<key>?uploadId=U` → `<ListPartsResult>` XML (ordered
+    /// by partNumber); 404 when the upload id is unknown.
     fn s3_subset_list_parts(&self, query: &HashMap<String, String>) -> Result<Reply> {
         let upload_id = query
             .get("uploadId")
@@ -1276,11 +1292,8 @@ impl ServeState {
         Ok(Reply::bytes(200, body.into_bytes()).header("Content-Type", "application/xml"))
     }
 
-    /// `POST /<key>?uploadId=U` CompleteMultipartUpload: parse XML
-    /// + ETag-validate parts, honor If-Match on archive ETag (else
-    /// 412), concat parts into a tempfile under the archive's
-    /// parent dir, validate ZIP, atomic rename, invalidate snapshot
-    /// cache + remove staging.
+    /// `POST /<key>?uploadId=U` CompleteMultipartUpload: XML parse +
+    /// ETag-validate, If-Match (else 412), concat + validate + rename.
     fn s3_subset_complete_mpu(
         &self,
         req: &mut tiny_http::Request,
@@ -1687,9 +1700,8 @@ enum RangeParse {
     Unsatisfiable,
 }
 
-/// Single `bytes=` range per RFC 9110 §14.1.2. Anything we don't
-/// understand (other units, multiple ranges, garbage) degrades to a
-/// full 200 response, which is always a valid answer to a Range GET.
+/// Single `bytes=` range (RFC 9110 §14.1.2); anything else
+/// degrades to a full 200 (always a valid Range response).
 fn parse_range(header: Option<&str>, total: u64) -> RangeParse {
     let Some(spec) = header.and_then(|h| h.trim().strip_prefix("bytes=")) else {
         return RangeParse::Full;
@@ -1826,10 +1838,9 @@ impl Write for SliceSink {
     }
 }
 
-/// HTTP-side reader over the decoder's chunks. A decode error after
-/// headers went out becomes an I/O error, which makes tiny_http drop
-/// the connection — the client sees a short body against the
-/// advertised Content-Length rather than silently wrong bytes.
+/// HTTP-side reader over decoder chunks. Post-header decode errors
+/// surface as io::Error → tiny_http drops the connection, so the
+/// client sees a short body (not silent corruption).
 struct ChunkReader {
     rx: Receiver<Chunk>,
     buf: Vec<u8>,
@@ -1860,8 +1871,7 @@ impl Read for ChunkReader {
 
 // ── URL helpers ───────────────────────────────────────────────────────────
 
-/// Decode `%XX` escapes. `None` on a malformed escape or non-UTF-8
-/// result. `+` is left alone (it's only a space in query strings).
+/// Decode `%XX`; `None` on malformed/non-UTF-8. `+` left alone.
 fn percent_decode(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -1893,10 +1903,8 @@ fn url_path_encode(s: &str) -> String {
     out
 }
 
-/// One-liner for the startup banner: a `[protocol1, protocol2]`
-/// list, prefixed with "read-only" when `--read-only` forces every
-/// write-capable protocol to RO. An all-RO protocol set (e.g. just
-/// tzip-v1) prints as "read-only" too.
+/// Startup banner mode string: `[p1, p2]` list, prefixed with
+/// "read-only" when `--read-only` or an RO-only protocol set.
 fn describe_mode(state: &ServeState) -> String {
     let names: Vec<&str> = state
         .serve_protocols
@@ -1917,11 +1925,8 @@ fn normalize_etag(raw: &str) -> String {
     raw.trim_matches('"').to_string()
 }
 
-/// True if `name` is a safe entry name to place under a staging
-/// dir — no absolute paths, no `..` components, no empty segments.
-/// Guards against a malicious client escaping the per-request
-/// tempdir via the URL. Not a ZIP-level security check (ZIP
-/// readers handle slips at extract time).
+/// Entry-name safety check for staging-dir placement: rejects
+/// absolute paths, `..` components, and empty segments.
 mod helpers;
 mod resumable;
 mod webdav_lock;

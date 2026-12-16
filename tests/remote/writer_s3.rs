@@ -1333,3 +1333,82 @@ fn s3_delete_bumps_manifest_generation_and_verifies() {
         "expected generation 1 after s3 delete-mode rebuild; got {body}"
     );
 }
+
+// ── #183 follow-up: S3 update-mode content-addressed dedup ─────────────────
+
+/// `tzip u s3://... --content-addressed`: a newly-appended file
+/// whose body matches a kept entry (same compression method) shares
+/// the existing LFH offset instead of adding another body copy.
+/// After the update, `tzip find --duplicates` reports a cluster.
+#[test]
+fn s3_update_content_addressed_dedups_new_against_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Build a local corpus of two identical 256 KiB bodies + one
+    // unique file. Create with --content-addressed so the stored
+    // SHA-256 is in the TZIP_HASH extra for later dedup lookup.
+    let body: Vec<u8> = (0..(256 * 1024u32))
+        .map(|i| i.wrapping_mul(2_654_435_761) as u8)
+        .collect();
+    fs::create_dir_all(tmp.path().join("corpus")).unwrap();
+    fs::write(tmp.path().join("corpus/a.bin"), &body).unwrap();
+    fs::write(tmp.path().join("corpus/b.bin"), &body).unwrap();
+    fs::write(tmp.path().join("corpus/u.txt"), b"unique\n").unwrap();
+    run_tzip_create(
+        tmp.path(),
+        &[
+            "create", "out.zip", "corpus", "-m", "store",
+            "--content-addressed", "-q",
+        ],
+    );
+    let initial_body = fs::read(tmp.path().join("out.zip")).unwrap();
+    assert!(
+        initial_body.len() < 5 * 1024 * 1024,
+        "fixture must be small so we hit the single-PUT path",
+    );
+
+    let server = serve_mock_s3_mpu("mybucket", "out.zip", initial_body);
+    let env = env_s3(&server);
+    let env_ref = env_s3_refs(&env);
+
+    // Append a third identical body via `tzip u` with -m store so
+    // the (hash, method, encrypted) key matches the kept entries.
+    fs::write(tmp.path().join("new.bin"), &body).unwrap();
+    let (ok, _stdout, stderr) = run_tzip(
+        tmp.path(),
+        &[
+            "u", "s3://mybucket/out.zip", "new.bin",
+            "-m", "store", "--content-addressed",
+        ],
+        &env_ref,
+    );
+    assert!(ok, "s3 u --content-addressed failed: {}", stderr);
+    assert!(
+        stderr.contains("content-addressed dedup saved"),
+        "expected dedup-savings summary on stderr; got {}",
+        stderr
+    );
+
+    // Pull the updated object down + inspect clusters locally.
+    fs::write(
+        tmp.path().join("fetched.zip"),
+        server.current_body(),
+    )
+    .unwrap();
+    let (ok, stdout, stderr) = run_tzip(
+        tmp.path(),
+        &["find", "--duplicates", "fetched.zip"],
+        &env_ref,
+    );
+    assert!(ok, "find --duplicates failed: {}", stderr);
+    let stdout = String::from_utf8_lossy(&stdout);
+    assert!(
+        stdout.contains("new.bin")
+            && stdout.contains("corpus/a.bin")
+            && stdout.contains("corpus/b.bin"),
+        "all three identical entries should land in one cluster; got {stdout:?}",
+    );
+    assert!(
+        stdout.contains("3 copies"),
+        "expected `3 copies` in cluster line; got {stdout:?}",
+    );
+}

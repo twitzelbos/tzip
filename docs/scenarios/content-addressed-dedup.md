@@ -72,25 +72,27 @@ in one pass (#183 follow-up, commit 9df2d4c).
 
 ## Dedup clusters, visualised
 
-`tzip find --duplicates` reports entries that share a SHA-256 body
-across any number of input archives — useful for sanity-checking the
-savings and for spotting data leaks (e.g. the same customer export
-accidentally landing in two tenants' snapshot paths).
+`tzip find --duplicates` groups entries by **shared LFH offset** —
+i.e. it surfaces the clusters the `--content-addressed` build pass
+already collapsed. It does NOT independently hash bodies, so a
+plain archive with no prior content-addressing reports zero
+duplicates by design. Useful for sanity-checking a build and for
+spotting unexpected cross-tenant sharing.
 
 ```sh
 tzip find --duplicates snap-2026-12-15.zip
-# cluster SHA256:8f0a... (120 entries, saved 1.8 GB):
+# lfh=0x0001_b2ac copies=120 shared=1.8GB:
 #   tenants/acme/thumbnails/u-00001.webp
 #   tenants/acme/thumbnails/u-00002.webp
 #   ...
-# cluster SHA256:3c2d... (2 entries, saved 940 MB):
+# lfh=0x7fa2_e018 copies=2 shared=940MB:
 #   artifacts/model-v12.safetensors
 #   artifacts/snapshot-latest.safetensors
 ```
 
-The output surfaces dedup savings before they hit S3 billing — and
-flags cases where two different logical paths unexpectedly share
-bytes (useful for privacy / tenancy review).
+`shared_body_bytes = comp_size × (copies − 1)` per cluster. JSON
+output (`--json`) emits `archive`, `lfh_offset`, `copies`,
+`comp_size`, `shared_body_bytes`, `entries`.
 
 ## Scale numbers
 

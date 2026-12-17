@@ -114,6 +114,17 @@ pub enum Cmd {
     /// managed via a JSON config file + PID file. Minimum viable
     /// phase 1 of #190.
     Daemon(DaemonArgs),
+
+    /// Generate a post-quantum keypair. Writes a public-key file +
+    /// a 0600-mode private-key file. Pick one of `--pq-hybrid` (for
+    /// recipient encryption) or `--sign ml-dsa` (for archive
+    /// signing). See #234.
+    Keygen(KeygenArgs),
+
+    /// Sign an archive with an ML-DSA-65 identity. Emits a
+    /// `.tzip/sig.v1` sentinel carrying the signature. Repeatable
+    /// `--identity` flags produce multi-signer archives. See #234.
+    Sign(SignArgs),
 }
 
 // ── Create ─────────────────────────────────────────────────────────────────
@@ -1927,6 +1938,13 @@ pub struct VerifyArgs {
     /// tamper detection. See #197.
     #[arg(long)]
     pub fast: bool,
+    /// #234: verify an ML-DSA-65 signature against this public-key
+    /// file. Repeatable — verify succeeds when the archive's
+    /// `.tzip/sig.v1` sentinel carries at least one signature that
+    /// passes under any of the supplied verifiers. Independent of
+    /// the v2 manifest check; both must pass for `verify` to exit 0.
+    #[arg(long, value_name = "PATH")]
+    pub signer: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -1934,6 +1952,7 @@ pub struct VerifyOptions {
     pub archive: PathBuf,
     pub password: Option<String>,
     pub fast: bool,
+    pub signers: Vec<PathBuf>,
 }
 
 impl VerifyArgs {
@@ -1945,6 +1964,7 @@ impl VerifyArgs {
                 self.password_file.as_deref(),
             )?,
             fast: self.fast,
+            signers: self.signer,
         })
     }
 }
@@ -1996,4 +2016,86 @@ pub struct DaemonArgs {
     pub quiet: bool,
     #[arg(short = 'v', long)]
     pub verbose: bool,
+}
+
+// ── Keygen (#234) ─────────────────────────────────────────────────────────
+
+/// Which kind of keypair to generate. Exactly one of `--pq-hybrid`
+/// / `--sign ml-dsa` is required; clap enforces the ArgGroup.
+#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
+pub enum SignAlgo {
+    /// ML-DSA-65 (FIPS 204). The only signing algorithm shipped in
+    /// v1 of #234; `slh-dsa` (FIPS 205) is a feature-gated follow-up.
+    MlDsa,
+}
+
+#[derive(Args, Debug)]
+#[command(group = clap::ArgGroup::new("kind").required(true).args(["pq_hybrid", "sign"]))]
+pub struct KeygenArgs {
+    /// Generate a hybrid (ML-KEM-768 + X25519) recipient keypair.
+    /// Write the public key to the first positional arg and the
+    /// private key to the second.
+    #[arg(long, group = "kind")]
+    pub pq_hybrid: bool,
+
+    /// Generate an archive-signing keypair with this algorithm.
+    #[arg(long, value_enum, value_name = "ALGO", group = "kind")]
+    pub sign: Option<SignAlgo>,
+
+    /// Path for the public-key file.
+    pub public_key_path: PathBuf,
+
+    /// Path for the private-key file. Written mode 0600 on Unix.
+    pub private_key_path: PathBuf,
+
+    #[arg(short = 'q', long)]
+    pub quiet: bool,
+}
+
+// ── Sign (#234) ──────────────────────────────────────────────────────────
+
+#[derive(Args, Debug)]
+pub struct SignArgs {
+    /// Archive to sign in place. Must be a local file.
+    pub archive: PathBuf,
+
+    /// ML-DSA-65 signing identity (private-key file). Repeatable
+    /// for multi-signer archives; each signer's signature is
+    /// appended to the shared `.tzip/sig.v1` sentinel.
+    #[arg(long, value_name = "PATH", required = true)]
+    pub identity: Vec<PathBuf>,
+
+    /// Archive password — threaded through so an existing
+    /// `.tzip/sig.v1` sentinel (if any; re-sign case) can be read
+    /// on password-protected archives. Not consulted on fresh signs.
+    #[arg(short = 'p', long)]
+    pub password: Option<String>,
+
+    #[arg(long, conflicts_with = "password")]
+    pub password_file: Option<PathBuf>,
+
+    #[arg(short = 'q', long)]
+    pub quiet: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SignOptions {
+    pub archive: PathBuf,
+    pub identities: Vec<PathBuf>,
+    pub password: Option<String>,
+    pub quiet: bool,
+}
+
+impl SignArgs {
+    pub fn into_options(self) -> Result<SignOptions> {
+        Ok(SignOptions {
+            archive: self.archive,
+            identities: self.identity,
+            password: resolve_password(
+                self.password.as_deref(),
+                self.password_file.as_deref(),
+            )?,
+            quiet: self.quiet,
+        })
+    }
 }

@@ -120,6 +120,11 @@ pub mod verify;
 pub mod ingest;
 #[path = "cmd/daemon.rs"]
 pub mod daemon;
+// #234
+#[path = "cmd/keygen.rs"]
+pub mod keygen;
+#[path = "cmd/sign.rs"]
+pub mod sign;
 #[cfg(feature = "pdf-metadata")]
 #[path = "cmd/pdf_search.rs"]
 pub mod pdf_search;

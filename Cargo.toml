@@ -190,7 +190,6 @@ ml-dsa = "0.1"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 aes-gcm = "0.10"
 hkdf = "0.12"
-pem-rfc7468 = { version = "0.7", features = ["alloc"] }
 base64 = "0.22"
 hex = "0.4"
 zeroize = "1.8"
@@ -315,6 +314,9 @@ path = "tests/cmd/daemon.rs"
 [[test]]
 name = "serve_healthz"
 path = "tests/cmd/serve_healthz.rs"
+[[test]]
+name = "pqc_sign_verify"
+path = "tests/cmd/pqc_sign_verify.rs"
 [[test]]
 name = "crash_matrix"
 path = "tests/zip/crash_matrix.rs"

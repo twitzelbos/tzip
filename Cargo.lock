@@ -2217,15 +2217,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pem-rfc7468"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88b39c9bfcfc231068454382784bb460aae594343fb030d46e9f50a645418412"
-dependencies = [
- "base64ct",
-]
-
-[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3176,7 +3167,6 @@ dependencies = [
  "parking_lot",
  "parquet",
  "pbkdf2 0.12.2",
- "pem-rfc7468",
  "ppmd-rust",
  "preflate-rs",
  "quick-xml",

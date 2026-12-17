@@ -14,7 +14,6 @@
 //!   foreach entry sorted by name:
 //!     be64(name_len) ‖ name_bytes ‖
 //!     be32(crc32) ‖ be64(uncomp_size) ‖ be64(comp_size)
-//!   be64(cdr_offset) ‖ be64(cdr_size)
 //! )
 //! ```
 //!
@@ -23,6 +22,13 @@
 //! the UTF-8 byte sequence of the name, so a signer and a verifier
 //! independently iterating the same archive always produce the same
 //! bytes.
+//!
+//! The CDR extents (`cdr_offset`, `cdr_size`) are deliberately NOT
+//! in the preimage — appending the `.tzip/sig.v1` sentinel itself
+//! shifts them, so including them would make the signature cover
+//! its own container and defeat the whole point. The entry manifest
+//! above fingerprints the content; the CRC+size tuple per entry
+//! catches any body swap.
 //!
 //! ## Why not hash every entry body?
 //!
@@ -81,15 +87,10 @@ pub fn generate_signing_keypair() -> (SigningIdentity, ArchiveVerifyingKey) {
     )
 }
 
-/// Compute the archive root hash from the list of entries + CDR
-/// extents. Entries are sorted by name before being folded into the
-/// digest, so the caller can pass them in any order.
-pub fn compute_root_hash(
-    entries: &[EntryDigestInput<'_>],
-    cdr_offset: u64,
-    cdr_size: u64,
-) -> [u8; 32] {
-    // Copy + sort so the input slice can be passed in any order.
+/// Compute the archive root hash from the list of entries.
+/// Entries are sorted by name before being folded into the digest,
+/// so the caller can pass them in any order.
+pub fn compute_root_hash(entries: &[EntryDigestInput<'_>]) -> [u8; 32] {
     let mut sorted: Vec<&EntryDigestInput<'_>> = entries.iter().collect();
     sorted.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
 
@@ -103,8 +104,6 @@ pub fn compute_root_hash(
         h.update(e.uncomp_size.to_be_bytes());
         h.update(e.comp_size.to_be_bytes());
     }
-    h.update(cdr_offset.to_be_bytes());
-    h.update(cdr_size.to_be_bytes());
     h.finalize().into()
 }
 
@@ -183,18 +182,18 @@ mod tests {
     #[test]
     fn root_hash_is_order_independent() {
         let e = fake_entries();
-        let a = compute_root_hash(&e, 1024, 128);
+        let a = compute_root_hash(&e);
         let reversed: Vec<EntryDigestInput<'static>> = e.into_iter().rev().collect();
-        let b = compute_root_hash(&reversed, 1024, 128);
+        let b = compute_root_hash(&reversed);
         assert_eq!(a, b, "root hash must be sort-order independent");
     }
 
     #[test]
     fn root_hash_sensitive_to_crc() {
         let mut e = fake_entries();
-        let a = compute_root_hash(&e, 1024, 128);
+        let a = compute_root_hash(&e);
         e[0].crc32 ^= 1;
-        let b = compute_root_hash(&e, 1024, 128);
+        let b = compute_root_hash(&e);
         assert_ne!(a, b, "root hash must change when CRC changes");
     }
 

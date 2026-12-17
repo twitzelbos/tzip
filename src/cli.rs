@@ -4,7 +4,12 @@ use clap::{ArgMatches, Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 pub use crate::method::Method;
-pub use crate::options::{Options, UserSetFlags};
+pub use crate::options::{resolve_password, Options, UserSetFlags};
+
+// #234 PQC subcommand args are defined alongside their command
+// modules to keep cli.rs under deslop-please's `long-file` cap.
+pub use crate::keygen::KeygenArgs;
+pub use crate::sign::{SignArgs, SignOptions};
 
 impl UserSetFlags {
     /// Call with the matches of the `create` or `u` subcommand.
@@ -115,15 +120,12 @@ pub enum Cmd {
     /// phase 1 of #190.
     Daemon(DaemonArgs),
 
-    /// Generate a post-quantum keypair. Writes a public-key file +
-    /// a 0600-mode private-key file. Pick one of `--pq-hybrid` (for
-    /// recipient encryption) or `--sign ml-dsa` (for archive
-    /// signing). See #234.
+    /// Generate a PQ keypair (`--pq-hybrid` recipient or `--sign
+    /// ml-dsa` signing). Writes pub + 0600 priv files. #234.
     Keygen(KeygenArgs),
 
-    /// Sign an archive with an ML-DSA-65 identity. Emits a
-    /// `.tzip/sig.v1` sentinel carrying the signature. Repeatable
-    /// `--identity` flags produce multi-signer archives. See #234.
+    /// Sign an archive with ML-DSA-65; emits `.tzip/sig.v1`.
+    /// Repeatable `--identity` makes multi-signer archives. #234.
     Sign(SignArgs),
 }
 
@@ -1525,29 +1527,6 @@ fn parse_read_jobs(raw: &str, cpu_jobs: usize) -> Result<usize> {
     Ok(n)
 }
 
-fn resolve_password(password: Option<&str>, password_file: Option<&std::path::Path>) -> Result<Option<String>> {
-    if let Some(pf) = password_file {
-        let text = std::fs::read_to_string(pf)
-            .with_context(|| format!("read password file {}", pf.display()))?;
-        let first = text.lines().next().unwrap_or("").to_string();
-        if first.is_empty() {
-            bail!("password file is empty");
-        }
-        return Ok(Some(first));
-    }
-    match password {
-        None => Ok(None),
-        Some(s) if s == "-" => {
-            let pw = rpassword::prompt_password("Password: ").context("read password")?;
-            if pw.is_empty() {
-                bail!("empty password");
-            }
-            Ok(Some(pw))
-        }
-        Some(s) => Ok(Some(s.to_string())),
-    }
-}
-
 // ── Hash ──────────────────────────────────────────────────────────────────
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -1939,10 +1918,9 @@ pub struct VerifyArgs {
     #[arg(long)]
     pub fast: bool,
     /// #234: verify an ML-DSA-65 signature against this public-key
-    /// file. Repeatable — verify succeeds when the archive's
-    /// `.tzip/sig.v1` sentinel carries at least one signature that
-    /// passes under any of the supplied verifiers. Independent of
-    /// the v2 manifest check; both must pass for `verify` to exit 0.
+    /// file. Repeatable; passes when `.tzip/sig.v1` carries any
+    /// signature matching any supplied verifier. Independent of the
+    /// v2 manifest check — both must pass for exit 0.
     #[arg(long, value_name = "PATH")]
     pub signer: Vec<PathBuf>,
 }
@@ -2018,84 +1996,5 @@ pub struct DaemonArgs {
     pub verbose: bool,
 }
 
-// ── Keygen (#234) ─────────────────────────────────────────────────────────
-
-/// Which kind of keypair to generate. Exactly one of `--pq-hybrid`
-/// / `--sign ml-dsa` is required; clap enforces the ArgGroup.
-#[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq)]
-pub enum SignAlgo {
-    /// ML-DSA-65 (FIPS 204). The only signing algorithm shipped in
-    /// v1 of #234; `slh-dsa` (FIPS 205) is a feature-gated follow-up.
-    MlDsa,
-}
-
-#[derive(Args, Debug)]
-#[command(group = clap::ArgGroup::new("kind").required(true).args(["pq_hybrid", "sign"]))]
-pub struct KeygenArgs {
-    /// Generate a hybrid (ML-KEM-768 + X25519) recipient keypair.
-    /// Write the public key to the first positional arg and the
-    /// private key to the second.
-    #[arg(long, group = "kind")]
-    pub pq_hybrid: bool,
-
-    /// Generate an archive-signing keypair with this algorithm.
-    #[arg(long, value_enum, value_name = "ALGO", group = "kind")]
-    pub sign: Option<SignAlgo>,
-
-    /// Path for the public-key file.
-    pub public_key_path: PathBuf,
-
-    /// Path for the private-key file. Written mode 0600 on Unix.
-    pub private_key_path: PathBuf,
-
-    #[arg(short = 'q', long)]
-    pub quiet: bool,
-}
-
-// ── Sign (#234) ──────────────────────────────────────────────────────────
-
-#[derive(Args, Debug)]
-pub struct SignArgs {
-    /// Archive to sign in place. Must be a local file.
-    pub archive: PathBuf,
-
-    /// ML-DSA-65 signing identity (private-key file). Repeatable
-    /// for multi-signer archives; each signer's signature is
-    /// appended to the shared `.tzip/sig.v1` sentinel.
-    #[arg(long, value_name = "PATH", required = true)]
-    pub identity: Vec<PathBuf>,
-
-    /// Archive password — threaded through so an existing
-    /// `.tzip/sig.v1` sentinel (if any; re-sign case) can be read
-    /// on password-protected archives. Not consulted on fresh signs.
-    #[arg(short = 'p', long)]
-    pub password: Option<String>,
-
-    #[arg(long, conflicts_with = "password")]
-    pub password_file: Option<PathBuf>,
-
-    #[arg(short = 'q', long)]
-    pub quiet: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct SignOptions {
-    pub archive: PathBuf,
-    pub identities: Vec<PathBuf>,
-    pub password: Option<String>,
-    pub quiet: bool,
-}
-
-impl SignArgs {
-    pub fn into_options(self) -> Result<SignOptions> {
-        Ok(SignOptions {
-            archive: self.archive,
-            identities: self.identity,
-            password: resolve_password(
-                self.password.as_deref(),
-                self.password_file.as_deref(),
-            )?,
-            quiet: self.quiet,
-        })
-    }
-}
+// `KeygenArgs` / `SignAlgo` → `src/cmd/keygen.rs`; `SignArgs` /
+// `SignOptions` → `src/cmd/sign.rs`. Re-exported at the top.

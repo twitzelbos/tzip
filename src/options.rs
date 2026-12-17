@@ -8,9 +8,42 @@
 //! feeding the `module-cycle` lint. Now the data lives here; `cli`
 //! `pub use`s it so the public API stays the same.
 
+use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
 
 use crate::method::Method;
+
+/// Resolve a `-p` / `--password-file` pair into a single `Option<String>`.
+///
+/// Lives here (not in `cli.rs`) so command modules that carry their
+/// own `--password` flag — `src/cmd/sign.rs` is the first; more will
+/// follow — can call it without creating a cli ↔ cmd cycle
+/// (deslop-please's `module-cycle` lint catches that at CI time).
+pub fn resolve_password(
+    password: Option<&str>,
+    password_file: Option<&std::path::Path>,
+) -> Result<Option<String>> {
+    if let Some(pf) = password_file {
+        let text = std::fs::read_to_string(pf)
+            .with_context(|| format!("read password file {}", pf.display()))?;
+        let first = text.lines().next().unwrap_or("").to_string();
+        if first.is_empty() {
+            bail!("password file is empty");
+        }
+        return Ok(Some(first));
+    }
+    match password {
+        None => Ok(None),
+        Some(s) if s == "-" => {
+            let pw = rpassword::prompt_password("Password: ").context("read password")?;
+            if pw.is_empty() {
+                bail!("empty password");
+            }
+            Ok(Some(pw))
+        }
+        Some(s) => Ok(Some(s.to_string())),
+    }
+}
 
 /// Tracks which auto-tunable flags came from the command line (vs took the
 /// default). Auto-tune only overrides fields marked `false` here.

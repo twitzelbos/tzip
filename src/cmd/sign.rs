@@ -28,10 +28,12 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use clap::Args;
 use std::fs;
 use std::io::{Seek, SeekFrom};
+use std::path::PathBuf;
 
-use crate::cli::SignOptions;
+use crate::options::resolve_password;
 use crate::pqc::keys::read_mldsa_priv_file;
 use crate::pqc::sig::{
     compute_root_hash, sign_root_hash, verifier_fingerprint, ArchiveVerifyingKey, EntryDigestInput,
@@ -40,6 +42,52 @@ use crate::pqc::sig::{
 use crate::reader::open_archive;
 use crate::zipformat::ReadEntry;
 use crate::zipwriter::{EncodedEntry, ZipWriter};
+
+#[derive(Args, Debug)]
+pub struct SignArgs {
+    /// Archive to sign in place. Must be a local file.
+    pub archive: PathBuf,
+
+    /// ML-DSA-65 signing identity (private-key file). Repeatable
+    /// for multi-signer archives; each signer's signature is
+    /// appended to the shared `.tzip/sig.v1` sentinel.
+    #[arg(long, value_name = "PATH", required = true)]
+    pub identity: Vec<PathBuf>,
+
+    /// Archive password — threaded through so an existing
+    /// `.tzip/sig.v1` sentinel (if any; re-sign case) can be read
+    /// on password-protected archives. Not consulted on fresh signs.
+    #[arg(short = 'p', long)]
+    pub password: Option<String>,
+
+    #[arg(long, conflicts_with = "password")]
+    pub password_file: Option<PathBuf>,
+
+    #[arg(short = 'q', long)]
+    pub quiet: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SignOptions {
+    pub archive: PathBuf,
+    pub identities: Vec<PathBuf>,
+    pub password: Option<String>,
+    pub quiet: bool,
+}
+
+impl SignArgs {
+    pub fn into_options(self) -> Result<SignOptions> {
+        Ok(SignOptions {
+            archive: self.archive,
+            identities: self.identity,
+            password: resolve_password(
+                self.password.as_deref(),
+                self.password_file.as_deref(),
+            )?,
+            quiet: self.quiet,
+        })
+    }
+}
 
 pub const SIG_SENTINEL_NAME: &str = ".tzip/sig.v1";
 

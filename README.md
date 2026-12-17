@@ -52,6 +52,7 @@ non-encrypted subset) `unzip`/macOS Archive Utility/Windows Explorer.
 - [Checking an archive (`tzip verify`)](#checking-an-archive-tzip-verify)
 - [PDF pipeline (`tzip ingest`, `tzip pdf-search`)](#pdf-pipeline-tzip-ingest-tzip-pdf-search)
 - [Running tzipd (`tzip daemon`)](#running-tzipd-tzip-daemon)
+- [Post-quantum cryptography (`tzip keygen`, `tzip sign`)](#post-quantum-cryptography-tzip-keygen-tzip-sign)
 - [Mounting archives as a filesystem (`tzip mount`)](#mounting-archives-as-a-filesystem-tzip-mount)
 - [TUI mode](#tui-mode)
 - [Benchmarks (`tzip bench`)](#benchmarks-tzip-bench)
@@ -236,6 +237,12 @@ tzip aggregate --by FIELD <ARCHIVE>…  # count-by-value, uses .tzip/facets.v1/<
 tzip jq        FILTER <ARCHIVE>…      # streamed JSON filter via jaq
 tzip query     -s SQL <ARCHIVE>…      # DuckDB SQL on .tzip/columnar.v1.parquet
 tzip pdf-search TERM <ARCHIVE>        # per-page PDF full-text index (.tzip/pdf-pages.v1); prints `file.pdf page N` per hit
+
+# Post-quantum cryptography (#234)
+tzip keygen    --pq-hybrid <PUB> <PRIV>     # ML-KEM-768 + X25519 recipient keypair
+tzip keygen    --sign ml-dsa <PUB> <PRIV>   # ML-DSA-65 signing keypair
+tzip sign      <ARCHIVE> --identity <PRIV>  # append `.tzip/sig.v1` (repeatable --identity = multi-signer)
+#   tzip verify <ARCHIVE> --signer <PUB>    (on the verify subcommand above)
 
 # Misc
 tzip mount     <ARCHIVE> <MP>         # FUSE mount an archive as a filesystem
@@ -1396,6 +1403,125 @@ runbook), see
 **Not yet.** Multi-archive URL dispatch, watch-folder ingestion
 from `tzip ingest`, and graceful SIGTERM drain are called out in
 `src/cmd/daemon.rs` as follow-ups to #190 phase 1.
+
+---
+
+## Post-quantum cryptography (`tzip keygen`, `tzip sign`)
+
+tzip ships two independent PQ features behind `tzip keygen`:
+**hybrid recipient keypairs** (ML-KEM-768 + X25519 + HKDF-SHA256 →
+AES-256-GCM — the primitives for recipient encryption) and
+**ML-DSA-65 signing keypairs** (FIPS 204, for archive signing).
+AES-256 (which `-p` / `--password` already uses) is itself
+considered PQ-safe for confidentiality — Grover's algorithm halves
+it to 128 bits — so the gap this closes is the *public-key* side.
+
+See [`docs/scenarios/pqc-release-signing.md`](docs/scenarios/pqc-release-signing.md)
+for a multi-signer OSS-release walkthrough.
+
+### Signing archives (shipping now)
+
+```
+# One-time: each maintainer generates an ML-DSA-65 keypair.
+# The private key file is written mode 0600 on Unix.
+tzip keygen --sign ml-dsa ./alice.pub ./alice.key
+tzip keygen --sign ml-dsa ./bob.pub   ./bob.key
+
+# Per release: each maintainer appends their signature.
+# Repeatable --identity on a single run also works for multi-sign.
+tzip sign release-v1.2.0.zip --identity ./alice.key
+tzip sign release-v1.2.0.zip --identity ./bob.key
+
+# Consumer side: verify. Passes when `.tzip/sig.v1` carries at
+# least one signature validating under any supplied public key.
+tzip verify release-v1.2.0.zip \
+  --signer alice.pub --signer bob.pub
+```
+
+Signatures live inside the archive at a sentinel entry
+`.tzip/sig.v1` — a small JSON payload:
+
+```json
+{
+  "version": 1,
+  "algorithm": "ml-dsa-65",
+  "root_hash": "<hex sha256 over sorted (name, crc32, uncomp_size) + CDR offset+size>",
+  "signatures": [
+    { "signer_fingerprint": "<8-byte hex>", "signature": "<base64>" }
+  ]
+}
+```
+
+The root hash covers logical content (entries + CDR layout), not
+compressed bytes — recompression at a different `-x` level or
+round-tripping through `tzip u` keeps the signature valid as long
+as every entry's `(name, crc32, uncomp_size)` stays put. Mutating
+one entry's content fails verification.
+
+Signing is a **truncate-then-append** rewrite: existing LFHs +
+entry bodies stay at their original offsets; only the CDR + EOCD
+is re-serialised and the fresh sentinel LFH + body appended. Fast
+on large archives — proportional to CDR size, not archive size.
+
+`tzip verify` without `--signer` only checks the v2 manifest
+(#188). With `--signer`, both the manifest check and the
+signature check must pass for exit 0.
+
+### Recipient encryption (primitives shipped, CLI wiring in a follow-up)
+
+The hybrid KEM primitives and wire-format extra ID (`0x7A69`,
+`TZIP_PQ_WRAP_EXTRA_ID` in `src/zip/zipformat.rs`) landed in #235,
+and `tzip keygen --pq-hybrid` generates the keypairs:
+
+```
+tzip keygen --pq-hybrid ./bob.pub ./bob.key
+```
+
+But the `--recipient <PUB>` flag on `tzip create` / `tzip u` /
+`tzip ingest` and `--identity <PRIV>` on the reader side (`cat`,
+`x`, `grep`, `mount`) are a focused follow-up PR, not yet in main.
+For **encrypted archives today**, use `-p` / `--password` — AES-256
+AE-2 is already PQ-safe for confidentiality.
+
+### Cross-tool compatibility
+
+| Reader | Behaviour on a signed archive |
+|---|---|
+| `tzip verify --signer` | Validates signatures, exit 0/1 |
+| `tzip ls` / `tzip cat` / `tzip x` | `.tzip/sig.v1` listed as a normal entry; extraction unchanged |
+| `unzip -l` / 7-Zip / macOS Archive Utility | Lists everything; extracts the sentinel as a regular JSON file (ignore it) |
+
+The archive stays spec-conformant. PQ-unaware consumers get the
+same archive they would have gotten without signing; PQ-aware
+consumers get verification. No fork in the release artifact.
+
+### Crates
+
+Pure RustCrypto, no `liboqs` FFI:
+
+- [`ml-kem`](https://docs.rs/ml-kem) — FIPS 203 KEM primitives (used by the hybrid KEM)
+- [`ml-dsa`](https://docs.rs/ml-dsa) — FIPS 204 signing primitives
+- [`x25519-dalek`](https://docs.rs/x25519-dalek) — classical half of the hybrid KEM
+- [`aes-gcm`](https://docs.rs/aes-gcm), [`hkdf`](https://docs.rs/hkdf), [`sha2`](https://docs.rs/sha2)
+
+Lives under `src/zip/pqc/{mod,kem,sig,keys}.rs` (physically under
+`src/zip/` to keep `src/` under deslop-please's `wide-directory`
+cap; imported as `crate::pqc::*`).
+
+### Not yet shipped
+
+Called out so operators know what the follow-up PRs will bring:
+
+- **`--recipient` / `--identity`** CLI wiring for actual
+  encrypt-on-create / decrypt-on-read (next PR; primitives are
+  already in).
+- **`slh-dsa`** (FIPS 205, hash-based) behind a feature flag — for
+  threat models that dismiss lattice assumptions.
+- **Keychain / HSM** key storage. Keys are files on disk for v1.
+- **X-Wing** adoption. The CFRG X-Wing draft is still at -11 and
+  not wire-stable; we're hand-composing ML-KEM + X25519 → HKDF
+  ourselves until the RFC finalizes, then swapping in [RustCrypto's
+  `x-wing` crate](https://docs.rs/x-wing).
 
 ---
 

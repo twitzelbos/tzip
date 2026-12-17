@@ -329,8 +329,8 @@ mod tests {
         let f = Facet::parse(&blob).unwrap();
         // 3 records total; 2 of status 200, 1 of 500.
         assert_eq!(f.total, 3);
-        assert_eq!(*f.counts.get(b"200".as_ref()).unwrap(), 2);
-        assert_eq!(*f.counts.get(b"500".as_ref()).unwrap(), 1);
+        assert_eq!(*f.counts.get(&b"200"[..]).unwrap(), 2);
+        assert_eq!(*f.counts.get(&b"500"[..]).unwrap(), 1);
     }
 
     #[test]
@@ -362,7 +362,7 @@ mod tests {
         b.add_body(br#"{"optional": null}"#);
         let blob = b.finish().unwrap();
         let f = Facet::parse(&blob).unwrap();
-        assert_eq!(*f.counts.get(b"yes".as_ref()).unwrap(), 1);
+        assert_eq!(*f.counts.get(&b"yes"[..]).unwrap(), 1);
         assert_eq!(*f.counts.get(MISSING_VALUE).unwrap(), 2);
     }
 

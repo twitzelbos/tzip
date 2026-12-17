@@ -4,7 +4,12 @@ use clap::{ArgMatches, Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 pub use crate::method::Method;
-pub use crate::options::{Options, UserSetFlags};
+pub use crate::options::{resolve_password, Options, UserSetFlags};
+
+// #234 PQC subcommand args are defined alongside their command
+// modules to keep cli.rs under deslop-please's `long-file` cap.
+pub use crate::keygen::KeygenArgs;
+pub use crate::sign::{SignArgs, SignOptions};
 
 impl UserSetFlags {
     /// Call with the matches of the `create` or `u` subcommand.
@@ -114,6 +119,14 @@ pub enum Cmd {
     /// managed via a JSON config file + PID file. Minimum viable
     /// phase 1 of #190.
     Daemon(DaemonArgs),
+
+    /// Generate a PQ keypair (`--pq-hybrid` recipient or `--sign
+    /// ml-dsa` signing). Writes pub + 0600 priv files. #234.
+    Keygen(KeygenArgs),
+
+    /// Sign an archive with ML-DSA-65; emits `.tzip/sig.v1`.
+    /// Repeatable `--identity` makes multi-signer archives. #234.
+    Sign(SignArgs),
 }
 
 // ── Create ─────────────────────────────────────────────────────────────────
@@ -1514,29 +1527,6 @@ fn parse_read_jobs(raw: &str, cpu_jobs: usize) -> Result<usize> {
     Ok(n)
 }
 
-fn resolve_password(password: Option<&str>, password_file: Option<&std::path::Path>) -> Result<Option<String>> {
-    if let Some(pf) = password_file {
-        let text = std::fs::read_to_string(pf)
-            .with_context(|| format!("read password file {}", pf.display()))?;
-        let first = text.lines().next().unwrap_or("").to_string();
-        if first.is_empty() {
-            bail!("password file is empty");
-        }
-        return Ok(Some(first));
-    }
-    match password {
-        None => Ok(None),
-        Some(s) if s == "-" => {
-            let pw = rpassword::prompt_password("Password: ").context("read password")?;
-            if pw.is_empty() {
-                bail!("empty password");
-            }
-            Ok(Some(pw))
-        }
-        Some(s) => Ok(Some(s.to_string())),
-    }
-}
-
 // ── Hash ──────────────────────────────────────────────────────────────────
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
@@ -1927,6 +1917,12 @@ pub struct VerifyArgs {
     /// tamper detection. See #197.
     #[arg(long)]
     pub fast: bool,
+    /// #234: verify an ML-DSA-65 signature against this public-key
+    /// file. Repeatable; passes when `.tzip/sig.v1` carries any
+    /// signature matching any supplied verifier. Independent of the
+    /// v2 manifest check — both must pass for exit 0.
+    #[arg(long, value_name = "PATH")]
+    pub signer: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -1934,6 +1930,7 @@ pub struct VerifyOptions {
     pub archive: PathBuf,
     pub password: Option<String>,
     pub fast: bool,
+    pub signers: Vec<PathBuf>,
 }
 
 impl VerifyArgs {
@@ -1945,6 +1942,7 @@ impl VerifyArgs {
                 self.password_file.as_deref(),
             )?,
             fast: self.fast,
+            signers: self.signer,
         })
     }
 }
@@ -1997,3 +1995,6 @@ pub struct DaemonArgs {
     #[arg(short = 'v', long)]
     pub verbose: bool,
 }
+
+// `KeygenArgs` / `SignAlgo` → `src/cmd/keygen.rs`; `SignArgs` /
+// `SignOptions` → `src/cmd/sign.rs`. Re-exported at the top.

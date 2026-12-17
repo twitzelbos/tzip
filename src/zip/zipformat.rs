@@ -33,6 +33,32 @@ pub const TZIP_HASH_EXTRA_ID: u16 = 0x7A68;
 pub const TZIP_HASH_ALGO_MD5: u8 = 1;
 pub const TZIP_HASH_ALGO_SHA256: u8 = 2;
 
+/// tzip-native extra field: post-quantum per-recipient key wrap set
+/// for one encrypted entry (#234). Picked outside the APPNOTE
+/// well-known range so other ZIP tools ignore the extra cleanly.
+/// The entry stays stored with method 99 + the `encrypted` general-
+/// purpose flag bit set, so plain `unzip` surfaces it as encrypted
+/// (and fails at decrypt time — correct — since there's no password
+/// to feed it). Layout of the extra field's body:
+///
+/// ```text
+///   [ u8 version = 1 ]
+///   [ u8 n_recipients ]
+///   [ RecipientWrap × n_recipients ]
+///
+///   RecipientWrap :=
+///     [ 32B x25519_ephemeral_pub ]
+///     [ 1088B ml_kem_768_ciphertext ]
+///     [ 12B aes_gcm_wrap_nonce ]
+///     [ 48B wrapped_data_key_with_gcm_tag ]  // 32B key + 16B tag
+/// ```
+///
+/// The AES-256-GCM body ciphertext itself starts with a 12-byte
+/// nonce prefix, then the ciphertext body, then a 16-byte tag — no
+/// separate field needed since GCM output is self-delimited at the
+/// known entry `comp_size` boundary.
+pub const TZIP_PQ_WRAP_EXTRA_ID: u16 = 0x7A69;
+
 /// Storage method 65533 — tzip-native "pdf-preflated" payload
 /// (#181). Entry body is a zstd-compressed tzip-native blob
 /// carrying the splice-out PDF + per-stream preflate corrections;

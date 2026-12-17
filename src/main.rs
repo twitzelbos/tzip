@@ -6,7 +6,7 @@
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches};
 
-use tzip::{aggregate, bench, cli, daemon, diff, find, grep, hash, ingest, jq, mount, pipeline, query, reader, serve, tail, update, update_http, update_s3, verify};
+use tzip::{aggregate, bench, cli, daemon, diff, find, grep, hash, ingest, jq, keygen, mount, pipeline, query, reader, serve, sign, tail, update, update_http, update_s3, verify};
 #[cfg(feature = "pdf-metadata")]
 use tzip::pdf_search;
 
@@ -95,6 +95,11 @@ fn main() -> Result<()> {
             )
         }
         cli::Cmd::Daemon(args) => daemon::run(args),
+        cli::Cmd::Keygen(args) => keygen::run(args),
+        cli::Cmd::Sign(args) => {
+            let code = sign::run(args.into_options()?)?;
+            std::process::exit(code);
+        }
     }
 }
 

@@ -61,7 +61,18 @@ pub fn run(opts: VerifyOptions) -> Result<i32> {
                 "tzip verify: archive carries no {} — nothing to check.",
                 MANIFEST_V2_ENTRY_NAME,
             );
-            return Ok(0);
+            // #234: the v2 manifest check is additive, but
+            // --signer still applies even on archives that predate
+            // the manifest — fall through to the signer path so
+            // an unsigned archive fails the signer check loudly
+            // instead of silently returning 0.
+            drop(arch);
+            let sig_exit = if !opts.signers.is_empty() {
+                verify_signatures(&spec, &opts)?
+            } else {
+                0
+            };
+            return Ok(sig_exit);
         }
     };
 
@@ -231,18 +242,145 @@ pub fn run(opts: VerifyOptions) -> Result<i32> {
         }
     }
 
-    if hard_finding_count == 0 {
+    // #234: --signer path. Independent of the v2 manifest check;
+    // both must pass for an overall OK. Short-circuit the "no
+    // --signer passed" case so plain `tzip verify` is unchanged.
+    let sig_exit = if !opts.signers.is_empty() {
+        verify_signatures(&spec, &opts)?
+    } else {
+        0
+    };
+
+    let manifest_exit = if hard_finding_count == 0 {
         println!(
             "tzip verify: OK — {} segment(s) accounted for, generation {}.",
             manifest.non_manifest_segment_count(),
             manifest.generation(),
         );
-        Ok(0)
+        0
     } else {
         eprintln!(
             "tzip verify: {} disagreement(s) between manifest and CDR.",
             hard_finding_count
         );
-        Ok(1)
+        1
+    };
+    Ok(manifest_exit.max(sig_exit))
+}
+
+/// Returns the overall exit code for the signature check: 0 on
+/// success, 1 if no signature in the archive verified under any of
+/// the supplied signers.
+fn verify_signatures(spec: &str, opts: &VerifyOptions) -> Result<i32> {
+    use crate::pqc::keys::read_mldsa_pub_file;
+    use crate::pqc::sig::{
+        compute_root_hash, verifier_fingerprint, verify_root_hash, EntryDigestInput,
+    };
+    use crate::sign::{SigSentinel, SIG_SENTINEL_NAME};
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+
+    let mut arch = open_archive(spec)
+        .with_context(|| format!("re-open archive {} for sig verify", spec))?;
+    if let Some(pw) = opts.password.as_deref() {
+        arch.attach_password(pw.to_string());
     }
+
+    let sentinel_idx = match arch.lookup_entry_idx(SIG_SENTINEL_NAME) {
+        Some(i) => i,
+        None => {
+            eprintln!(
+                "tzip verify: --signer given but archive carries no {} sentinel.",
+                SIG_SENTINEL_NAME,
+            );
+            return Ok(1);
+        }
+    };
+    let mut body: Vec<u8> = Vec::new();
+    arch.stream_entry_to(sentinel_idx, opts.password.as_deref(), &mut body)
+        .with_context(|| format!("read {}", SIG_SENTINEL_NAME))?;
+    let sentinel: SigSentinel = serde_json::from_slice(&body)
+        .with_context(|| format!("decode {} JSON", SIG_SENTINEL_NAME))?;
+
+    if sentinel.algorithm != "ml-dsa-65" {
+        eprintln!(
+            "tzip verify: unsupported signature algorithm `{}` in {} (expected `ml-dsa-65`)",
+            sentinel.algorithm, SIG_SENTINEL_NAME,
+        );
+        return Ok(1);
+    }
+
+    // Compute current root hash and cross-check against the
+    // sentinel's claim.
+    let snapshot: Vec<_> = arch
+        .iter_entries()
+        .filter(|e| e.name != SIG_SENTINEL_NAME)
+        .cloned()
+        .collect();
+    let inputs: Vec<EntryDigestInput<'_>> = snapshot
+        .iter()
+        .map(|e| EntryDigestInput {
+            name: &e.name,
+            crc32: e.crc32,
+            uncomp_size: e.uncomp_size,
+            comp_size: e.comp_size,
+        })
+        .collect();
+    let root = compute_root_hash(&inputs);
+    if hex::encode(root) != sentinel.root_hash {
+        eprintln!(
+            "tzip verify: root_hash mismatch — archive hashes to {} but \
+             {} claims {}",
+            hex::encode(root),
+            SIG_SENTINEL_NAME,
+            sentinel.root_hash,
+        );
+        return Ok(1);
+    }
+
+    // Load each --signer file and build a (fingerprint, verifier)
+    // table so each sentinel signature only has to look up its
+    // matching verifier by fingerprint — avoids N·M verifies.
+    let mut want: std::collections::HashMap<String, crate::pqc::sig::ArchiveVerifyingKey> =
+        std::collections::HashMap::new();
+    for p in &opts.signers {
+        let vk = read_mldsa_pub_file(p)
+            .with_context(|| format!("read --signer {}", p.display()))?;
+        want.insert(hex::encode(verifier_fingerprint(&vk)), vk);
+    }
+
+    let mut matched = 0usize;
+    for rec in &sentinel.signatures {
+        let Some(vk) = want.get(&rec.signer_fingerprint) else {
+            continue;
+        };
+        let sig_bytes = B64
+            .decode(rec.signature.as_bytes())
+            .with_context(|| format!("decode signature base64 for {}", rec.signer_fingerprint))?;
+        match verify_root_hash(vk, &root, &sig_bytes) {
+            Ok(()) => {
+                matched += 1;
+                println!(
+                    "tzip verify: signature OK — signer {} ({})",
+                    rec.signer_fingerprint, sentinel.algorithm,
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "tzip verify: signature FAIL — signer {} ({}): {}",
+                    rec.signer_fingerprint, sentinel.algorithm, e,
+                );
+                return Ok(1);
+            }
+        }
+    }
+    if matched == 0 {
+        eprintln!(
+            "tzip verify: {} carries {} signature(s) but none matched any \
+             --signer fingerprint supplied.",
+            SIG_SENTINEL_NAME,
+            sentinel.signatures.len(),
+        );
+        return Ok(1);
+    }
+    Ok(0)
 }

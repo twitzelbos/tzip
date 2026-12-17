@@ -51,6 +51,16 @@ pub mod zipwriter;
 #[path = "zip/sentinel.rs"]
 pub mod sentinel;
 
+// #234: post-quantum cryptography (hybrid recipient encryption +
+// ML-DSA archive signing). Primitives + keygen/sign/verify
+// subcommands; pipeline + reader integration is incremental.
+// Physically lives under `src/zip/pqc/` so `src/` doesn't trip
+// deslop-please's `wide-directory` lint; the crypto primitives
+// are generic (not zip-specific) so we keep the `crate::pqc`
+// import path via `#[path]`.
+#[path = "zip/pqc/mod.rs"]
+pub mod pqc;
+
 // ── Index features (`src/index/`) ─────────────────────────────────────────
 #[path = "index/aggregate.rs"]
 pub mod aggregate;
@@ -115,6 +125,11 @@ pub mod verify;
 pub mod ingest;
 #[path = "cmd/daemon.rs"]
 pub mod daemon;
+// #234
+#[path = "cmd/keygen.rs"]
+pub mod keygen;
+#[path = "cmd/sign.rs"]
+pub mod sign;
 #[cfg(feature = "pdf-metadata")]
 #[path = "cmd/pdf_search.rs"]
 pub mod pdf_search;

@@ -180,6 +180,21 @@ jaq-core = "3"
 jaq-std = "3"
 jaq-json = "2"
 
+# #234: post-quantum recipient encryption + archive signing.
+# Hybrid KEM (ML-KEM-768 + X25519 → HKDF-SHA256 → AES-256-GCM key)
+# built from pure-RustCrypto primitives rather than the still-draft
+# X-Wing crate, so the wire format doesn't track an unstable spec.
+# See src/pqc/ for the composition.
+ml-kem = "0.2"
+ml-dsa = "0.1"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+aes-gcm = "0.10"
+hkdf = "0.12"
+base64 = "0.22"
+hex = "0.4"
+zeroize = "1.8"
+rand_core = "0.6"
+
 # Linux io_uring reader (optional, behind the `io-uring` feature) +
 # FUSE3 for `tzip mount`. `fuser` only compiles on Linux.
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -299,6 +314,9 @@ path = "tests/cmd/daemon.rs"
 [[test]]
 name = "serve_healthz"
 path = "tests/cmd/serve_healthz.rs"
+[[test]]
+name = "pqc_sign_verify"
+path = "tests/cmd/pqc_sign_verify.rs"
 [[test]]
 name = "crash_matrix"
 path = "tests/zip/crash_matrix.rs"

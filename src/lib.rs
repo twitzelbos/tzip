@@ -51,6 +51,11 @@ pub mod zipwriter;
 #[path = "zip/sentinel.rs"]
 pub mod sentinel;
 
+// #234: post-quantum cryptography (hybrid recipient encryption +
+// ML-DSA archive signing). Primitives + keygen/sign/verify
+// subcommands; pipeline + reader integration is incremental.
+pub mod pqc;
+
 // ── Index features (`src/index/`) ─────────────────────────────────────────
 #[path = "index/aggregate.rs"]
 pub mod aggregate;

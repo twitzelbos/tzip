@@ -95,8 +95,10 @@ for pre-filtering by date / counterparty before the full-text hit:
 
 ```sh
 # Only 2019-Q3 Acme-era filings, with term hits
-tzip jq 'select(.counterparty == "Acme" and .quarter == "2019-Q3") | .entry' filings.zip \
-  | xargs -I{} tzip grep --path {} 'material adverse change' filings.zip
+# (jq picks the entries; --include globs restrict grep to that subset)
+for p in $(tzip jq 'select(.counterparty == "Acme" and .quarter == "2019-Q3") | .entry' filings.zip); do
+  tzip grep --include "$p" 'material adverse change' filings.zip
+done
 ```
 
 ## Features at work

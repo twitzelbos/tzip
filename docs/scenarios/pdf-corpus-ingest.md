@@ -69,7 +69,7 @@ and every query below works on their laptop too.
 
 ```sh
 # What's in the corpus?
-tzip sql corpus.zip "SELECT year, COUNT(*) FROM pdf_paper GROUP BY year"
+tzip query corpus.zip -s "SELECT year, COUNT(*) FROM pdf_paper GROUP BY year"
 
 # Papers from a given venue since 2023
 tzip jq 'select(.year > 2023 and .venue == "NeurIPS")' corpus.zip
@@ -101,14 +101,15 @@ tzip grep 'gradient[- ]boosted trees?' corpus.zip
 
 ### Dedup savings
 
-`tzip find --duplicates corpus.zip` reports content-addressed
-clusters — entries that share a SHA-256 body. In a corpus pulled
-by multiple people over a decade, 15–25% body-byte savings is
-routine, before preflate:
+After an ingest pass with `--dedup`, `tzip find --duplicates` lists
+the clusters that share one LFH offset (i.e. one on-disk body
+materialised as N logical entries). In a corpus pulled by multiple
+people over a decade, 15–25% body-byte savings is routine, before
+preflate:
 
 ```sh
 tzip find --duplicates corpus.zip
-# cluster SHA256:abc123... (3 entries, saved 4.1 MB):
+# lfh=0x0003_a7e0 copies=3 shared=4.1MB:
 #   papers/arxiv/1906.02762.pdf
 #   papers/journal-reprints/jmlr-2019-vaswani.pdf
 #   papers/mirrors/attention-is-all-you-need.pdf
@@ -151,7 +152,7 @@ tzip ingest corpus.zip ./inbox/2026-12/ --dedup -x 9
 - `.tzip/pdf-pages.v1` — per-page full-text segment; drives `pdf-search`
   and `grep` page pruning (#182)
 - `.tzip/columnar.v1.parquet` — queryable metadata, read by
-  `tzip sql` / `tzip jq` / `tzip aggregate`
+  `tzip query` / `tzip jq` / `tzip aggregate`
 - `METHOD_TZIP_PDF_PREFLATE = 65533` in `src/zip/zipformat.rs` — the
   reserved storage method for preflated PDF streams (#181)
 - Content-addressed dedup via shared LFH offsets (#183)

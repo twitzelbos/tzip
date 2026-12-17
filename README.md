@@ -49,6 +49,9 @@ non-encrypted subset) `unzip`/macOS Archive Utility/Windows Explorer.
 - [SQL via the DuckDB CLI (`tzip query`)](#sql-via-the-duckdb-cli-tzip-query)
 - [Finding entries across archives (`tzip find`)](#finding-entries-across-archives-tzip-find)
 - [Diffing archives (`tzip diff`)](#diffing-archives-tzip-diff)
+- [Checking an archive (`tzip verify`)](#checking-an-archive-tzip-verify)
+- [PDF pipeline (`tzip ingest`, `tzip pdf-search`)](#pdf-pipeline-tzip-ingest-tzip-pdf-search)
+- [Running tzipd (`tzip daemon`)](#running-tzipd-tzip-daemon)
 - [Mounting archives as a filesystem (`tzip mount`)](#mounting-archives-as-a-filesystem-tzip-mount)
 - [TUI mode](#tui-mode)
 - [Benchmarks (`tzip bench`)](#benchmarks-tzip-bench)
@@ -215,25 +218,29 @@ tzip 0.2 uses subcommands:
 # Archive write side
 tzip create    <ARCHIVE> <PATHS>...   # create a new archive
 tzip u         <ARCHIVE> [PATHS]...   # update: add / replace / delete entries
+tzip ingest    <ARCHIVE> <PATHS>...   # one-command PDF corpus archiving (metadata + full-text + preflate + dedup)
 
 # Archive read side
 tzip ls        <ARCHIVE>              # list entries
 tzip cat       <ARCHIVE> <NAME>       # stream one entry to stdout
 tzip x         <ARCHIVE> [NAMES]...   # extract (whole archive or selected names)
-tzip find      <ARCHIVE>...           # list entries matching name / size / mtime
+tzip find      <ARCHIVE>...           # list entries matching name / size / mtime (+ --duplicates)
 tzip tail      <ARCHIVE>...           # last N entries by CDR position or mtime
 tzip diff      <A> <B>                # CDR-level diff between two archives
 tzip hash      <ARCHIVE>              # crc32 / md5 / sha256 of entries
+tzip verify    <ARCHIVE>              # cross-check .tzip/manifest.v2.json against the real CDR
 
 # Search / analytics (optional index entries)
-tzip grep      PATTERN <ARCHIVE>...   # literal/regex search, uses .tzip/terms.v1
+tzip grep      PATTERN <ARCHIVE>...   # literal/regex search, uses .tzip/terms.v1; per-page pruning on PDF entries via .tzip/pdf-pages.v1
 tzip aggregate --by FIELD <ARCHIVE>…  # count-by-value, uses .tzip/facets.v1/<field>
 tzip jq        FILTER <ARCHIVE>…      # streamed JSON filter via jaq
 tzip query     -s SQL <ARCHIVE>…      # DuckDB SQL on .tzip/columnar.v1.parquet
+tzip pdf-search TERM <ARCHIVE>        # per-page PDF full-text index (.tzip/pdf-pages.v1); prints `file.pdf page N` per hit
 
 # Misc
 tzip mount     <ARCHIVE> <MP>         # FUSE mount an archive as a filesystem
-tzip serve     <ARCHIVE> --serve-protocol tzip-v1   # HTTP server; stack --serve-protocol s3-subset for writes
+tzip serve     <ARCHIVE> --serve-protocol tzip-v1   # HTTP server; stack --serve-protocol s3-subset for writes; `GET /healthz` always on
+tzip daemon                           # long-lived tzipd: JSON config + PID file wrapping `tzip serve`
 tzip bench     [CORPUS]               # benchmarks against 7z / zip / unzip
 ```
 
@@ -298,6 +305,17 @@ remote archives, `-q`, `-v`, plus `cat`'s `<NAME>` positional and
 | `--sort` | off | Deterministic order — same inputs produce byte-identical archives (STORE mode; AES randomizes salt so byte-identical AES output requires additional work) |
 | `--exclude <GLOB>` | none | Repeatable simple glob (`*` `?`) matched against the archive path |
 
+#### PDF + dedup indexing
+
+Available on `create` and on `u` for backfill; `tzip ingest` wraps the three PDF flags on by default when the matching features are built.
+
+| flag | default | meaning |
+|---|---|---|
+| `--pdf-metadata` | off | Extract DOI / title / authors / year / abstract etc. from each PDF into `.tzip/columnar.v1.parquet` (and `pdf_paper` schema). Queryable via `tzip query` / `tzip jq` / `tzip aggregate`. Requires the `pdf-metadata` Cargo feature (built in on release binaries). See [#182](https://github.com/twitzelbos/tzip/issues/182). |
+| `--pdf-fulltext` | off | Build a per-page inverted term index at `.tzip/pdf-pages.v1`. Drives `tzip pdf-search` and lets `tzip grep` on PDF entries prune non-matching pages before decoding. Needs the `pdf-metadata` feature at build to extract text. On `tzip u`, appends a `.segN` segment instead of rebuilding. See [#182](https://github.com/twitzelbos/tzip/issues/182). |
+| `--pdf-recompress` | off | Decode each PDF's inner `FlateDecode` streams, re-deflate at your `-x` level, store under tzip-native method 65533 (`METHOD_TZIP_PDF_PREFLATE`). Extract is byte-identical. Typical whole-archive shrink 8–15% on PDF-heavy corpora; non-tzip readers reject the entry. Requires the `pdf-preflate` Cargo feature. See [#181](https://github.com/twitzelbos/tzip/issues/181). |
+| `--content-addressed` | off | Entries with the same SHA-256 body share a single LFH offset in the archive. On `tzip u`, deduplicates new entries against **kept + new**. Works on `s3://` targets too (shared-offset composition on the server). See [#183](https://github.com/twitzelbos/tzip/issues/183). |
+
 **Update subcommand (ZIP only; `tzip u`)**
 
 | flag | default | meaning |
@@ -306,6 +324,8 @@ remote archives, `-q`, `-v`, plus `cat`'s `<NAME>` positional and
 | `--atomic` | off | Force rebuild-to-temp + atomic rename. Without it, pure-add updates are applied in place via truncate-append + an on-disk undo file. |
 | `--resume-upload-id <ID>` | | **`s3://` target only.** Resume an interrupted multipart upload by the `UploadId` printed in tzip's prior failure message. Queries `ListParts`, skips parts already uploaded, resumes from the next part number. Inputs MUST match the original run byte-for-byte or the composed object will be corrupt — pair with `--verify-resume` to check. |
 | `--verify-resume` | off | **With `--resume-upload-id` only.** MD5-checks each resumed Phase-B tail part by regenerating its bytes locally and comparing to the `ListParts`-reported ETag. Any mismatch aborts before `CompleteMultipartUpload`, so a resume against drifted inputs (edited new-entry file, different `-m`) fails loudly instead of silently composing garbage. SSE-C / SSE-KMS encrypted parts can't be verified this way yet (ETag isn't MD5 there); future work tracks under [#123](https://github.com/twitzelbos/tzip/issues/123). |
+| `--content-addressed` | off | Same semantics as on `create`, but the dedup pool spans kept + new entries. Works against `s3://` targets (CompleteMPU + If-Match). |
+| `--pdf-fulltext` | off | Appends a per-page full-text segment for the newly added PDFs. Existing segments stay in place; a reader merges them transparently. |
 
 See [Update mode](#update-mode) for the two-mode design (append vs rebuild) and the crash-recovery story.
 
@@ -665,6 +685,12 @@ path. The HTTP(S) and S3 code paths use `Range` requests to pull just the
 bytes they need — one GET for the EOCD (~65 KiB at the tail), one for
 the central directory, one more per entry you actually `cat` or extract.
 
+HttpSource opens with a single **suffix-range probe** (`Range:
+bytes=-65536`) that collapses the EOCD + ZIP64 locator + CDR tail into
+one GET when the CDR fits. Falls back to HEAD + explicit range if the
+origin doesn't honour suffix ranges. See
+[#206](https://github.com/twitzelbos/tzip/issues/206).
+
 ```
 # List the entries in a ZIP sitting at a URL.
 tzip ls https://example.com/releases/archive.zip
@@ -815,6 +841,26 @@ Behaviour worth knowing:
 | `-p`, `--password` / `--password-file` | — | Decrypt AES / ZipCrypto entries on entry URLs. |
 | `-j`, `--threads N` | `8` | Concurrent requests. |
 | `-v` / `-q` | — | Log every request / hide the startup URL. |
+
+### Health endpoint (`GET /healthz`)
+
+Always on, regardless of `--serve-protocol`. Returns 200 + JSON when
+the archive snapshot opens, 503 + JSON error otherwise — orchestrators
+wire the status code into out-of-pool actions ([#190
+phase 2](https://github.com/twitzelbos/tzip/issues/190)):
+
+```json
+// 200 OK
+{"status":"ok","archive":"huge.zip","uptime_seconds":4817,"protocols":["tzip-v1","s3-subset"],"read_only":false}
+
+// 503 Service Unavailable
+{"status":"unhealthy","archive":"huge.zip","uptime_seconds":4817,"protocols":["tzip-v1"],"read_only":true,"error":"opening archive /srv/mirror/current.zip: No such file or directory"}
+```
+
+HAProxy / NGINX / Kubernetes probe this and pull the node out of
+rotation on 503. For a full fleet pattern (systemd unit, HAProxy
+config, blue/green rotation), see
+[docs/scenarios/tzipd-fleet-serving.md](docs/scenarios/tzipd-fleet-serving.md).
 
 ## Searching across many archives (`tzip grep`)
 
@@ -1128,6 +1174,7 @@ Flags:
 | `--since DATE` / `--until DATE` | mtime range, `YYYY-MM-DD` (UTC). |
 | `--names-only` | One `archive:entry` per line, nothing else. |
 | `--json` | JSONL with `archive`, `entry`, `size`, `compressed_size`, `method`, `encrypted`, `mtime`, `crc32`. |
+| `--duplicates` | Group entries by shared **LFH offset** and report clusters of 2+ entries pointing at the same body. Surfaces the on-disk savings from a prior `--content-addressed` build; `shared_body_bytes = comp_size × (copies − 1)` per cluster. Sentinel `.tzip/` entries are skipped so the report leads with real payload. Does NOT independently hash bodies — a plain-ZIP archive with no content-addressing will report no duplicates, by design. |
 
 S3 bucket-globbing is the same as `tzip grep`: prefix expansion via
 ListObjectsV2. Local shell globs are handled by your shell. `find` has
@@ -1206,6 +1253,152 @@ and per-reader manifest consultation remain as #188 follow-ups.
 
 ---
 
+## PDF pipeline (`tzip ingest`, `tzip pdf-search`)
+
+tzip ships a focused PDF-corpus pipeline that bundles metadata
+extraction, per-page full-text indexing, inner-stream preflate
+recompression, and content-addressed dedup — all driven off the
+same `.tzip/*` sidecar sentinels the rest of the read surface
+already understands.
+
+### `tzip ingest` — one-command corpus build
+
+Walks the input paths, extracts PDF metadata into a columnar
+sidecar, builds the per-page full-text index, re-compresses PDF
+inner streams, and content-addressed-dedups bodies — in one pass.
+Append-mode when the archive already exists.
+
+```
+tzip ingest corpus.zip ./papers/ --dedup -x 9
+```
+
+With the `pdf-metadata` and `pdf-preflate` features built (release
+binaries ship with both), the defaults are:
+
+- **Metadata** → `.tzip/columnar.v1.parquet` (`pdf_paper` schema:
+  DOI, title, authors, year, venue, abstract).
+- **Full-text** → `.tzip/pdf-pages.v1` per-page inverted index.
+- **Preflate** → inner `FlateDecode` streams re-deflated at `-x`,
+  stored under tzip-native method 65533; extract is byte-identical.
+- **Dedup** (`--dedup`) → entries with the same SHA-256 body share
+  one LFH offset.
+
+Opt out per-run with `--no-pdf-recompress`, `--no-pdf-fulltext`,
+or drop `--dedup`. The same flags are available independently on
+`tzip create` and `tzip u` for integration with existing pipelines
+([PDF + dedup indexing](#pdf--dedup-indexing)).
+
+### `tzip pdf-search` — per-page full-text
+
+Searches the `.tzip/pdf-pages.v1` index built by
+`--pdf-fulltext`. Prints one line per hit:
+
+```
+tzip pdf-search "gradient boosting" corpus.zip
+# → papers/2019-friedman.pdf page 3
+#   papers/2019-friedman.pdf page 17
+#   papers/2023-chen-xgboost.pdf page 1
+```
+
+### `tzip grep` on PDFs — page pruning
+
+When an entry carries `.tzip/pdf-pages.v1`, `tzip grep` on that
+entry **prunes** non-matching pages before decoding. A regex with
+a literal token is restricted to pages whose term index lists it;
+a page-less entry is skipped entirely. Output carries a `page N:`
+tag per hit. Regexes without literal tokens fall back to full
+scan.
+
+### Combining
+
+```
+# Metadata + full-text query over the corpus — body-free
+tzip query corpus.zip -s "SELECT year, COUNT(*) FROM pdf_paper GROUP BY year"
+tzip jq 'select(.year > 2023 and .venue == "NeurIPS") | .entry' corpus.zip
+tzip pdf-search "gradient boosting" corpus.zip
+
+# Only 2024 Acme-counterparty filings matching a term
+# (jq picks the entries; --include globs restrict grep to that subset)
+for p in $(tzip jq 'select(.counterparty == "Acme" and .year == 2024) | .entry' corpus.zip); do
+  tzip grep --include "$p" 'material adverse change' corpus.zip
+done
+```
+
+See [docs/scenarios/pdf-corpus-ingest.md](docs/scenarios/pdf-corpus-ingest.md),
+[docs/scenarios/pdf-grep-page-pruning.md](docs/scenarios/pdf-grep-page-pruning.md),
+and [docs/scenarios/pdf-preflate-recompress.md](docs/scenarios/pdf-preflate-recompress.md)
+for end-to-end stories.
+
+**Caveats.** Scanned (image-only) PDFs contribute no full-text
+pages — run OCR first if they must be searchable. Preflate
+(method 65533) is byte-identical on extract but unknown to
+non-tzip readers; serve through `tzip serve` or extract first
+when handing the archive to a plain `unzip`-only consumer.
+
+---
+
+## Running tzipd (`tzip daemon`)
+
+`tzip daemon` is the long-lived supervisor around `tzip serve`.
+Phase 1 of [#190](https://github.com/twitzelbos/tzip/issues/190):
+JSON config file + PID file; a reference systemd unit ships in
+`scripts/tzipd.service`.
+
+```
+tzip daemon --config /etc/tzipd/config.json --pid-file /run/tzipd.pid
+```
+
+### Config schema
+
+Default path `~/.config/tzipd/config.json`, overridable with
+`--config`. `serde(deny_unknown_fields)` — a typo errors loud.
+
+```json
+{
+  "listen": "0.0.0.0:7008",
+  "archives": [
+    { "path": "/srv/mirror/current.zip" }
+  ],
+  "protocols": ["tzip-v1", "s3-subset"],
+  "threads": 16,
+  "read_only": true
+}
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `listen` | `127.0.0.1:0` | Bind address. `port = 0` picks a free port, printed to stderr. |
+| `archives[]` | **required** | List of `{ "path": "...", "password": "..." }`. Phase 1 serves only the first entry; multi-archive URL dispatch is a follow-up. |
+| `protocols[]` | `["tzip-v1", "s3-subset"]` | Wire protocols to enable. See [Serving an archive over HTTP](#serving-an-archive-over-http-tzip-serve). |
+| `threads` | `8` | Worker thread count. |
+| `read_only` | `false` | Force every protocol RO (reject writes). |
+
+### PID file + supervision
+
+`--pid-file <PATH>` writes the daemon PID on startup (refuses to
+clobber an existing one) and removes it on clean exit via RAII.
+Pairs with systemd's `PIDFile=`, with Synology container
+healthchecks, or with a plain `pkill $(cat /run/tzipd.pid)`
+teardown.
+
+### Health endpoint
+
+`GET /healthz` on the serve port is always on — see
+[Serving an archive over HTTP](#serving-an-archive-over-http-tzip-serve)
+for the response shape. Load balancers pull a node out of
+rotation when `/healthz` returns 503 (archive missing, snapshot
+unopenable, etc.).
+
+For a fleet pattern (HAProxy, blue/green rotation, operator
+runbook), see
+[docs/scenarios/tzipd-fleet-serving.md](docs/scenarios/tzipd-fleet-serving.md).
+
+**Not yet.** Multi-archive URL dispatch, watch-folder ingestion
+from `tzip ingest`, and graceful SIGTERM drain are called out in
+`src/cmd/daemon.rs` as follow-ups to #190 phase 1.
+
+---
+
 ## Mounting archives as a filesystem (`tzip mount`)
 
 `tzip mount <archive> <mountpoint>` serves any ZIP as a read-only
@@ -1272,6 +1465,15 @@ umount /tmp/mnt            # macOS
 
 Semantics (same on both platforms):
 
+- **Single writer per archive (local writable mounts).** On
+  `--write` against a local file, tzip takes an exclusive `flock`
+  on `<archive>.tzip-mount.lock` **before** opening the archive —
+  a second concurrent `tzip mount --write` on the same file fails
+  fast instead of racing the journal + commit path. S3 and HTTP
+  writable mounts rely on `If-Match` CAS instead (atomic
+  server-side swap on commit). Read-only mounts have no shared
+  mutable state and take no lock. See
+  [#128](https://github.com/twitzelbos/tzip/issues/128).
 - **Edits buffer in RAM + persist to an on-disk write-journal.**
   `create`, `write`, `unlink`, `mkdir`, `rmdir`, and `truncate`
   modify an in-RAM dirty set AND append a record to a journal under

@@ -496,6 +496,12 @@ pub struct CatArgs {
 
     #[arg(short = 'v', long)]
     pub verbose: bool,
+
+    /// Hybrid PQC identity key(s) for decrypting PQC-wrapped entries
+    /// (one per `tzip keygen --pq` secret-key file). Repeatable; each
+    /// is tried against every recipient slot until one decapsulates.
+    #[arg(long = "identity", value_name = "SK.pem")]
+    pub identity: Vec<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -1165,6 +1171,7 @@ impl LsArgs {
                 self.cache_size_mb,
                 self.cache_ram_mb,
             ),
+            identities: Vec::new(),
         })
     }
 }
@@ -1183,6 +1190,7 @@ impl CatArgs {
                 self.cache_size_mb,
                 self.cache_ram_mb,
             ),
+            identities: self.identity,
         })
     }
 }
@@ -1411,6 +1419,7 @@ impl ExtractArgs {
                 self.cache_size_mb,
                 self.cache_ram_mb,
             ),
+            identities: Vec::new(),
         })
     }
 }

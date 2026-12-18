@@ -983,6 +983,20 @@ impl Archive {
         stream_entry_source_to(&mut *self.source, &re, password, dst)
     }
 
+    /// #234 phase 2 variant: additionally passes hybrid identities
+    /// for PQC-wrapped entries (method 65532).
+    pub fn stream_entry_to_with_identities<W: std::io::Write>(
+        &mut self,
+        idx: usize,
+        password: Option<&str>,
+        identities: Option<&[crate::pqc::kem::HybridIdentity]>,
+        dst: &mut W,
+    ) -> Result<u64> {
+        self.lfh_total_size_of(idx)?;
+        let re = self.entries[idx].clone();
+        stream_entry_source_to_with_identities(&mut *self.source, &re, password, identities, dst)
+    }
+
     /// Copy one entry verbatim (LFH + extras + body) into `zw` at
     /// the writer's current position. Used by rebuild-mode update
     /// to carry kept entries without decoding them. The Archive

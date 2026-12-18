@@ -48,6 +48,10 @@ pub struct ReaderOptions {
     /// against the same ETag hits the cached CDR + `.tzip/*`
     /// sentinels.
     pub cache: Option<crate::indexcache::IndexCacheSpec>,
+    /// #234 phase 2: PEM-encoded hybrid PQC identity files for
+    /// decrypting entries with `method_on_wire ==
+    /// METHOD_TZIP_PQC_AES_GCM`. Loaded by the runner on demand.
+    pub identities: Vec<PathBuf>,
 }
 
 /// Dispatches on scheme: `s3://…` → `S3Source`, `http(s)://…` → `HttpSource`,
@@ -381,10 +385,23 @@ pub fn run_cat(opts: ReaderOptions) -> Result<()> {
         arch.attach_password(pw.to_string());
     }
 
+    // #234 phase 2: load PQC identities from --identity SK.pem flags.
+    // Only kicks in for entries with method 65532; otherwise ignored.
+    let identities: Vec<crate::pqc::kem::HybridIdentity> = opts
+        .identities
+        .iter()
+        .map(|p| crate::pqc::keys::read_hybrid_priv_file(p))
+        .collect::<Result<_>>()?;
+
     let idx = find_entry_index(&arch, &name)?;
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    arch.stream_entry_to(idx, opts.password.as_deref(), &mut out)?;
+    arch.stream_entry_to_with_identities(
+        idx,
+        opts.password.as_deref(),
+        if identities.is_empty() { None } else { Some(&identities) },
+        &mut out,
+    )?;
     Ok(())
 }
 

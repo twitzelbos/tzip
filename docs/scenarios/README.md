@@ -27,6 +27,7 @@ today — and in published cloud pricing / disk-level numbers.
 - [Content-addressed dedup for daily snapshots](content-addressed-dedup.md) — `--content-addressed` across kept + new (#183)
 - [tzipd: `tzip serve` as a managed daemon](tzipd-fleet-serving.md) — config file + PID file + `GET /healthz` (#190)
 - [HTTP suffix-range probe for tiny reads](http-suffix-range-tiny-reads.md) — one GET collapses the cold-open sequence (#206)
+- [Post-quantum release signing](pqc-release-signing.md) — ML-DSA-65 multi-signer `.tzip/sig.v1` sentinel (#234, #235)
 
 Each story covers:
 - What the pain looks like without tzip (specific syscalls / API calls /

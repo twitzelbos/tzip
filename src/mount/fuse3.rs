@@ -107,6 +107,23 @@ pub fn mount(opts: MountOptions) -> Result<()> {
     // front. Bail here on malformed keys so we never land in the
     // VFS loop only to fail on first read.
     if !opts.identities.is_empty() {
+        // Writable + --identity would silently *downgrade* the
+        // archive on commit: `commit_options()` re-emits dirty
+        // bodies through `pipeline::run` with `recipients: vec![]`,
+        // which produces plaintext deflate entries where the
+        // originals were PQC-wrapped. Refuse until the commit path
+        // learns to preserve recipient wraps across unmodified
+        // entries and accept a `--recipient` flag for touched ones.
+        // Tracked in a follow-up issue (search `tzip --identity
+        // writable mount`).
+        if writable {
+            bail!(
+                "tzip mount --identity with --write would silently downgrade \
+                 PQC-encrypted entries to plaintext on commit — mount read-only, \
+                 or extract (`tzip x --identity`) then re-pack with \
+                 `tzip c --recipient`"
+            );
+        }
         let identities: Vec<crate::pqc::kem::HybridIdentity> = opts
             .identities
             .iter()

@@ -33,32 +33,6 @@ pub const TZIP_HASH_EXTRA_ID: u16 = 0x7A68;
 pub const TZIP_HASH_ALGO_MD5: u8 = 1;
 pub const TZIP_HASH_ALGO_SHA256: u8 = 2;
 
-/// tzip-native extra field: post-quantum per-recipient key wrap set
-/// for one encrypted entry (#234). Picked outside the APPNOTE
-/// well-known range so other ZIP tools ignore the extra cleanly.
-/// The entry stays stored with method 99 + the `encrypted` general-
-/// purpose flag bit set, so plain `unzip` surfaces it as encrypted
-/// (and fails at decrypt time — correct — since there's no password
-/// to feed it). Layout of the extra field's body:
-///
-/// ```text
-///   [ u8 version = 1 ]
-///   [ u8 n_recipients ]
-///   [ RecipientWrap × n_recipients ]
-///
-///   RecipientWrap :=
-///     [ 32B x25519_ephemeral_pub ]
-///     [ 1088B ml_kem_768_ciphertext ]
-///     [ 12B aes_gcm_wrap_nonce ]
-///     [ 48B wrapped_data_key_with_gcm_tag ]  // 32B key + 16B tag
-/// ```
-///
-/// The AES-256-GCM body ciphertext itself starts with a 12-byte
-/// nonce prefix, then the ciphertext body, then a 16-byte tag — no
-/// separate field needed since GCM output is self-delimited at the
-/// known entry `comp_size` boundary.
-pub const TZIP_PQ_WRAP_EXTRA_ID: u16 = 0x7A69;
-
 /// Storage method 65533 — tzip-native "pdf-preflated" payload
 /// (#181). Entry body is a zstd-compressed tzip-native blob
 /// carrying the splice-out PDF + per-stream preflate corrections;
@@ -70,6 +44,45 @@ pub const TZIP_PQ_WRAP_EXTRA_ID: u16 = 0x7A69;
 /// spec, de-facto free for implementations; 65533/65534 sit in the
 /// range most readers already map to "unknown method, refuse".
 pub const METHOD_TZIP_PDF_PREFLATE: u16 = 65533;
+
+/// Storage method 65532 — tzip-native "pqc-wrapped" payload (#234).
+/// Entry body layout: `AES-256-GCM(compressed_body) || 16B GCM tag`.
+/// The key wrapping (per-recipient X25519 ephemeral || ML-KEM
+/// ciphertext || GCM-wrapped CEK) lives in the
+/// [`TZIP_PQ_WRAP_EXTRA_ID`] extra field. Entries are
+/// compress-then-encrypt — the `inner_method` field inside the
+/// wrap extra records which compressor was used so the reader can
+/// pick the right decompressor after GCM-decryption. CRC-32 in the
+/// LFH is zero (plaintext CRC lives inside the wrap extra for
+/// integrity), mirroring AE-2's convention. Other ZIP tools see an
+/// unknown method 65532 and refuse — prevents silent extraction of
+/// ciphertext.
+pub const METHOD_TZIP_PQC_AES_GCM: u16 = 65532;
+
+/// tzip-native per-entry recipient-wrap extra field (#234).
+/// Picked outside the APPNOTE well-known ID range (next slot after
+/// [`TZIP_HASH_EXTRA_ID`] = 0x7A68).
+///
+/// Layout (little-endian):
+/// ```text
+/// [ u8  version = 1 ]
+/// [ u16 inner_method ]       # method whose compressed output was encrypted
+/// [ u32 plaintext_crc32 ]    # LFH crc32 is zero; real crc lives here
+/// [ u64 plaintext_size ]     # uncompressed body length
+/// [ u8  n_recipients ]
+/// foreach recipient (n times):
+///     [ 32B  x25519_ephemeral_pub ]
+///     [ 1088B kyber_ciphertext ]
+///     [ 12B  gcm_nonce ]
+///     [ 48B  wrapped_cek_with_tag ]   # 32B CEK + 16B tag
+/// [ 12B body_gcm_nonce ]     # nonce for the entry-body GCM
+/// ```
+///
+/// Total overhead: `16 + 1180 * n + 12` bytes = `~1.2 KB` for one
+/// recipient, `~3.6 KB` for three. The per-recipient slot is fixed-
+/// width (`RECIPIENT_WRAP_LEN` in `crate::pqc::kem`) so a reader can
+/// index into recipient `k` directly without scanning.
+pub const TZIP_PQ_WRAP_EXTRA_ID: u16 = 0x7A69;
 
 /// Parsed central-directory entry — the shape both the reader
 /// (`Archive`) and the writer (`ZipWriter::carry_existing_entry`,
@@ -125,6 +138,12 @@ pub struct ReadEntry {
     pub md5_digest: Option<[u8; 16]>,
     /// Same for SHA-256 (algo = 2).
     pub sha256_digest: Option<[u8; 32]>,
+    /// Post-quantum recipient-wrap extra field body (#234). `Some`
+    /// when the entry carries a `TZIP_PQ_WRAP_EXTRA_ID` extra, raw
+    /// bytes exactly as stored. The reader needs these to unwrap the
+    /// per-entry CEK; the writer carries them through on rebuild /
+    /// carry-existing so a resigned archive keeps its encryption.
+    pub pq_wrap: Option<Vec<u8>>,
 }
 
 impl ReadEntry {

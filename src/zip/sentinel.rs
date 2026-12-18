@@ -44,13 +44,36 @@ pub fn emit<W: Write + Seek>(
     hasher.update(&body);
     let crc = hasher.finalize();
     let body_len = body.len() as u64;
-    let (final_body, encrypted, method_on_wire) = match opts.password.as_deref() {
-        Some(pw) if !pw.is_empty() => (
-            crate::crypto::wrap_ae2(pw, &body)?,
+    // #234 phase 2: if the archive is being encrypted to one or more
+    // recipients, wrap the sentinel body the same way as user entries.
+    // Mirrors the AE-2-on-password rationale: unencrypted sentinels
+    // on an otherwise encrypted archive would leak entry names, index
+    // terms, facet values, and columnar rows.
+    let (final_body, encrypted, method_on_wire, pq_wrap) = if !opts.recipients.is_empty() {
+        let recips: Result<Vec<_>> = opts
+            .recipients
+            .iter()
+            .map(|p| crate::pqc::keys::read_hybrid_pub_file(p))
+            .collect();
+        let recips = recips?;
+        let (ciphertext, extra_blob) =
+            crate::pqc::kem::build_wrapped_entry(&recips, 0, crc, body_len, &body)?;
+        (
+            ciphertext,
             true,
-            crate::zipformat::METHOD_AES,
-        ),
-        _ => (body, false, 0),
+            crate::zipformat::METHOD_TZIP_PQC_AES_GCM,
+            Some(extra_blob),
+        )
+    } else {
+        match opts.password.as_deref() {
+            Some(pw) if !pw.is_empty() => (
+                crate::crypto::wrap_ae2(pw, &body)?,
+                true,
+                crate::zipformat::METHOD_AES,
+                None,
+            ),
+            _ => (body, false, 0, None),
+        }
     };
     let e = EncodedEntry {
         index: u64::MAX,
@@ -72,6 +95,7 @@ pub fn emit<W: Write + Seek>(
         index_terms: None,
         facet_body: None,
         pdf_pages: None,
+        pq_wrap,
     };
     zw.write_entry(e)?;
     // Stash on the writer so the manifest harvester can stamp the

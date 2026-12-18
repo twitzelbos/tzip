@@ -37,6 +37,7 @@ pub struct IngestOptions {
     pub dedup: bool,
     pub quiet: bool,
     pub verbose: bool,
+    pub recipients: Vec<PathBuf>,
 }
 
 impl IngestArgs {
@@ -51,6 +52,7 @@ impl IngestArgs {
             dedup: self.dedup,
             quiet: self.quiet,
             verbose: self.verbose,
+            recipients: self.recipient,
         })
     }
 }
@@ -228,6 +230,7 @@ fn build_ingest_options(
         // feature is built. Users who don't want it can drop to
         // `tzip create` directly.
         pdf_fulltext: have_pdf_metadata && !opts.no_pdf_fulltext,
+        recipients: opts.recipients.clone(),
     }
 }
 

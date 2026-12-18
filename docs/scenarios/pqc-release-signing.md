@@ -20,7 +20,10 @@ to verify in 2036 even if a CRQC has arrived by then.
 The AES-256 body encryption tzip already ships with (symmetric
 AE-2) is considered PQ-safe — Grover's algorithm only halves the
 effective key length to 128 bits. The gap was signatures and
-public-key-recipient encryption. #234 closes the signature half.
+public-key-recipient encryption. Both are now shipped: #234 phase 1
+closed signatures; #234 phase 2 adds recipient encryption via
+ML-KEM-768 + X25519 → HKDF → AES-256-GCM (see the "Recipient
+encryption" section of the README for the CLI flags).
 
 ## Without tzip
 
@@ -184,12 +187,13 @@ process; no "PQ release" / "legacy release" split.
   re-pack the archive with a tool that drops sentinel entries, the
   signature is lost. Easiest path: stay in the tzip toolchain for
   the signing-side artifact flow.
-- **Not yet shipped: recipient encryption**. #234 landed the
-  hybrid ML-KEM-768 + X25519 KEM primitives and the wire-format
-  extra ID, but the `--recipient` / `--identity` flags on
-  `tzip create` / `tzip cat` come in a follow-up PR. If you want
-  **encrypted** archives today, stick with `-p` (AES-256 AE-2,
-  already PQ-safe for confidentiality).
+- **Recipient encryption is now shipped too**, with one caveat:
+  writable PQC mounts (`tzip mount --write --identity …`) are
+  refused today because the commit path would silently downgrade
+  touched entries to plaintext — see #238. macOS FSKit mount with
+  `--identity` is likewise deferred; use Linux/FUSE3 read-only
+  mounts, or `tzip x --identity` on macOS. The main paths
+  (`tzip c --recipient`, `tzip cat|x|grep --identity`) all work.
 - **Algorithm choice**. `ml-dsa` (FIPS 204) is the only signing
   algorithm in v1. `slh-dsa` (FIPS 205 — hash-based, most
   conservative security assumption) will land behind a feature

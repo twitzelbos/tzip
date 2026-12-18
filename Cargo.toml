@@ -321,6 +321,9 @@ path = "tests/cmd/pqc/sign_verify.rs"
 name = "pqc_create_cat"
 path = "tests/cmd/pqc/create_cat.rs"
 [[test]]
+name = "pqc_readers_identity"
+path = "tests/cmd/pqc/readers_identity.rs"
+[[test]]
 name = "crash_matrix"
 path = "tests/zip/crash_matrix.rs"
 [[test]]

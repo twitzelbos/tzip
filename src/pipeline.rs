@@ -50,11 +50,13 @@ pub(crate) fn reject_remote_archive(archive: &std::path::Path) -> Result<()> {
 }
 
 /// Shared single-file encoder used by both the main pipeline and update mode.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_item(
     raw: RawItem,
     method: Method,
     level: u32,
     password: Option<&str>,
+    recipients: Option<&[crate::pqc::kem::HybridRecipientPublicKey]>,
     scratch: &mut Scratch,
     single_file_parallel: bool,
     want_md5: bool,
@@ -70,6 +72,7 @@ pub(crate) fn encode_item(
         method,
         level,
         password,
+        recipients,
         scratch,
         single_file_parallel,
         want_md5,
@@ -710,6 +713,20 @@ pub fn run(opts: Options) -> Result<()> {
     // compressor state) are reused across items — near-zero allocator
     // pressure on many-file corpora.
     let password = opts.password.clone();
+    // #234 phase 2: load recipient PEMs once per `tzip create` run.
+    // Shared across workers via `Arc`; empty when no `--recipient`
+    // was passed, so the encode path falls through to password / plain.
+    let recipients: Option<std::sync::Arc<Vec<crate::pqc::kem::HybridRecipientPublicKey>>> =
+        if opts.recipients.is_empty() {
+            None
+        } else {
+            let keys: Result<Vec<_>> = opts
+                .recipients
+                .iter()
+                .map(|p| crate::pqc::keys::read_hybrid_pub_file(p))
+                .collect();
+            Some(std::sync::Arc::new(keys?))
+        };
     let method = opts.method;
     let level = opts.level;
     let want_md5 = opts.write_md5;
@@ -782,6 +799,7 @@ pub fn run(opts: Options) -> Result<()> {
         let raw_rx = raw_rx.clone();
         let enc_tx = enc_tx.clone();
         let password = password.clone();
+        let recipients = recipients.clone();
         let tui_handle = tui_handle.clone();
         let index_terms_globs = std::sync::Arc::clone(&index_terms_globs);
         cpu_handles.push(thread::spawn(move || -> Result<()> {
@@ -814,6 +832,7 @@ pub fn run(opts: Options) -> Result<()> {
                     method,
                     level,
                     password.as_deref(),
+                    recipients.as_deref().map(|v| v.as_slice()),
                     &mut scratch,
                     single_file_parallel,
                     want_md5,
@@ -1425,11 +1444,13 @@ fn auto_tune(mut opts: Options) -> Options {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_one(
     raw: RawItem,
     method: Method,
     level: u32,
     password: Option<&str>,
+    recipients: Option<&[crate::pqc::kem::HybridRecipientPublicKey]>,
     scratch: &mut Scratch,
     single_file_parallel: bool,
     want_md5: bool,
@@ -1594,21 +1615,40 @@ fn encode_one(
         )
     };
 
-    let (body, encrypted, method_on_wire) = match password {
-        Some(pw) if !pw.is_empty() => {
-            // Single-alloc AES: extend the compressed buffer in-place with
-            // room for salt+verify prefix and the mac suffix.
-            let compressed_len = out.data.len();
-            let mut buf = out.data;
-            // Shift compressed data right by SALT+VERIFY, reserve MAC at end.
-            buf.reserve(crypto::AE2_OVERHEAD);
-            let prefix = crypto::SALT_LEN + crypto::VERIFY_LEN;
-            buf.resize(compressed_len + crypto::AE2_OVERHEAD, 0);
-            buf.copy_within(0..compressed_len, prefix);
-            crypto::encrypt_ae2_in_place(pw, &mut buf, compressed_len)?;
-            (buf, true, METHOD_AES)
+    let (body, encrypted, method_on_wire, pq_wrap) = if let Some(recips) = recipients {
+        // #234 phase 2: compress-then-GCM under a fresh per-entry CEK
+        // wrapped once per recipient via the hybrid KEM. Replaces the
+        // AE-2 password path for this entry; the extra_blob lands on
+        // both LFH and CDR via `EncodedEntry.pq_wrap`.
+        let (ciphertext, extra_blob) = crate::pqc::kem::build_wrapped_entry(
+            recips,
+            inner_method,
+            crc32,
+            uncompressed_size,
+            &out.data,
+        )?;
+        (
+            ciphertext,
+            true,
+            crate::zipformat::METHOD_TZIP_PQC_AES_GCM,
+            Some(extra_blob),
+        )
+    } else {
+        match password {
+            Some(pw) if !pw.is_empty() => {
+                // Single-alloc AES: extend the compressed buffer in-place with
+                // room for salt+verify prefix and the mac suffix.
+                let compressed_len = out.data.len();
+                let mut buf = out.data;
+                buf.reserve(crypto::AE2_OVERHEAD);
+                let prefix = crypto::SALT_LEN + crypto::VERIFY_LEN;
+                buf.resize(compressed_len + crypto::AE2_OVERHEAD, 0);
+                buf.copy_within(0..compressed_len, prefix);
+                crypto::encrypt_ae2_in_place(pw, &mut buf, compressed_len)?;
+                (buf, true, METHOD_AES, None)
+            }
+            _ => (out.data, false, inner_method, None),
         }
-        _ => (out.data, false, inner_method),
     };
 
     Ok(EncodedEntry {
@@ -1629,7 +1669,7 @@ fn encode_one(
         index_terms,
         facet_body,
         pdf_pages,
-        pq_wrap: None,
+        pq_wrap,
     })
 }
 

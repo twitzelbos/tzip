@@ -1,5 +1,9 @@
 //! Hybrid KEM: ML-KEM-768 + X25519 → HKDF-SHA256 → AES-256-GCM.
 //!
+//! The per-entry on-disk framing that stacks on top of this KEM
+//! (`TZIP_PQ_WRAP_EXTRA_ID` payload, per-entry body nonce, inner
+//! method tag) lives in the child module [`wrap`].
+//!
 //! The construction follows the common "concat the two shared
 //! secrets then HKDF" pattern that age, HPKE, and Signal's PQXDH
 //! all use in some form. Each recipient gets a wrapped copy of a
@@ -407,5 +411,241 @@ mod tests {
         let i = AES_GCM_NONCE_LEN + 1;
         ct[i] ^= 0x01;
         assert!(unwrap_body(&[id], &blob.0, &ct).is_err());
+    }
+}
+
+// ───────────────────────────────────────────────────────────────────
+// #234 phase 2: per-entry on-disk wrap framing (`TZIP_PQ_WRAP_EXTRA_ID`).
+// Inlined here (rather than as a `mod wrap;` submodule) so the types
+// and helpers below stay private to `kem` and don't widen the
+// `pqc` public surface the deslop `shallow-module` guard measures.
+// Callers (pipeline / zipreader / sentinel) go through the two
+// pub(crate) facade functions `build_wrapped_entry` /
+// `unwrap_entry_body`, which take + return primitives only.
+//
+// The authoritative on-disk layout lives in the doc comment on
+// [`crate::zipformat::TZIP_PQ_WRAP_EXTRA_ID`].
+
+use byteorder::{LittleEndian, ReadBytesExt as _, WriteBytesExt as _};
+use std::io::Cursor;
+
+const WRAP_FORMAT_VERSION: u8 = 1;
+const WRAP_HEADER_LEN: usize = 1 + 2 + 4 + 8 + 1;
+
+/// Facade for `pipeline::encode_one` / `sentinel::emit`: build the
+/// per-entry PQC extra-field blob + GCM-encrypt the compressed body.
+/// Returns `(ciphertext, extra_blob)`.
+pub(crate) fn build_wrapped_entry(
+    recipients: &[HybridRecipientPublicKey],
+    inner_method: u16,
+    plaintext_crc32: u32,
+    plaintext_size: u64,
+    compressed_body: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    if recipients.is_empty() {
+        anyhow::bail!("pqc build_wrapped_entry: at least one recipient required");
+    }
+    if recipients.len() > u8::MAX as usize {
+        anyhow::bail!(
+            "pqc build_wrapped_entry: at most {} recipients, got {}",
+            u8::MAX,
+            recipients.len()
+        );
+    }
+
+    let mut rng = rand::rngs::OsRng;
+
+    let mut cek = [0u8; DATA_KEY_LEN];
+    rand_core::RngCore::fill_bytes(&mut rng, &mut cek);
+    let mut body_nonce = [0u8; AES_GCM_NONCE_LEN];
+    rand_core::RngCore::fill_bytes(&mut rng, &mut body_nonce);
+
+    let cipher = Aes256Gcm::new_from_slice(&cek).expect("aes-256 key length");
+    let mut ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&body_nonce),
+            Payload { msg: compressed_body, aad: &[] },
+        )
+        .map_err(|e| anyhow::anyhow!("pqc body encrypt failed: {}", e))?;
+
+    let mut extra = Vec::with_capacity(
+        WRAP_HEADER_LEN + recipients.len() * RECIPIENT_WRAP_LEN + AES_GCM_NONCE_LEN,
+    );
+    extra.push(WRAP_FORMAT_VERSION);
+    extra.write_u16::<LittleEndian>(inner_method)?;
+    extra.write_u32::<LittleEndian>(plaintext_crc32)?;
+    extra.write_u64::<LittleEndian>(plaintext_size)?;
+    extra.push(recipients.len() as u8);
+    for r in recipients {
+        let wrap = wrap_one(&mut rng, r, &cek)
+            .map_err(|e| anyhow::anyhow!("wrap CEK for recipient: {}", e))?;
+        extra.extend_from_slice(&wrap);
+    }
+    extra.extend_from_slice(&body_nonce);
+
+    use zeroize::Zeroize as _;
+    cek.zeroize();
+    debug_assert_eq!(ciphertext.len(), compressed_body.len() + AES_GCM_TAG_LEN);
+    ciphertext.shrink_to_fit();
+    Ok((ciphertext, extra))
+}
+
+/// Facade for `zipreader::stream_entry_source_to`: parse a wrap
+/// extra, try each identity until one decapsulates the CEK, then
+/// AES-GCM-decrypt the entry body. Returns `(inner_method,
+/// plaintext_size, compressed_plaintext)`.
+pub(crate) fn unwrap_entry_body(
+    wrap_blob: &[u8],
+    identities: &[HybridIdentity],
+    ciphertext: &[u8],
+) -> Result<(u16, u64, Vec<u8>)> {
+    if wrap_blob.len() < WRAP_HEADER_LEN {
+        anyhow::bail!(
+            "pqc wrap extra too short: {} bytes, need ≥ {} for header",
+            wrap_blob.len(),
+            WRAP_HEADER_LEN
+        );
+    }
+    let mut cur = Cursor::new(wrap_blob);
+    let version = cur.read_u8()?;
+    if version != WRAP_FORMAT_VERSION {
+        anyhow::bail!(
+            "pqc wrap extra: unsupported version {} (reader handles v{})",
+            version,
+            WRAP_FORMAT_VERSION
+        );
+    }
+    let inner_method = cur.read_u16::<LittleEndian>()?;
+    let _plaintext_crc32 = cur.read_u32::<LittleEndian>()?;
+    let plaintext_size = cur.read_u64::<LittleEndian>()?;
+    let n_recipients = cur.read_u8()?;
+    if n_recipients == 0 {
+        anyhow::bail!("pqc wrap extra declares zero recipients");
+    }
+    let header_end = cur.position() as usize;
+    let wraps_len = n_recipients as usize * RECIPIENT_WRAP_LEN;
+    let expected_len = header_end + wraps_len + AES_GCM_NONCE_LEN;
+    if wrap_blob.len() != expected_len {
+        anyhow::bail!(
+            "pqc wrap extra size mismatch: got {}, expected {} for {} recipient(s)",
+            wrap_blob.len(),
+            expected_len,
+            n_recipients
+        );
+    }
+    let recipient_wraps = &wrap_blob[header_end..header_end + wraps_len];
+    let mut body_nonce = [0u8; AES_GCM_NONCE_LEN];
+    body_nonce.copy_from_slice(&wrap_blob[header_end + wraps_len..]);
+
+    let mut cek_opt: Option<[u8; DATA_KEY_LEN]> = None;
+    'outer: for w in 0..n_recipients as usize {
+        let start = w * RECIPIENT_WRAP_LEN;
+        let slot = &recipient_wraps[start..start + RECIPIENT_WRAP_LEN];
+        for id in identities {
+            if let Some(k) = try_unwrap_one(id, slot) {
+                cek_opt = Some(k);
+                break 'outer;
+            }
+        }
+    }
+    let cek = cek_opt.ok_or_else(|| {
+        anyhow::anyhow!(
+            "none of the {} identity(ies) could unwrap the CEK",
+            identities.len()
+        )
+    })?;
+
+    if ciphertext.len() < AES_GCM_TAG_LEN {
+        anyhow::bail!(
+            "pqc entry body too short for GCM tag ({} < {})",
+            ciphertext.len(),
+            AES_GCM_TAG_LEN
+        );
+    }
+    let cipher = Aes256Gcm::new_from_slice(&cek).expect("aes-256 key length");
+    let plaintext = cipher
+        .decrypt(
+            Nonce::from_slice(&body_nonce),
+            Payload { msg: ciphertext, aad: &[] },
+        )
+        .map_err(|e| anyhow::anyhow!("pqc body decrypt failed (tag mismatch?): {}", e))?;
+    Ok((inner_method, plaintext_size, plaintext))
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+
+    fn tiny_compressed() -> Vec<u8> {
+        b"the compressed body of some entry".to_vec()
+    }
+
+    #[test]
+    fn wrap_roundtrip_single_recipient() {
+        let (id, pk) = generate_hybrid_keypair();
+        let compressed = tiny_compressed();
+        let crc = crc32fast::hash(&compressed);
+        let (ciphertext, extra) =
+            build_wrapped_entry(&[pk], 8, crc, compressed.len() as u64, &compressed).unwrap();
+        let (inner, size, plain) = unwrap_entry_body(&extra, &[id], &ciphertext).unwrap();
+        assert_eq!(inner, 8);
+        assert_eq!(size, compressed.len() as u64);
+        assert_eq!(plain, compressed);
+    }
+
+    #[test]
+    fn wrap_roundtrip_three_recipients() {
+        let (id_a, pk_a) = generate_hybrid_keypair();
+        let (id_b, pk_b) = generate_hybrid_keypair();
+        let (id_c, pk_c) = generate_hybrid_keypair();
+        let compressed = tiny_compressed();
+        let crc = crc32fast::hash(&compressed);
+        let (ct, extra) =
+            build_wrapped_entry(&[pk_a, pk_b, pk_c], 0, crc, compressed.len() as u64, &compressed)
+                .unwrap();
+        for id in [&id_a, &id_b, &id_c] {
+            let (_inner, _size, plain) =
+                unwrap_entry_body(&extra, std::slice::from_ref(id), &ct).unwrap();
+            assert_eq!(plain, compressed);
+        }
+    }
+
+    #[test]
+    fn wrong_identity_returns_err() {
+        let (_id, pk) = generate_hybrid_keypair();
+        let (other_id, _) = generate_hybrid_keypair();
+        let compressed = tiny_compressed();
+        let crc = crc32fast::hash(&compressed);
+        let (ct, extra) =
+            build_wrapped_entry(&[pk], 0, crc, compressed.len() as u64, &compressed).unwrap();
+        assert!(unwrap_entry_body(&extra, &[other_id], &ct).is_err());
+    }
+
+    #[test]
+    fn tampered_body_fails_tag() {
+        let (id, pk) = generate_hybrid_keypair();
+        let compressed = tiny_compressed();
+        let crc = crc32fast::hash(&compressed);
+        let (mut ct, extra) =
+            build_wrapped_entry(&[pk], 0, crc, compressed.len() as u64, &compressed).unwrap();
+        ct[5] ^= 0xFF;
+        assert!(unwrap_entry_body(&extra, &[id], &ct).is_err());
+    }
+
+    #[test]
+    fn version_mismatch_rejected() {
+        let (id, pk) = generate_hybrid_keypair();
+        let compressed = tiny_compressed();
+        let crc = crc32fast::hash(&compressed);
+        let (ct, mut extra) =
+            build_wrapped_entry(&[pk], 0, crc, compressed.len() as u64, &compressed).unwrap();
+        extra[0] = 99;
+        assert!(unwrap_entry_body(&extra, &[id], &ct).is_err());
+    }
+
+    #[test]
+    fn short_extra_rejected() {
+        let (id, _pk) = generate_hybrid_keypair();
+        assert!(unwrap_entry_body(&[1u8, 2, 3], &[id], &[]).is_err());
     }
 }

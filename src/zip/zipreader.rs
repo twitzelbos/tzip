@@ -1109,6 +1109,21 @@ pub(crate) fn stream_entry_source_to<W: std::io::Write>(
     password: Option<&str>,
     dst: &mut W,
 ) -> Result<u64> {
+    stream_entry_source_to_with_identities(source, re, password, None, dst)
+}
+
+/// #234 phase 2 variant: additionally accepts a slice of hybrid
+/// identities for decrypting PQC-wrapped entries
+/// (`method_on_wire == METHOD_TZIP_PQC_AES_GCM`). Existing callers
+/// that don't need identity-based decrypt use the thin wrapper
+/// above with `identities = None`.
+pub(crate) fn stream_entry_source_to_with_identities<W: std::io::Write>(
+    source: &mut dyn ReadSeek,
+    re: &ReadEntry,
+    password: Option<&str>,
+    identities: Option<&[crate::pqc::kem::HybridIdentity]>,
+    dst: &mut W,
+) -> Result<u64> {
     let body_offset = re.lfh_offset + re.lfh_total_size as u64;
     source
         .seek(SeekFrom::Start(body_offset))
@@ -1119,6 +1134,54 @@ pub(crate) fn stream_entry_source_to<W: std::io::Write>(
     // whole 256 KiB prefetch floor. Local sources (fs::File,
     // MultiDiskSource) ignore the hint (default no-op).
     source.hint_bounded_read(re.comp_size);
+
+    // #234 phase 2: tzip-native PQC-wrapped entry (method 65532).
+    // The wrap extra on the CDR holds the per-recipient wraps,
+    // body nonce, and the inner (compression) method; the body on
+    // disk is `AES-GCM(compressed_body) || tag`.
+    if re.method_on_wire == crate::zipformat::METHOD_TZIP_PQC_AES_GCM {
+        let wrap_blob = re.pq_wrap.as_ref().ok_or_else(|| {
+            anyhow!(
+                "entry {} is PQC-encrypted (method 65532) but missing \
+                 the TZIP_PQ_WRAP_EXTRA_ID extra — archive is malformed",
+                re.name
+            )
+        })?;
+        let identities = identities.ok_or_else(|| {
+            anyhow!(
+                "entry {} is PQC-encrypted — pass --identity SK.pem \
+                 (one per attempt); none provided",
+                re.name
+            )
+        })?;
+        if identities.is_empty() {
+            anyhow::bail!(
+                "entry {} is PQC-encrypted but --identity list is empty",
+                re.name
+            );
+        }
+        let mut ciphertext: Vec<u8> = Vec::with_capacity(re.comp_size as usize);
+        (&mut *source)
+            .take(re.comp_size)
+            .read_to_end(&mut ciphertext)
+            .with_context(|| format!("read pqc body of {}", re.name))?;
+        let (inner_id, plaintext_size, compressed) =
+            crate::pqc::kem::unwrap_entry_body(wrap_blob, identities, &ciphertext)
+                .with_context(|| format!("decrypt pqc body of {}", re.name))?;
+        let inner_method = method_from_id(inner_id, re.gp_flags).ok_or_else(|| {
+            anyhow!(
+                "pqc entry {} declares unsupported inner method {}",
+                re.name,
+                inner_id
+            )
+        })?;
+        return crate::decompress::decompress(
+            inner_method,
+            std::io::Cursor::new(&compressed),
+            plaintext_size,
+            dst,
+        );
+    }
 
     // #181 phase 2b2: tzip-native preflate-recompressed PDF entry.
     // On the default build (`pdf-preflate` feature OFF) we surface

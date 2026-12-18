@@ -103,6 +103,19 @@ pub fn mount(opts: MountOptions) -> Result<()> {
         archive_path.clone(),
     )?;
 
+    // #234 phase 2 follow-up: load PQC identities (if any) once up
+    // front. Bail here on malformed keys so we never land in the
+    // VFS loop only to fail on first read.
+    if !opts.identities.is_empty() {
+        let identities: Vec<crate::pqc::kem::HybridIdentity> = opts
+            .identities
+            .iter()
+            .map(|p| crate::pqc::keys::read_hybrid_priv_file(p))
+            .collect::<Result<_>>()
+            .context("load --identity key(s) for mount")?;
+        vfs.attach_identities(identities);
+    }
+
     // Writable, local archive, and operator hasn't opted out →
     // attach an on-disk journal so `tzip mount --replay-journal`
     // can recover pending edits after a crash. The session dir

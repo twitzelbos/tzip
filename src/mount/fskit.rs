@@ -22,6 +22,18 @@ pub fn uninstall() -> Result<()> {
 }
 
 pub fn mount(opts: MountOptions) -> Result<()> {
+    // #234 phase 2 follow-up: `--identity` is Linux/FUSE3-only in this
+    // release. The FSKit extension's mount(8) option string has no
+    // channel for private keys and the Swift side can't yet re-call
+    // the ABI with identities loaded. Fail fast rather than silently
+    // ignoring the flag.
+    if !opts.identities.is_empty() {
+        bail!(
+            "tzip mount --identity is not yet supported on macOS/FSKit — \
+             use Linux/FUSE3 for PQC-encrypted archives, or `tzip x --identity` \
+             to extract then mount the plaintext"
+        );
+    }
     // 1. If a password was supplied, mint a Keychain tag and store the
     //    password under it. The mount options string carries the tag,
     //    not the password.

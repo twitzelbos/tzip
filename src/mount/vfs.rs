@@ -143,6 +143,12 @@ pub struct VirtualFs {
     /// LRU first, then disk, then decompress. Writes/truncates/
     /// unlinks invalidate so stale bodies don't get served.
     read_cache: std::sync::Mutex<Option<std::sync::Arc<crate::mount::read_cache::ReadCache>>>,
+    /// #234 phase 2 follow-up: hybrid PQC identity keys. Tried in
+    /// order against every recipient slot on each PQC-wrapped entry
+    /// (method 65532) during the read path. Empty = no identity
+    /// attached; mounting an archive with encrypted entries then
+    /// fails on first read, same shape as a missing AES password.
+    identities: Vec<crate::pqc::kem::HybridIdentity>,
 }
 
 struct MutableState {
@@ -249,7 +255,15 @@ impl VirtualFs {
             archive_path,
             journal: std::sync::Mutex::new(None),
             read_cache: std::sync::Mutex::new(None),
+            identities: Vec::new(),
         })
+    }
+
+    /// #234 phase 2 follow-up: attach hybrid PQC identity keys used
+    /// to decrypt method-65532 bodies at read time. Called once after
+    /// construction; subsequent calls overwrite. Empty slice = clear.
+    pub fn attach_identities(&mut self, identities: Vec<crate::pqc::kem::HybridIdentity>) {
+        self.identities = identities;
     }
 
     /// Read-side accessor that locks + clones the current journal
@@ -425,7 +439,17 @@ impl VirtualFs {
             (re.name.clone(), re.uncomp_size as usize)
         };
         let mut out: Vec<u8> = Vec::with_capacity(expected.min(16 * 1024 * 1024));
-        arch.stream_entry_to(entry_idx, self.password.as_deref(), &mut out)?;
+        let ids_opt = if self.identities.is_empty() {
+            None
+        } else {
+            Some(self.identities.as_slice())
+        };
+        arch.stream_entry_to_with_identities(
+            entry_idx,
+            self.password.as_deref(),
+            ids_opt,
+            &mut out,
+        )?;
         if self.verbose && (expected > 16 * 1024 * 1024) {
             eprintln!(
                 "tzip mount: decompressed {} ({} MiB) into cache",

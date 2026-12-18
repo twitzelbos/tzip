@@ -1411,6 +1411,7 @@ impl MountArgs {
             password,
             quiet: self.quiet,
             verbose: self.verbose,
+            identities: self.identity,
         }))
     }
 }

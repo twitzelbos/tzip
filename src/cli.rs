@@ -840,6 +840,10 @@ pub struct GrepArgs {
     #[arg(long)]
     pub strict: bool,
 
+    /// Hybrid PQC identity key(s). Same semantics as `tzip cat`. #234.
+    #[arg(long = "identity", value_name = "SK.pem")]
+    pub identity: Vec<PathBuf>,
+
     #[arg(short = 'q', long)]
     pub quiet: bool,
 
@@ -911,6 +915,10 @@ pub struct MountArgs {
     #[arg(long, conflicts_with = "password")]
     pub password_file: Option<PathBuf>,
 
+    /// Hybrid PQC identity key(s). Same semantics as `tzip cat`. #234.
+    #[arg(long = "identity", value_name = "SK.pem")]
+    pub identity: Vec<PathBuf>,
+
     #[arg(short = 'q', long)]
     pub quiet: bool,
 
@@ -962,6 +970,10 @@ pub struct ExtractArgs {
     #[arg(long, value_name = "MB")]
     pub cache_ram_mb: Option<u64>,
 
+    /// Hybrid PQC identity key(s). Same semantics as `tzip cat`. #234.
+    #[arg(long = "identity", value_name = "SK.pem")]
+    pub identity: Vec<PathBuf>,
+
     #[arg(short = 'q', long)]
     pub quiet: bool,
 
@@ -1004,6 +1016,10 @@ pub struct GrepOptions {
     pub strict: bool,
     pub quiet: bool,
     pub verbose: bool,
+    /// Hybrid PQC identity key files. Same semantics as
+    /// `ReaderOptions.identities` — tried in order against every
+    /// recipient slot on each encrypted entry. #234.
+    pub identities: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -1316,6 +1332,7 @@ impl GrepArgs {
             strict: self.strict,
             quiet: self.quiet,
             verbose: self.verbose,
+            identities: self.identity,
         })
     }
 }
@@ -1419,7 +1436,7 @@ impl ExtractArgs {
                 self.cache_size_mb,
                 self.cache_ram_mb,
             ),
-            identities: Vec::new(),
+            identities: self.identity,
         })
     }
 }

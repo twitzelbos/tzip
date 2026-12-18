@@ -316,10 +316,10 @@ name = "serve_healthz"
 path = "tests/cmd/serve_healthz.rs"
 [[test]]
 name = "pqc_sign_verify"
-path = "tests/cmd/pqc_sign_verify.rs"
+path = "tests/cmd/pqc/sign_verify.rs"
 [[test]]
 name = "pqc_create_cat"
-path = "tests/cmd/pqc_create_cat.rs"
+path = "tests/cmd/pqc/create_cat.rs"
 [[test]]
 name = "crash_matrix"
 path = "tests/zip/crash_matrix.rs"

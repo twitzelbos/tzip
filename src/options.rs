@@ -161,4 +161,13 @@ pub struct Options {
     /// `tzip pdf-search` queries it. Default: false; opt-in via
     /// `--pdf-fulltext`. `tzip ingest` enables it by default.
     pub pdf_fulltext: bool,
+    /// #234 phase 2: paths to PEM-encoded hybrid recipient public keys
+    /// (`tzip keygen` output). When non-empty, each entry (including
+    /// sentinels) is compressed, then AES-256-GCM-encrypted under a
+    /// fresh per-entry CEK; the CEK is wrapped once per recipient via
+    /// the hybrid KEM (`X25519` + `ML-KEM-768` → HKDF → AES-GCM) and
+    /// the wraps land in the `TZIP_PQ_WRAP_EXTRA_ID` extra on both
+    /// LFH and CDR. Mutually exclusive with `password`; the CLI
+    /// enforces that with `conflicts_with_all`.
+    pub recipients: Vec<PathBuf>,
 }

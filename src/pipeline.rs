@@ -1629,6 +1629,7 @@ fn encode_one(
         index_terms,
         facet_body,
         pdf_pages,
+        pq_wrap: None,
     })
 }
 

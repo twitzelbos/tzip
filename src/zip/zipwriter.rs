@@ -18,7 +18,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 
 use crate::zipformat::{
     AES_EXTRA_ID, ReadEntry, SIG_CDR, SIG_EOCD, SIG_EOCD64, SIG_EOCD64_LOC, SIG_LFH,
-    TZIP_HASH_ALGO_MD5, TZIP_HASH_ALGO_SHA256, TZIP_HASH_EXTRA_ID,
+    TZIP_HASH_ALGO_MD5, TZIP_HASH_ALGO_SHA256, TZIP_HASH_EXTRA_ID, TZIP_PQ_WRAP_EXTRA_ID,
 };
 
 /// Per-entry info produced by the workers, consumed by the writer.
@@ -76,6 +76,13 @@ pub struct EncodedEntry {
     /// `PdfPageIndexBuilder` at CDR-emit time so posting entries
     /// carry the final CDR index.
     pub pdf_pages: Option<Vec<(u32, Vec<Vec<u8>>)>>,
+    /// #234 phase 2: pre-built `TZIP_PQ_WRAP_EXTRA_ID` payload
+    /// (header + per-recipient wraps + body nonce) for entries
+    /// encrypted under one or more recipient hybrid public keys.
+    /// When `Some`, `method_on_wire` is `METHOD_TZIP_PQC_AES_GCM`
+    /// (65532), `body` is the AES-GCM ciphertext, and the writer
+    /// emits this blob verbatim as an extra on both LFH and CDR.
+    pub pq_wrap: Option<Vec<u8>>,
 }
 
 pub struct ZipWriter<W: Write + Seek> {
@@ -114,6 +121,7 @@ struct CentralEntry {
     external_attr: u32,
     md5_digest: Option<[u8; 16]>,
     sha256_digest: Option<[u8; 32]>,
+    pq_wrap: Option<Vec<u8>>,
 }
 
 /// Shape of `ZipWriter::last_entry_location`. One public location
@@ -264,6 +272,10 @@ impl<W: Write + Seek> ZipWriter<W> {
             // still valid for the preserved entry.
             md5_digest: re.md5_digest,
             sha256_digest: re.sha256_digest,
+            // Carry the pqc wrap extra byte-for-byte for carry/rebuild
+            // paths — the CDR has to keep pointing at the same wrapped
+            // body the LFH already references.
+            pq_wrap: re.pq_wrap.clone(),
         });
     }
 
@@ -297,6 +309,7 @@ impl<W: Write + Seek> ZipWriter<W> {
             external_attr: e.external_attr,
             md5_digest: e.md5_digest,
             sha256_digest: e.sha256_digest,
+            pq_wrap: e.pq_wrap.clone(),
         });
     }
 
@@ -364,6 +377,7 @@ impl<W: Write + Seek> ZipWriter<W> {
             index_terms: _,
             facet_body: _,
             pdf_pages: _,
+            pq_wrap,
         } = e;
         let name_bytes = name.into_bytes();
         let comp_size = body.len() as u64;
@@ -407,12 +421,15 @@ impl<W: Write + Seek> ZipWriter<W> {
         }
         lfh.write_u16::<LittleEndian>(name_bytes.len() as u16)?;
         // Extra field length = zip64 (0 or 20) + AES (0 or 11) + tzip-hash (0/21/37/58)
-        let hash_md5_len = if e.md5_digest.is_some() { 4 + 1 + 16 } else { 0 };
-        let hash_sha_len = if e.sha256_digest.is_some() { 4 + 1 + 32 } else { 0 };
+        //                    + pqc wrap (0 or 4 + payload)
+        let hash_md5_len = if md5_digest.is_some() { 4 + 1 + 16 } else { 0 };
+        let hash_sha_len = if sha256_digest.is_some() { 4 + 1 + 32 } else { 0 };
+        let pq_wrap_len = pq_wrap.as_ref().map_or(0, |b| 4 + b.len());
         let extra_len = (if needs_zip64 { 4 + 16 } else { 0 })
             + (if encrypted { 4 + 7 } else { 0 })
             + hash_md5_len
-            + hash_sha_len;
+            + hash_sha_len
+            + pq_wrap_len;
         lfh.write_u16::<LittleEndian>(extra_len as u16)?;
         lfh.extend_from_slice(&name_bytes);
         if needs_zip64 {
@@ -441,6 +458,11 @@ impl<W: Write + Seek> ZipWriter<W> {
             lfh.write_u8(TZIP_HASH_ALGO_SHA256)?;
             lfh.extend_from_slice(sha);
         }
+        if let Some(wrap_blob) = &pq_wrap {
+            lfh.write_u16::<LittleEndian>(TZIP_PQ_WRAP_EXTRA_ID)?;
+            lfh.write_u16::<LittleEndian>(wrap_blob.len() as u16)?;
+            lfh.extend_from_slice(wrap_blob);
+        }
 
         self.inner.write_all(&lfh)?;
         self.inner.write_all(&body)?;
@@ -464,6 +486,7 @@ impl<W: Write + Seek> ZipWriter<W> {
             external_attr,
             md5_digest,
             sha256_digest,
+            pq_wrap,
         });
         Ok(())
     }
@@ -516,7 +539,10 @@ impl<W: Write + Seek> ZipWriter<W> {
             let aes_len = if e.encrypted { 11 } else { 0 };
             let hash_md5_len = if e.md5_digest.is_some() { 4 + 1 + 16 } else { 0 };
             let hash_sha_len = if e.sha256_digest.is_some() { 4 + 1 + 32 } else { 0 };
-            cdr.write_u16::<LittleEndian>((z64.len() + aes_len + hash_md5_len + hash_sha_len) as u16)?;
+            let pq_wrap_len = e.pq_wrap.as_ref().map_or(0, |b| 4 + b.len());
+            cdr.write_u16::<LittleEndian>(
+                (z64.len() + aes_len + hash_md5_len + hash_sha_len + pq_wrap_len) as u16,
+            )?;
             cdr.write_u16::<LittleEndian>(0)?; // file comment length
             cdr.write_u16::<LittleEndian>(0)?; // disk #
             cdr.write_u16::<LittleEndian>(0)?; // internal attr
@@ -557,6 +583,11 @@ impl<W: Write + Seek> ZipWriter<W> {
                 cdr.write_u16::<LittleEndian>(1 + 32)?;
                 cdr.write_u8(TZIP_HASH_ALGO_SHA256)?;
                 cdr.extend_from_slice(sha);
+            }
+            if let Some(wrap_blob) = &e.pq_wrap {
+                cdr.write_u16::<LittleEndian>(TZIP_PQ_WRAP_EXTRA_ID)?;
+                cdr.write_u16::<LittleEndian>(wrap_blob.len() as u16)?;
+                cdr.extend_from_slice(wrap_blob);
             }
             self.inner.write_all(&cdr)?;
             self.pos += cdr.len() as u64;

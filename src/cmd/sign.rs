@@ -299,6 +299,7 @@ fn encoded_entry_for_sentinel(name: &str, body: Vec<u8>) -> Result<EncodedEntry>
         index_terms: None,
         facet_body: None,
         pdf_pages: None,
+        pq_wrap: None,
     })
 }
 

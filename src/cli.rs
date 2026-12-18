@@ -276,6 +276,14 @@ pub struct CreateArgs {
     /// Per-page PDF full-text index (`.tzip/pdf-pages.v1`). #182.
     #[arg(long)]
     pub pdf_fulltext: bool,
+    /// Encrypt each entry (incl. `.tzip/*` sentinels) under one or
+    /// more hybrid PQC recipient public keys (PEM from `tzip keygen
+    /// --pq`). Repeatable; mutually exclusive with `--password` /
+    /// `--password-file`. See the PQC recipient-encryption scenario
+    /// in `docs/scenarios/`.
+    #[arg(long = "recipient", value_name = "PK.pem",
+          conflicts_with_all = ["password", "password_file"])]
+    pub recipient: Vec<PathBuf>,
 }
 
 // ── Update ─────────────────────────────────────────────────────────────────
@@ -410,6 +418,11 @@ pub struct UpdateArgs {
     /// --pdf-fulltext` (#182).
     #[arg(long)]
     pub pdf_fulltext: bool,
+    /// Hybrid PQC recipient public key(s). Mutually exclusive with
+    /// `--password`. See `tzip create --recipient`.
+    #[arg(long = "recipient", value_name = "PK.pem",
+          conflicts_with_all = ["password", "password_file"])]
+    pub recipient: Vec<PathBuf>,
 }
 
 // ── Reader (ls / cat / x) ──────────────────────────────────────────────────
@@ -1049,24 +1062,13 @@ pub struct BenchOptions {
 
 impl CreateArgs {
     pub fn into_options(self, user_flags: UserSetFlags) -> Result<Options> {
-        let cpu_jobs = self
-            .jobs
-            .unwrap_or_else(|| num_cpus::get_physical().max(1));
-
+        let cpu_jobs = self.jobs.unwrap_or_else(|| num_cpus::get_physical().max(1));
         let read_jobs = parse_read_jobs(&self.read_jobs, cpu_jobs)?;
         let walk_jobs = self.walk_jobs.unwrap_or_else(|| cpu_jobs.min(4).max(1));
-
         let solid = self.solid
-            || self
-                .archive
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.eq_ignore_ascii_case("7z"))
-                .unwrap_or(false);
-
+            || self.archive.extension().and_then(|e| e.to_str())
+                .map(|s| s.eq_ignore_ascii_case("7z")).unwrap_or(false);
         let password = resolve_password(self.password.as_deref(), self.password_file.as_deref())?;
-
-        // Only mutated inside the `--apfs-device` cfg block below.
         #[cfg_attr(
             not(all(feature = "raw-apfs", any(target_os = "macos", target_os = "linux"))),
             allow(unused_mut)
@@ -1079,169 +1081,70 @@ impl CreateArgs {
             }
         }
         if paths.is_empty() {
-            bail!(
-                "need at least one input path \
-                 (or use --apfs-device to archive a whole APFS volume)"
-            );
+            bail!("need at least one input path (or use --apfs-device to archive a whole APFS volume)");
         }
-
         Ok(Options {
-            archive: self.archive,
-            paths,
-            method: self.method,
-            level: self.level,
-            cpu_jobs,
-            read_jobs,
-            walk_jobs,
-            password,
-            sort: self.sort,
-            exclude: self.exclude,
-            quiet: self.quiet,
-            verbose: self.verbose,
-            keep_cache: self.keep_cache,
-            streaming: self.streaming,
-            solid,
-            tui: self.tui,
-            classic_walk: self.classic_walk,
-            dispatch_io: self.dispatch_io,
-            usb_info: self.usb_info,
-            warn_contention: self.warn_contention,
-            #[cfg(any(
-                all(feature = "raw-apfs", target_os = "macos"),
-                target_os = "linux"
-            ))]
+            archive: self.archive, paths, method: self.method, level: self.level,
+            cpu_jobs, read_jobs, walk_jobs, password,
+            sort: self.sort, exclude: self.exclude, quiet: self.quiet, verbose: self.verbose,
+            keep_cache: self.keep_cache, streaming: self.streaming, solid, tui: self.tui,
+            classic_walk: self.classic_walk, dispatch_io: self.dispatch_io,
+            usb_info: self.usb_info, warn_contention: self.warn_contention,
+            #[cfg(any(all(feature = "raw-apfs", target_os = "macos"), target_os = "linux"))]
             raw_block: self.raw_block,
             #[cfg(all(feature = "raw-apfs", any(target_os = "macos", target_os = "linux")))]
             apfs_device: self.apfs_device,
             #[cfg(all(feature = "io-uring", target_os = "linux"))]
             io_uring: self.io_uring,
-            basename_only: self.basename_only,
-            user_flags,
-            update: false,
-            delete: Vec::new(),
-            resume_upload_id: None,
-            verify_resume: false,
-            atomic: false,
-            write_md5: self.write_md5,
-            write_sha256: self.write_sha256,
-            index_names: self.index_names,
-            index_terms: self.index_terms,
-            facet: self.facet,
-            // Phase 5c: same mapping as UpdateArgs.
-            //   `--write-columnar` alone              → Some(empty PathBuf) = auto-infer.
-            //   `--write-columnar --columnar-schema P` → Some(P)            = explicit file.
-            //   flag absent                           → None                 = no columnar.
-            // The empty-PathBuf sentinel is recognised by
-            // `pipeline::run` / `infer_columnar_schema`.
-            write_columnar: if self.write_columnar {
-                Some(self.columnar_schema.unwrap_or_default())
-            } else {
-                None
-            },
-            strict_columnar: self.strict_columnar,
-            pdf_recompress: self.pdf_recompress,
-            pdf_metadata: self.pdf_metadata,
-            content_addressed: self.content_addressed,
-            pdf_fulltext: self.pdf_fulltext,
+            basename_only: self.basename_only, user_flags,
+            update: false, delete: Vec::new(),
+            resume_upload_id: None, verify_resume: false, atomic: false,
+            write_md5: self.write_md5, write_sha256: self.write_sha256,
+            index_names: self.index_names, index_terms: self.index_terms, facet: self.facet,
+            write_columnar: if self.write_columnar { Some(self.columnar_schema.unwrap_or_default()) } else { None },
+            strict_columnar: self.strict_columnar, pdf_recompress: self.pdf_recompress,
+            pdf_metadata: self.pdf_metadata, content_addressed: self.content_addressed,
+            pdf_fulltext: self.pdf_fulltext, recipients: self.recipient,
         })
     }
 }
 
 impl UpdateArgs {
     pub fn into_options(self, user_flags: UserSetFlags) -> Result<Options> {
-        let cpu_jobs = self
-            .jobs
-            .unwrap_or_else(|| num_cpus::get_physical().max(1));
+        let cpu_jobs = self.jobs.unwrap_or_else(|| num_cpus::get_physical().max(1));
         let read_jobs = parse_read_jobs(&self.read_jobs, cpu_jobs)?;
         let walk_jobs = self.walk_jobs.unwrap_or_else(|| cpu_jobs.min(4).max(1));
-
-        let solid = self
-            .archive
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.eq_ignore_ascii_case("7z"))
-            .unwrap_or(false);
+        let solid = self.archive.extension().and_then(|e| e.to_str())
+            .map(|s| s.eq_ignore_ascii_case("7z")).unwrap_or(false);
         if solid {
             bail!(".7z archives do not support `u` — rebuild the .7z from source");
         }
-
         let password = resolve_password(self.password.as_deref(), self.password_file.as_deref())?;
-
         if self.paths.is_empty() && self.delete.is_empty() {
             bail!("`tzip u` needs at least one input path or --delete GLOB");
         }
-
         Ok(Options {
-            archive: self.archive,
-            paths: self.paths,
-            method: self.method,
-            level: self.level,
-            cpu_jobs,
-            read_jobs,
-            walk_jobs,
-            password,
-            sort: self.sort,
-            exclude: self.exclude,
-            quiet: self.quiet,
-            verbose: self.verbose,
-            keep_cache: self.keep_cache,
-            streaming: false,
-            solid: false,
-            tui: self.tui,
-            classic_walk: false,
-            dispatch_io: false,
-            usb_info: false,
-            warn_contention: false,
-            #[cfg(any(
-                all(feature = "raw-apfs", target_os = "macos"),
-                target_os = "linux"
-            ))]
+            archive: self.archive, paths: self.paths, method: self.method, level: self.level,
+            cpu_jobs, read_jobs, walk_jobs, password,
+            sort: self.sort, exclude: self.exclude, quiet: self.quiet, verbose: self.verbose,
+            keep_cache: self.keep_cache, streaming: false, solid: false, tui: self.tui,
+            classic_walk: false, dispatch_io: false, usb_info: false, warn_contention: false,
+            #[cfg(any(all(feature = "raw-apfs", target_os = "macos"), target_os = "linux"))]
             raw_block: false,
             #[cfg(all(feature = "raw-apfs", any(target_os = "macos", target_os = "linux")))]
             apfs_device: None,
             #[cfg(all(feature = "io-uring", target_os = "linux"))]
             io_uring: false,
-            basename_only: self.basename_only,
-            user_flags,
-            update: true,
-            delete: self.delete,
-            resume_upload_id: self.resume_upload_id,
-            verify_resume: self.verify_resume,
+            basename_only: self.basename_only, user_flags,
+            update: true, delete: self.delete,
+            resume_upload_id: self.resume_upload_id, verify_resume: self.verify_resume,
             atomic: self.atomic,
-            // Explicit `--write-md5` / `--write-sha256` on `tzip u`.
-            // `run_update` may additionally set these to `true` after
-            // peeking the archive, if the existing entries already
-            // carry digests — so added/replaced entries match the
-            // archive's existing format.
-            write_md5: self.write_md5,
-            write_sha256: self.write_sha256,
-            // `tzip u`'s indexing flags land as a new `.segN` for
-            // each requested index kind (Phase 4). Append-mode
-            // specifically only rewrites the index segment covering
-            // the added entries; existing segments stay untouched.
-            // Rebuild mode treats these like a fresh create (full
-            // index over the merged entry set).
-            index_names: self.index_names,
-            index_terms: self.index_terms,
-            facet: self.facet,
-            // Phase 5b: append-mode emits a Parquet segment.
-            //   `--write-columnar` alone  → Some(empty PathBuf) =
-            //     auto-load schema from the existing base sidecar.
-            //   `--write-columnar --columnar-schema PATH` →
-            //     Some(PATH) = override with this schema.
-            //   flag absent → None = don't emit a columnar segment.
-            // The empty-PathBuf sentinel is recognised by
-            // `resolve_columnar_schema_for_update`.
-            write_columnar: if self.write_columnar {
-                Some(self.columnar_schema.unwrap_or_default())
-            } else {
-                None
-            },
-            strict_columnar: self.strict_columnar,
-            pdf_recompress: self.pdf_recompress,
-            pdf_metadata: self.pdf_metadata,
-            content_addressed: self.content_addressed,
-            pdf_fulltext: self.pdf_fulltext,
+            write_md5: self.write_md5, write_sha256: self.write_sha256,
+            index_names: self.index_names, index_terms: self.index_terms, facet: self.facet,
+            write_columnar: if self.write_columnar { Some(self.columnar_schema.unwrap_or_default()) } else { None },
+            strict_columnar: self.strict_columnar, pdf_recompress: self.pdf_recompress,
+            pdf_metadata: self.pdf_metadata, content_addressed: self.content_addressed,
+            pdf_fulltext: self.pdf_fulltext, recipients: self.recipient,
         })
     }
 }
@@ -1514,7 +1417,7 @@ impl ExtractArgs {
 
 // ── helpers ───────────────────────────────────────────────────────────────
 
-fn parse_read_jobs(raw: &str, cpu_jobs: usize) -> Result<usize> {
+pub(crate) fn parse_read_jobs(raw: &str, cpu_jobs: usize) -> Result<usize> {
     if raw.eq_ignore_ascii_case("auto") {
         return Ok(cpu_jobs.min(8).max(1));
     }
@@ -1972,6 +1875,9 @@ pub struct IngestArgs {
     pub quiet: bool,
     #[arg(short = 'v', long)]
     pub verbose: bool,
+    /// Hybrid PQC recipient public key(s). See `tzip create --recipient`.
+    #[arg(long = "recipient", value_name = "PK.pem")]
+    pub recipient: Vec<PathBuf>,
 }
 
 #[derive(Args, Debug)]

@@ -72,6 +72,7 @@ pub fn emit<W: Write + Seek>(
         index_terms: None,
         facet_body: None,
         pdf_pages: None,
+        pq_wrap: None,
     };
     zw.write_entry(e)?;
     // Stash on the writer so the manifest harvester can stamp the

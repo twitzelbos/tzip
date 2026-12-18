@@ -794,15 +794,14 @@ impl ServeState {
             atomic: true,
             write_md5: false,
             write_sha256: false,
-            index_names: false,
-            index_terms: Vec::new(),
-            facet: Vec::new(),
+            index_names: false, index_terms: Vec::new(), facet: Vec::new(),
             write_columnar: None,
             strict_columnar: false,
             pdf_recompress: false,
             pdf_metadata: false,
             content_addressed: false,
             pdf_fulltext: false,
+            recipients: Vec::new(),
         }
     }
 

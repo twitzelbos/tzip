@@ -1290,6 +1290,7 @@ impl VirtualFs {
             pdf_metadata: false,
             content_addressed: false,
             pdf_fulltext: false,
+            recipients: Vec::new(),
         })
     }
 }

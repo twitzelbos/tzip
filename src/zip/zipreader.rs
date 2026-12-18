@@ -1461,8 +1461,10 @@ fn parse_central_directory(bytes: &[u8], expected_count: u64) -> Result<Vec<Read
         let mut inner_method = method_on_wire;
         let mut md5_digest: Option<[u8; 16]> = None;
         let mut sha256_digest: Option<[u8; 32]> = None;
+        let mut pq_wrap: Option<Vec<u8>> = None;
 
-        // Walk extras: ZIP64 (0x0001), AES (0x9901), tzip-hash (0x7A68).
+        // Walk extras: ZIP64 (0x0001), AES (0x9901), tzip-hash (0x7A68),
+        // tzip-pqc-wrap (0x7A69).
         // Unknown extras are skipped (we only need to round-trip to re-emit).
         let mut ex = 0usize;
         while ex + 4 <= extra.len() {
@@ -1494,6 +1496,8 @@ fn parse_central_directory(bytes: &[u8], expected_count: u64) -> Result<Vec<Read
                 if sz >= 7 {
                     inner_method = u16::from_le_bytes([body[5], body[6]]);
                 }
+            } else if id == crate::zipformat::TZIP_PQ_WRAP_EXTRA_ID {
+                pq_wrap = Some(body.to_vec());
             } else if id == TZIP_HASH_EXTRA_ID && !body.is_empty() {
                 // tzip-native plaintext digest. Layout: [algo: u8] [digest].
                 // algo=1 → MD5 (16 bytes), algo=2 → SHA-256 (32 bytes).
@@ -1540,6 +1544,7 @@ fn parse_central_directory(bytes: &[u8], expected_count: u64) -> Result<Vec<Read
             lfh_total_size: 0,
             md5_digest,
             sha256_digest,
+            pq_wrap,
         });
     }
 

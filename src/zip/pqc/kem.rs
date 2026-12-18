@@ -168,7 +168,7 @@ pub fn wrap_body(
     Ok((ciphertext, WrapBlob(wrap_buf)))
 }
 
-fn wrap_one<R: RngCore + rand_core::CryptoRng>(
+pub(crate) fn wrap_one<R: RngCore + rand_core::CryptoRng>(
     rng: &mut R,
     recipient: &HybridRecipientPublicKey,
     dek: &[u8; DATA_KEY_LEN],
@@ -287,7 +287,7 @@ pub fn unwrap_body(
     bail!("pqc unwrap_body: no identity matched any recipient wrap")
 }
 
-fn try_unwrap_one(id: &HybridIdentity, wrap: &[u8]) -> Option<[u8; DATA_KEY_LEN]> {
+pub(crate) fn try_unwrap_one(id: &HybridIdentity, wrap: &[u8]) -> Option<[u8; DATA_KEY_LEN]> {
     debug_assert_eq!(wrap.len(), RECIPIENT_WRAP_LEN);
     let mut cur = 0usize;
     let eph_pub: [u8; X25519_PUB_LEN] = wrap[cur..cur + X25519_PUB_LEN].try_into().ok()?;

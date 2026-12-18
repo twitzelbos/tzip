@@ -30,3 +30,4 @@
 pub mod kem;
 pub mod keys;
 pub mod sig;
+pub mod wrap;

@@ -60,7 +60,7 @@ pub struct UserSetFlags {
 /// Shared options for both `create` and `u`. `update`/`delete`/`atomic` are
 /// set by `UpdateArgs::into_options`; `CreateArgs::into_options` leaves them
 /// at their defaults (update=false, delete empty, atomic=false).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Options {
     pub archive: PathBuf,
     pub paths: Vec<PathBuf>,
@@ -170,4 +170,13 @@ pub struct Options {
     /// LFH and CDR. Mutually exclusive with `password`; the CLI
     /// enforces that with `conflicts_with_all`.
     pub recipients: Vec<PathBuf>,
+    /// #242 per-entry recipient preservation. Keyed by `name_in_archive`;
+    /// value is the resolved hybrid recipient public keys for that
+    /// entry. Writable PQC mounts populate this at commit from each
+    /// dirty entry's original wrap set so edits don't silently narrow
+    /// recipient access. Empty for everything but mount commit.
+    pub pqc_recipient_overrides: std::collections::HashMap<
+        String,
+        std::sync::Arc<Vec<crate::pqc::kem::HybridRecipientPublicKey>>,
+    >,
 }

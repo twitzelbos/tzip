@@ -78,6 +78,7 @@ pub fn walk_stream_bulk(
                 dirfd: None,
                 basename: None,
                 external_attr: ext_attr,
+                pqc_recipient_override: None,
             };
             if tx.send(item).is_err() {
                 return Ok(());
@@ -252,6 +253,7 @@ fn walk_recursive(
                         dirfd: Some(Arc::clone(&dirfd)),
                         basename: Some(name),
                         external_attr: 0,
+                        pqc_recipient_override: None,
                     };
                     if tx.send(item).is_err() {
                         return Ok(());

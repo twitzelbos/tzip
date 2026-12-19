@@ -1136,6 +1136,7 @@ impl CreateArgs {
             strict_columnar: self.strict_columnar, pdf_recompress: self.pdf_recompress,
             pdf_metadata: self.pdf_metadata, content_addressed: self.content_addressed,
             pdf_fulltext: self.pdf_fulltext, recipients: self.recipient,
+            pqc_recipient_overrides: std::collections::HashMap::new(),
         })
     }
 }
@@ -1176,6 +1177,7 @@ impl UpdateArgs {
             strict_columnar: self.strict_columnar, pdf_recompress: self.pdf_recompress,
             pdf_metadata: self.pdf_metadata, content_addressed: self.content_addressed,
             pdf_fulltext: self.pdf_fulltext, recipients: self.recipient,
+            pqc_recipient_overrides: std::collections::HashMap::new(),
         })
     }
 }

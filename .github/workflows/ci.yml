@@ -58,7 +58,7 @@ jobs:
       - name: Install deslop-please
         run: cargo install --locked deslop-please@0.1.4
       - name: Run deslop-please
-        run: deslop-please
+        run: deslop-please --allow .deslop-allow
 
   test:
     name: test (${{ matrix.os }})

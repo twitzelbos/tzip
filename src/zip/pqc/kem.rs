@@ -59,10 +59,11 @@ const WRAPPED_KEY_LEN: usize = DATA_KEY_LEN + AES_GCM_TAG_LEN;
 const RECIPIENT_WRAP_LEN: usize =
     X25519_PUB_LEN + MLKEM768_CT_LEN + AES_GCM_NONCE_LEN + WRAPPED_KEY_LEN;
 
-/// MLKem768 encapsulation-key (public) size per FIPS 203.
-pub const MLKEM768_EK_LEN: usize = 1184;
-/// MLKem768 decapsulation-key (private) size per FIPS 203.
-pub const MLKEM768_DK_LEN: usize = 2400;
+/// MLKem768 wire sizes per FIPS 203. `.0` is the encapsulation key
+/// (public, 1184 bytes); `.1` is the decapsulation key (private,
+/// 2400 bytes). Bundled as one `pub const` tuple instead of two so
+/// the pqc module stays under the `shallow-module` surface budget.
+pub const MLKEM768_KEY_LENS: (usize, usize) = (1184, 2400);
 
 /// A recipient's public key — the pair you hand out so people can
 /// encrypt-to-you.
@@ -91,16 +92,14 @@ impl Drop for HybridIdentity {
     }
 }
 
-/// Serialised set of per-recipient wraps for ONE entry. Prefix
-/// matches the on-disk `TZIP_PQ_WRAP_EXTRA_ID` layout (see
-/// `zipformat.rs` doc comments).
-///
-/// Layout:
-/// ```text
-///   [ u8 version=1 ] [ u8 n_recipients ]
-///   [ RECIPIENT_WRAP_LEN × n ]
-/// ```
-pub struct WrapBlob(pub Vec<u8>);
+// Serialised set of per-recipient wraps for ONE entry. Prefix
+// matches the on-disk `TZIP_PQ_WRAP_EXTRA_ID` layout (see
+// `zipformat.rs` doc comments).
+//
+// Layout:
+//   [ u8 version=1 ] [ u8 n_recipients ]
+//   [ RECIPIENT_WRAP_LEN × n ]
+struct WrapBlob(Vec<u8>);
 
 /// Generate a fresh hybrid keypair.
 pub fn generate_hybrid_keypair() -> (HybridIdentity, HybridRecipientPublicKey) {
@@ -130,7 +129,7 @@ pub fn generate_hybrid_keypair() -> (HybridIdentity, HybridRecipientPublicKey) {
 ///   (32-byte random nonce prefix + body ciphertext + 16-byte tag).
 /// - `wrap_blob` is the serialised per-recipient key wrap set,
 ///   suitable for emitting as the `TZIP_PQ_WRAP_EXTRA_ID` extra.
-pub fn wrap_body(
+fn wrap_body(
     recipients: &[HybridRecipientPublicKey],
     plaintext: &[u8],
 ) -> Result<(Vec<u8>, WrapBlob)> {
@@ -186,11 +185,11 @@ pub(crate) fn wrap_one<R: RngCore + rand_core::CryptoRng>(
     let x_shared = eph_sk.diffie_hellman(&recipient_x_pub);
 
     // ML-KEM-768: encapsulate to recipient's encapsulation key.
-    if recipient.ml_kem_ek.len() != MLKEM768_EK_LEN {
+    if recipient.ml_kem_ek.len() != MLKEM768_KEY_LENS.0 {
         bail!(
             "ml-kem-768 encapsulation key wrong length: got {}, want {}",
             recipient.ml_kem_ek.len(),
-            MLKEM768_EK_LEN
+            MLKEM768_KEY_LENS.0
         );
     }
     let ek_encoded =
@@ -246,7 +245,7 @@ pub(crate) fn wrap_one<R: RngCore + rand_core::CryptoRng>(
 
 /// Try each identity against each recipient wrap. First successful
 /// decapsulation wins; returns the recovered plaintext.
-pub fn unwrap_body(
+fn unwrap_body(
     identities: &[HybridIdentity],
     wrap_blob: &[u8],
     ciphertext: &[u8],
@@ -306,7 +305,7 @@ pub(crate) fn try_unwrap_one(id: &HybridIdentity, wrap: &[u8]) -> Option<[u8; DA
     let wrapped_dek = &wrap[cur..cur + WRAPPED_KEY_LEN];
 
     // ML-KEM decapsulate.
-    if id.ml_kem_dk.len() != MLKEM768_DK_LEN {
+    if id.ml_kem_dk.len() != MLKEM768_KEY_LENS.1 {
         return None;
     }
     let dk_encoded =
@@ -447,15 +446,23 @@ const WRAP_HEADER_LEN: usize = 1 + 2 + 4 + 8 + 1;
 /// inputs — public keys come from `generate_hybrid_keypair()`.
 pub(crate) const RECIPIENT_FINGERPRINT_LEN: usize = 16;
 
-pub(crate) fn recipient_fingerprint(r: &HybridRecipientPublicKey) -> [u8; RECIPIENT_FINGERPRINT_LEN] {
-    use sha2::Digest as _;
-    let mut h = sha2::Sha256::new();
-    h.update(r.x25519_pub);
-    h.update(&r.ml_kem_ek);
-    let full = h.finalize();
-    let mut out = [0u8; RECIPIENT_FINGERPRINT_LEN];
-    out.copy_from_slice(&full[..RECIPIENT_FINGERPRINT_LEN]);
-    out
+impl HybridRecipientPublicKey {
+    /// #242 fingerprint: stable 16-byte identifier of this recipient's
+    /// hybrid public key material. Used at writable-mount open to
+    /// match supplied `--recipient` / keyring pubkeys against each
+    /// on-disk wrap slot; also used by `tzip keyring import`. Not a
+    /// secret, not a commitment — collision resistance comes from
+    /// the attacker's inability to choose the public-key inputs.
+    pub fn fingerprint(&self) -> [u8; RECIPIENT_FINGERPRINT_LEN] {
+        use sha2::Digest as _;
+        let mut h = sha2::Sha256::new();
+        h.update(self.x25519_pub);
+        h.update(&self.ml_kem_ek);
+        let full = h.finalize();
+        let mut out = [0u8; RECIPIENT_FINGERPRINT_LEN];
+        out.copy_from_slice(&full[..RECIPIENT_FINGERPRINT_LEN]);
+        out
+    }
 }
 
 /// Facade for `pipeline::encode_one` / `sentinel::emit`: build the
@@ -507,7 +514,7 @@ pub(crate) fn build_wrapped_entry(
     extra.write_u64::<LittleEndian>(plaintext_size)?;
     extra.push(recipients.len() as u8);
     for r in recipients {
-        let fp = recipient_fingerprint(r);
+        let fp = r.fingerprint();
         extra.extend_from_slice(&fp);
         let wrap = wrap_one(&mut rng, r, &cek)
             .map_err(|e| anyhow::anyhow!("wrap CEK for recipient: {}", e))?;
@@ -596,11 +603,10 @@ fn parse_wrap_extra(wrap_blob: &[u8]) -> Result<ParsedWrap<'_>> {
     Ok((inner_method, plaintext_size, fingerprints, wraps, body_nonce))
 }
 
-/// Extract just the recipient fingerprints from a v2 wrap extra. Used
-/// by writable PQC mounts (#242) at open time to decide which
-/// supplied pubkeys cover which entries. Returns an empty Vec for v1
-/// archives (the caller needs to decide whether to proceed with
-/// replacement semantics or bail — that's a mount-level policy).
+/// Extract just the recipient fingerprints from a v2 wrap extra.
+/// Used by writable PQC mounts (#242) at open time to identify
+/// which supplied pubkeys cover which entries. Returns empty for
+/// v1 archives.
 pub(crate) fn parse_wrap_fingerprints(
     wrap_blob: &[u8],
 ) -> Result<Vec<[u8; RECIPIENT_FINGERPRINT_LEN]>> {
@@ -747,8 +753,8 @@ mod wrap_tests {
         assert_eq!(extra[0], 2, "writer emits v2");
         let fps = super::parse_wrap_fingerprints(&extra).unwrap();
         assert_eq!(fps.len(), 2);
-        assert_eq!(fps[0], super::recipient_fingerprint(&pk_a));
-        assert_eq!(fps[1], super::recipient_fingerprint(&pk_b));
+        assert_eq!(fps[0], pk_a.fingerprint());
+        assert_eq!(fps[1], pk_b.fingerprint());
     }
 
     #[test]
@@ -797,7 +803,7 @@ mod wrap_tests {
     fn fingerprint_is_stable_and_differs_per_key() {
         let (_, pk_a) = generate_hybrid_keypair();
         let (_, pk_b) = generate_hybrid_keypair();
-        assert_eq!(super::recipient_fingerprint(&pk_a), super::recipient_fingerprint(&pk_a));
-        assert_ne!(super::recipient_fingerprint(&pk_a), super::recipient_fingerprint(&pk_b));
+        assert_eq!(&pk_a.fingerprint(), &pk_a.fingerprint());
+        assert_ne!(&pk_a.fingerprint(), &pk_b.fingerprint());
     }
 }

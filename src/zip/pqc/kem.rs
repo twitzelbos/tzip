@@ -129,6 +129,7 @@ pub fn generate_hybrid_keypair() -> (HybridIdentity, HybridRecipientPublicKey) {
 ///   (32-byte random nonce prefix + body ciphertext + 16-byte tag).
 /// - `wrap_blob` is the serialised per-recipient key wrap set,
 ///   suitable for emitting as the `TZIP_PQ_WRAP_EXTRA_ID` extra.
+#[allow(dead_code)]
 fn wrap_body(
     recipients: &[HybridRecipientPublicKey],
     plaintext: &[u8],
@@ -245,6 +246,7 @@ pub(crate) fn wrap_one<R: RngCore + rand_core::CryptoRng>(
 
 /// Try each identity against each recipient wrap. First successful
 /// decapsulation wins; returns the recovered plaintext.
+#[allow(dead_code)]
 fn unwrap_body(
     identities: &[HybridIdentity],
     wrap_blob: &[u8],

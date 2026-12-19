@@ -1544,20 +1544,51 @@ Lives under `src/zip/pqc/{mod,kem,sig,keys}.rs` (physically under
 `src/zip/` to keep `src/` under deslop-please's `wide-directory`
 cap; imported as `crate::pqc::*`).
 
+### Per-entry recipient preservation on writable PQC mounts (#242)
+
+A writable PQC mount (`tzip mount --write --identity`) re-wraps
+each dirty entry for the SAME recipient set its original carried,
+rather than collapsing every dirty entry to the mount-time
+`--recipient` list (the #240 replacement semantics).
+
+Wire format bump: every wrap extra now stores a 16-byte
+SHA-256-truncated fingerprint per recipient (v2 format;
+readers still accept v1 for pre-#242 archives).
+
+Operator flow:
+
+```bash
+# Fingerprints the recipient pubkey + stores it in the system
+# keyring (macOS Keychain, Linux Secret Service, Windows Cred Mgr).
+tzip keyring import alice.pub
+tzip keyring import bob.pub
+tzip keyring import carol.pub
+
+# Mount writable. tzip resolves each entry's wrap fingerprints
+# against the keyring; on commit, every dirty entry re-wraps for
+# its ORIGINAL set.
+tzip mount archive.zip /mnt/arch --write --identity alice.key
+```
+
+Operators without a system keyring daemon (CI, headless servers)
+can still pass `--recipient PUB.pem` explicitly. If any
+fingerprint is unresolved, the mount refuses to open and names
+the first missing fingerprint — pass `--allow-recipient-narrowing`
+to deliberately fall back to the mount-level `--recipient` set
+for those entries (narrows per-entry access on commit).
+
 ### Not yet shipped
 
 Called out so operators know what the follow-up PRs will bring:
 
-- **Per-entry wrap preservation on writable PQC mount.** Today a
-  dirty entry adopts the mount-time `--recipient` set (even if
-  the original wrap was for a different set). Option 1 from #238
-  — re-wrap each dirty entry for its original recipient list,
-  parsed from the carry-through extras — is the follow-up.
 - **macOS FSKit `--identity`.** Writable PQC mount ships on
   Linux/FUSE3; the FSKit adapter still refuses `--identity`.
 - **`slh-dsa`** (FIPS 205, hash-based) behind a feature flag — for
   threat models that dismiss lattice assumptions.
-- **Keychain / HSM** key storage. Keys are files on disk for v1.
+- **HSM** key storage. Hybrid identity keys still live as files
+  on disk; the system keyring only stores recipient PUBLIC keys
+  (#242). Private key material in TPM / YubiKey / cloud HSM is a
+  future PR.
 - **X-Wing** adoption. The CFRG X-Wing draft is still at -11 and
   not wire-stable; we're hand-composing ML-KEM + X25519 → HKDF
   ourselves until the RFC finalizes, then swapping in [RustCrypto's

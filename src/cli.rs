@@ -8,7 +8,7 @@ pub use crate::options::{resolve_password, Options, UserSetFlags};
 
 // #234 PQC subcommand args are defined alongside their command
 // modules to keep cli.rs under deslop-please's `long-file` cap.
-pub use crate::keygen::KeygenArgs;
+pub use crate::keygen::{KeygenArgs, KeyringArgs};
 pub use crate::sign::{SignArgs, SignOptions};
 
 impl UserSetFlags {
@@ -127,6 +127,13 @@ pub enum Cmd {
     /// Sign an archive with ML-DSA-65; emits `.tzip/sig.v1`.
     /// Repeatable `--identity` makes multi-signer archives. #234.
     Sign(SignArgs),
+
+    /// #242: import or probe hybrid recipient public keys stored
+    /// in the system keyring (macOS Keychain / Linux Secret
+    /// Service / Windows Credential Manager). Writable PQC mounts
+    /// resolve per-entry recipient fingerprints against these
+    /// stored pubkeys.
+    Keyring(KeyringArgs),
 }
 
 // ── Create ─────────────────────────────────────────────────────────────────

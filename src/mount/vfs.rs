@@ -143,6 +143,12 @@ pub struct VirtualFs {
     /// LRU first, then disk, then decompress. Writes/truncates/
     /// unlinks invalidate so stale bodies don't get served.
     read_cache: std::sync::Mutex<Option<std::sync::Arc<crate::mount::read_cache::ReadCache>>>,
+    /// #234 phase 2 follow-up: hybrid PQC identity keys. Tried in
+    /// order against every recipient slot on each PQC-wrapped entry
+    /// (method 65532) during the read path. Empty = no identity
+    /// attached; mounting an archive with encrypted entries then
+    /// fails on first read, same shape as a missing AES password.
+    identities: Vec<crate::pqc::kem::HybridIdentity>,
 }
 
 struct MutableState {
@@ -218,12 +224,23 @@ impl VirtualFs {
         cache_mb: usize,
         verbose: bool,
     ) -> Result<Self> {
-        Self::new_full(archive, password, cache_mb, verbose, false, PathBuf::new())
+        Self::new_full(
+            archive,
+            password,
+            cache_mb,
+            verbose,
+            false,
+            PathBuf::new(),
+            Vec::new(),
+        )
     }
 
     /// Full constructor. When `writable` is true, `archive_path` must
     /// point at the on-disk archive so `commit()` can drive the update
-    /// engine against it.
+    /// engine against it. `identities` is the set of hybrid PQC
+    /// private keys used to decrypt method-65532 bodies at read time;
+    /// pass `Vec::new()` for archives that don't need PQC decryption.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_full(
         archive: Archive,
         password: Option<String>,
@@ -231,6 +248,7 @@ impl VirtualFs {
         verbose: bool,
         writable: bool,
         archive_path: PathBuf,
+        identities: Vec<crate::pqc::kem::HybridIdentity>,
     ) -> Result<Self> {
         let (nodes, children) = build_tree(&archive);
         Ok(Self {
@@ -249,6 +267,7 @@ impl VirtualFs {
             archive_path,
             journal: std::sync::Mutex::new(None),
             read_cache: std::sync::Mutex::new(None),
+            identities,
         })
     }
 
@@ -425,7 +444,17 @@ impl VirtualFs {
             (re.name.clone(), re.uncomp_size as usize)
         };
         let mut out: Vec<u8> = Vec::with_capacity(expected.min(16 * 1024 * 1024));
-        arch.stream_entry_to(entry_idx, self.password.as_deref(), &mut out)?;
+        let ids_opt = if self.identities.is_empty() {
+            None
+        } else {
+            Some(self.identities.as_slice())
+        };
+        arch.stream_entry_to_with_identities(
+            entry_idx,
+            self.password.as_deref(),
+            ids_opt,
+            &mut out,
+        )?;
         if self.verbose && (expected > 16 * 1024 * 1024) {
             eprintln!(
                 "tzip mount: decompressed {} ({} MiB) into cache",

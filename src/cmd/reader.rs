@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[allow(unused_imports)]
 use crate::decompress::ReadMethod;
 use crate::sources::{http::HttpSource, s3::S3Source};
-use crate::zipreader::{method_from_id, stream_entry_source_to, Archive, ReadEntry};
+use crate::zipreader::{method_from_id, Archive, ReadEntry};
 
 /// Which reader op is running and what it needs. Lives here (not in
 /// `cli`) so the reader module isn't forced to depend on `cli`,
@@ -452,6 +452,16 @@ pub fn run_extract(opts: ReaderOptions) -> Result<()> {
     }
     p("open_archive", t);
 
+    // #234 phase 2: load PQC identities once; share across workers via
+    // an Arc<Vec<_>>. Private-key material is expensive to re-read per
+    // worker and fine to share immutably.
+    let identities: Vec<crate::pqc::kem::HybridIdentity> = opts
+        .identities
+        .iter()
+        .map(|p| crate::pqc::keys::read_hybrid_priv_file(p))
+        .collect::<Result<_>>()?;
+    let identities = std::sync::Arc::new(identities);
+
     let selected_set: Option<std::collections::HashSet<String>> = if names_filter.is_empty() {
         None
     } else {
@@ -566,6 +576,7 @@ pub fn run_extract(opts: ReaderOptions) -> Result<()> {
             let spec = spec.clone();
             let extracted = &extracted;
             let worker_hint = worker_hint.clone();
+            let identities = std::sync::Arc::clone(&identities);
             let handle = scope.spawn(move || -> Result<()> {
                 let mut source = open_source_for_with_hint(&spec, worker_hint)
                     .with_context(|| format!("open worker source for {}", spec))?;
@@ -587,7 +598,18 @@ pub fn run_extract(opts: ReaderOptions) -> Result<()> {
                         // enough to drain. The default 8 KiB costs ~6
                         // syscalls on a 50 KiB entry.
                         let mut buf = BufWriter::with_capacity(64 * 1024, f);
-                        stream_entry_source_to(&mut *source, &re, password.as_deref(), &mut buf)?;
+                        let id_slice = if identities.is_empty() {
+                            None
+                        } else {
+                            Some(identities.as_slice())
+                        };
+                        crate::zipreader::stream_entry_source_to_with_identities(
+                            &mut *source,
+                            &re,
+                            password.as_deref(),
+                            id_slice,
+                            &mut buf,
+                        )?;
                         buf.flush().context("flush extract buffer")?;
                         // Hold the handle open for the metadata ops so we
                         // avoid a second `open`+`close` per entry. On APFS

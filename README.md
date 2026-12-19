@@ -1467,21 +1467,44 @@ on large archives — proportional to CDR size, not archive size.
 (#188). With `--signer`, both the manifest check and the
 signature check must pass for exit 0.
 
-### Recipient encryption (primitives shipped, CLI wiring in a follow-up)
+### Recipient encryption
 
-The hybrid KEM primitives and wire-format extra ID (`0x7A69`,
-`TZIP_PQ_WRAP_EXTRA_ID` in `src/zip/zipformat.rs`) landed in #235,
-and `tzip keygen --pq-hybrid` generates the keypairs:
+Encrypt once, decrypt with any one of N recipient keys — no shared
+passphrase. Primitives, wire format (method `65532`, extra ID
+`0x7A69` / `TZIP_PQ_WRAP_EXTRA_ID` in `src/zip/zipformat.rs`), and
+the CLI are all in main.
+
+Generate a keypair:
 
 ```
 tzip keygen --pq-hybrid ./bob.pub ./bob.key
 ```
 
-But the `--recipient <PUB>` flag on `tzip create` / `tzip u` /
-`tzip ingest` and `--identity <PRIV>` on the reader side (`cat`,
-`x`, `grep`, `mount`) are a focused follow-up PR, not yet in main.
-For **encrypted archives today**, use `-p` / `--password` — AES-256
-AE-2 is already PQ-safe for confidentiality.
+Encrypt an archive to one or more recipients:
+
+```
+tzip create secret.zip docs/ \
+  --recipient alice.pub --recipient bob.pub
+```
+
+Decrypt as any listed recipient:
+
+```
+tzip cat   secret.zip docs/plan.md --identity bob.key
+tzip x     secret.zip --to out/    --identity bob.key
+tzip grep  'TODO' secret.zip       --identity bob.key
+tzip mount secret.zip /mnt/secret  --identity bob.key    # read-only
+```
+
+The per-entry CEK is AES-256-GCM, wrapped per recipient via
+ML-KEM-768 + X25519 → HKDF-SHA256. `--recipient` and
+`--password` are mutually exclusive on `create`.
+
+Writable mount of a PQC-encrypted archive is refused for now
+(`tzip mount --write --identity` would silently downgrade touched
+entries to plaintext at commit time — see #238). macOS FSKit
+mount with `--identity` is deferred to a follow-up as well; use
+Linux/FUSE3 or `tzip x --identity` on macOS.
 
 ### Cross-tool compatibility
 
@@ -1512,9 +1535,8 @@ cap; imported as `crate::pqc::*`).
 
 Called out so operators know what the follow-up PRs will bring:
 
-- **`--recipient` / `--identity`** CLI wiring for actual
-  encrypt-on-create / decrypt-on-read (next PR; primitives are
-  already in).
+- **Writable PQC mount + macOS FSKit `--identity`.** Tracked in
+  #238; refused today with a clear error.
 - **`slh-dsa`** (FIPS 205, hash-based) behind a feature flag — for
   threat models that dismiss lattice assumptions.
 - **Keychain / HSM** key storage. Keys are files on disk for v1.

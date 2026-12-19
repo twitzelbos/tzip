@@ -32,11 +32,21 @@ use std::sync::{Arc, Mutex};
 
 use crate::cli::GrepOptions;
 use crate::reader::open_archive_with_cache;
-use crate::zipreader::{stream_entry_source_to, ReadEntry};
+use crate::zipreader::{stream_entry_source_to_with_identities, ReadEntry};
 
 const CHECKPOINT_VERSION: u32 = 1;
 
 pub fn run(opts: GrepOptions) -> Result<()> {
+    // #234 phase 2: resolve PQC identity files once up-front; share
+    // via an Arc. Reading each private key is O(ms) and we don't want
+    // to repeat it per archive / per entry.
+    let identities: Vec<crate::pqc::kem::HybridIdentity> = opts
+        .identities
+        .iter()
+        .map(|p| crate::pqc::keys::read_hybrid_priv_file(p))
+        .collect::<Result<_>>()?;
+    let identities = Arc::new(identities);
+
     // 1. Expand the archive list: locals pass through, s3://…/*.zip
     //    goes through ListObjectsV2.
     let archives = crate::shards::expand(&opts.archives)?;
@@ -96,6 +106,7 @@ pub fn run(opts: GrepOptions) -> Result<()> {
                     Arc::clone(&shared_out),
                     cache.clone(),
                     report.clone(),
+                    Arc::clone(&identities),
                 )
             })
     })?;
@@ -120,6 +131,7 @@ fn process_archive(
     out: Arc<Mutex<Box<dyn Write + Send>>>,
     cache: Option<Arc<crate::indexcache::IndexCache>>,
     report: crate::report::RunReport,
+    identities: Arc<Vec<crate::pqc::kem::HybridIdentity>>,
 ) -> Result<()> {
     // Phase 1: parse CDR, filter entries, populate lfh_total_size.
     let mut driver = open_archive_with_cache(url, cache)
@@ -356,6 +368,7 @@ fn process_archive(
             let report = report.clone();
             let worker_hint = worker_hint.clone();
             let pdf_page_candidates = pdf_page_candidates.clone();
+            let identities = Arc::clone(&identities);
             let handle = scope.spawn(move || -> Result<()> {
                 let mut source = crate::reader::open_source_for_with_hint(&url, worker_hint)
                     .with_context(|| format!("open inner source for {}", url))?;
@@ -384,6 +397,7 @@ fn process_archive(
                         &out,
                         archive_has_pdf_pages,
                         pdf_page_candidates.as_deref(),
+                        &identities,
                     ) {
                         eprintln!("tzip grep: {} — {:#}", re.name, e);
                         report.record_skip(format!("{}:{}", url, re.name), format!("{:#}", e));
@@ -419,6 +433,7 @@ fn scan_entry(
     pdf_page_candidates: Option<
         &std::collections::HashMap<u32, std::collections::HashSet<u32>>,
     >,
+    identities: &[crate::pqc::kem::HybridIdentity],
 ) -> Result<()> {
     // #182 phase 2 follow-up: PDF-aware branch. When the archive has
     // a `.tzip/pdf-pages.v1` sidecar AND this entry is a `.pdf` AND
@@ -457,7 +472,7 @@ fn scan_entry(
             return Ok(());
         }
         let match_count =
-            scan_pdf_entry(url, source, re, regex, opts, out, pages_filter)
+            scan_pdf_entry(url, source, re, regex, opts, out, pages_filter, identities)
                 .with_context(|| format!("pdf-scan body of {} in {}", re.name, url))?;
         if let Some(w) = cp_writer {
             let rec = CheckpointEntry {
@@ -499,8 +514,15 @@ fn scan_entry(
     {
         let tee: Option<&mut File> = exec_tmp.as_mut().map(|f| f.as_file_mut());
         let mut scanner = LineScanner::new(regex, tee, emit_ctx, stop_after_first);
-        stream_entry_source_to(source, re, opts.password.as_deref(), &mut scanner)
-            .with_context(|| format!("read body of {} in {}", re.name, url))?;
+        let ids_opt = if identities.is_empty() { None } else { Some(identities) };
+        stream_entry_source_to_with_identities(
+            source,
+            re,
+            opts.password.as_deref(),
+            ids_opt,
+            &mut scanner,
+        )
+        .with_context(|| format!("read body of {} in {}", re.name, url))?;
         match_count = scanner.match_count();
         scanner
             .finish()
@@ -786,10 +808,18 @@ fn scan_pdf_entry(
     opts: &GrepOptions,
     out: &Arc<Mutex<Box<dyn Write + Send>>>,
     pages_filter: Option<&std::collections::HashSet<u32>>,
+    identities: &[crate::pqc::kem::HybridIdentity],
 ) -> Result<u64> {
     let mut body: Vec<u8> = Vec::new();
-    stream_entry_source_to(source, re, opts.password.as_deref(), &mut body)
-        .with_context(|| format!("read body of {} in {}", re.name, url))?;
+    let ids_opt = if identities.is_empty() { None } else { Some(identities) };
+    stream_entry_source_to_with_identities(
+        source,
+        re,
+        opts.password.as_deref(),
+        ids_opt,
+        &mut body,
+    )
+    .with_context(|| format!("read body of {} in {}", re.name, url))?;
     // Malformed PDFs: report zero matches rather than erroring the
     // whole grep. The ingest path has the same behaviour.
     let pages = match crate::pdf_fulltext::extract_pages(&body) {

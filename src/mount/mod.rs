@@ -105,6 +105,10 @@ pub struct MountOptions {
     /// that also has a journal attached — `--no-journal` skips it
     /// regardless.
     pub read_cache_mb: u64,
+    /// #234 phase 2 follow-up: hybrid PQC identity key files. Loaded
+    /// at mount time and attached to the VFS so method-65532 bodies
+    /// decrypt transparently on read. Empty = no PQC identity.
+    pub identities: Vec<PathBuf>,
 }
 
 /// Dispatch for the MountAction variants.

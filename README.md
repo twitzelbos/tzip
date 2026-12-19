@@ -1500,10 +1500,23 @@ The per-entry CEK is AES-256-GCM, wrapped per recipient via
 ML-KEM-768 + X25519 → HKDF-SHA256. `--recipient` and
 `--password` are mutually exclusive on `create`.
 
-Writable mount of a PQC-encrypted archive is refused for now
-(`tzip mount --write --identity` would silently downgrade touched
-entries to plaintext at commit time — see #238). macOS FSKit
-mount with `--identity` is deferred to a follow-up as well; use
+Writable PQC mount — pass a mount-time recipient set:
+
+```
+tzip mount --write --identity bob.key --recipient bob.pub \
+    secret.zip /mnt/secret
+```
+
+On unmount, every touched entry is re-wrapped for the
+mount-time `--recipient` keys (repeatable; one `--recipient` is
+the minimum). Untouched entries pass through the carry path with
+their original wrap preserved. This is a *replacement* semantic:
+a dirty entry's new wrap is exactly the mount-time recipient set,
+even if the original wrap was for a different (super)set. Without
+`--recipient`, `--write --identity` is refused up front so a
+touched entry can never land back on disk as plaintext Deflate.
+
+macOS FSKit mount with `--identity` is still deferred; use
 Linux/FUSE3 or `tzip x --identity` on macOS.
 
 ### Cross-tool compatibility
@@ -1535,8 +1548,13 @@ cap; imported as `crate::pqc::*`).
 
 Called out so operators know what the follow-up PRs will bring:
 
-- **Writable PQC mount + macOS FSKit `--identity`.** Tracked in
-  #238; refused today with a clear error.
+- **Per-entry wrap preservation on writable PQC mount.** Today a
+  dirty entry adopts the mount-time `--recipient` set (even if
+  the original wrap was for a different set). Option 1 from #238
+  — re-wrap each dirty entry for its original recipient list,
+  parsed from the carry-through extras — is the follow-up.
+- **macOS FSKit `--identity`.** Writable PQC mount ships on
+  Linux/FUSE3; the FSKit adapter still refuses `--identity`.
 - **`slh-dsa`** (FIPS 205, hash-based) behind a feature flag — for
   threat models that dismiss lattice assumptions.
 - **Keychain / HSM** key storage. Keys are files on disk for v1.
@@ -1582,6 +1600,8 @@ tzip mount https://example.com/release.zip /tmp/mnt &
 | `--checkpoint-every <SEC>` | 300 | **Writable Linux mounts only.** Periodic-checkpoint interval in seconds. A background thread auto-commits pending edits every N seconds and rotates the write-journal, so a crash replays at most `N` seconds of work instead of everything since mount. `0` disables (unmount-only commit); values below 10 clamp up to 10. |
 | `--read-cache-mb <MIB>` | 1024 | **Writable Linux mounts only.** Size budget for the disk-backed read cache under the session dir — decompressed entry bodies land on disk alongside the journal so repeat reads on large archives skip decompression without thrashing the `--cache-mb` RAM LRU. `0` disables (RAM-only reads). GCs with the session dir on clean unmount. |
 | `--replay-journal <DIR>` | | **Recovery mode.** Doesn't mount — reads the write-journal at `<DIR>` and reapplies the recorded mutations against the archive, committing via `tzip u --atomic`. The archive path is read from the journal header; override with `--archive` on the positional slot if you've moved the file. Session dir is deleted on successful commit. |
+| `--identity <SK.pem>` | | **PQC decryption.** Hybrid PQC identity key(s) used to decrypt method-65532 entries on read. Repeatable. Combining with `--write` also requires `--recipient` (see below). |
+| `--recipient <PUB.pem>` | | **PQC commit re-wrap.** Hybrid PQC recipient public key(s). Required with `--write --identity`: on unmount every dirty entry is re-wrapped for exactly this recipient set. Unmodified entries pass through verbatim. Ignored on read-only mounts and non-PQC archives. |
 
 ### Semantics
 

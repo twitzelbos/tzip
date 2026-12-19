@@ -224,12 +224,23 @@ impl VirtualFs {
         cache_mb: usize,
         verbose: bool,
     ) -> Result<Self> {
-        Self::new_full(archive, password, cache_mb, verbose, false, PathBuf::new())
+        Self::new_full(
+            archive,
+            password,
+            cache_mb,
+            verbose,
+            false,
+            PathBuf::new(),
+            Vec::new(),
+        )
     }
 
     /// Full constructor. When `writable` is true, `archive_path` must
     /// point at the on-disk archive so `commit()` can drive the update
-    /// engine against it.
+    /// engine against it. `identities` is the set of hybrid PQC
+    /// private keys used to decrypt method-65532 bodies at read time;
+    /// pass `Vec::new()` for archives that don't need PQC decryption.
+    #[allow(clippy::too_many_arguments)]
     pub fn new_full(
         archive: Archive,
         password: Option<String>,
@@ -237,6 +248,7 @@ impl VirtualFs {
         verbose: bool,
         writable: bool,
         archive_path: PathBuf,
+        identities: Vec<crate::pqc::kem::HybridIdentity>,
     ) -> Result<Self> {
         let (nodes, children) = build_tree(&archive);
         Ok(Self {
@@ -255,15 +267,8 @@ impl VirtualFs {
             archive_path,
             journal: std::sync::Mutex::new(None),
             read_cache: std::sync::Mutex::new(None),
-            identities: Vec::new(),
+            identities,
         })
-    }
-
-    /// #234 phase 2 follow-up: attach hybrid PQC identity keys used
-    /// to decrypt method-65532 bodies at read time. Called once after
-    /// construction; subsequent calls overwrite. Empty slice = clear.
-    pub fn attach_identities(&mut self, identities: Vec<crate::pqc::kem::HybridIdentity>) {
-        self.identities = identities;
     }
 
     /// Read-side accessor that locks + clones the current journal

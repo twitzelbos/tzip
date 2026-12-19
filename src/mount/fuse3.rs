@@ -94,28 +94,19 @@ pub fn mount(opts: MountOptions) -> Result<()> {
         // exposes via `into_archive()`.
         archive.into_archive()
     };
-    let mut vfs = VirtualFs::new_full(
-        archive,
-        opts.password.clone(),
-        opts.cache_mb,
-        opts.verbose,
-        writable,
-        archive_path.clone(),
-    )?;
-
     // #234 phase 2 follow-up: load PQC identities (if any) once up
     // front. Bail here on malformed keys so we never land in the
-    // VFS loop only to fail on first read.
-    if !opts.identities.is_empty() {
-        // Writable + --identity would silently *downgrade* the
-        // archive on commit: `commit_options()` re-emits dirty
-        // bodies through `pipeline::run` with `recipients: vec![]`,
-        // which produces plaintext deflate entries where the
-        // originals were PQC-wrapped. Refuse until the commit path
-        // learns to preserve recipient wraps across unmodified
-        // entries and accept a `--recipient` flag for touched ones.
-        // Tracked in a follow-up issue (search `tzip --identity
-        // writable mount`).
+    // VFS loop only to fail on first read. Writable + --identity
+    // would silently *downgrade* the archive on commit:
+    // `commit_options()` re-emits dirty bodies through `pipeline::run`
+    // with `recipients: vec![]`, which produces plaintext deflate
+    // entries where the originals were PQC-wrapped. Refuse until the
+    // commit path learns to preserve recipient wraps across unmodified
+    // entries and accept a `--recipient` flag for touched ones.
+    // Tracked in issue #238.
+    let identities: Vec<crate::pqc::kem::HybridIdentity> = if opts.identities.is_empty() {
+        Vec::new()
+    } else {
         if writable {
             bail!(
                 "tzip mount --identity with --write would silently downgrade \
@@ -124,14 +115,21 @@ pub fn mount(opts: MountOptions) -> Result<()> {
                  `tzip c --recipient`"
             );
         }
-        let identities: Vec<crate::pqc::kem::HybridIdentity> = opts
-            .identities
+        opts.identities
             .iter()
             .map(|p| crate::pqc::keys::read_hybrid_priv_file(p))
             .collect::<Result<_>>()
-            .context("load --identity key(s) for mount")?;
-        vfs.attach_identities(identities);
-    }
+            .context("load --identity key(s) for mount")?
+    };
+    let mut vfs = VirtualFs::new_full(
+        archive,
+        opts.password.clone(),
+        opts.cache_mb,
+        opts.verbose,
+        writable,
+        archive_path.clone(),
+        identities,
+    )?;
 
     // Writable, local archive, and operator hasn't opted out →
     // attach an on-disk journal so `tzip mount --replay-journal`

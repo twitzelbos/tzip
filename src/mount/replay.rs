@@ -147,6 +147,7 @@ pub fn replay_session(
         verbose,
         /* writable = */ true,
         archive_path.clone(),
+        Vec::new(), // replay path doesn't carry PQC identities (#234 phase 3)
     )?;
 
     // Deliberately do NOT attach a journal to the replay VFS — the

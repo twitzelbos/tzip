@@ -95,7 +95,7 @@ fn pem_encode(label: &str, body: &[u8]) -> String {
 //  Decode
 // ──────────────────────────────────────────────────────────────────────────
 
-fn decode_hybrid_pub(s: &str) -> Result<HybridRecipientPublicKey> {
+pub(crate) fn decode_hybrid_pub(s: &str) -> Result<HybridRecipientPublicKey> {
     let body = pem_decode(s, LABEL_HYBRID_PUB)?;
     if body.len() != HYBRID_PUB_BODY_LEN {
         bail!(

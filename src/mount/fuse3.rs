@@ -149,7 +149,55 @@ pub fn mount(opts: MountOptions) -> Result<()> {
             Vec::new()
         };
 
-    let mut vfs = VirtualFs::new_full(
+    // #242: resolve the set of recipient fingerprints the archive
+    // actually carries. For a writable PQC mount this is what makes
+    // per-entry preservation work — every fingerprint maps to a
+    // concrete HybridRecipientPublicKey the commit path can re-wrap
+    // against. The adapter does the resolution here (not in VFS) so
+    // we can bail BEFORE the mount succeeds if any fingerprint is
+    // unresolved. Non-writable or non-PQC mounts skip this entirely.
+    let resolved_recipients = if writable && !identities.is_empty() {
+        let required: std::collections::HashSet<[u8; 16]> = {
+            // Hit the archive once to pull per-entry fingerprints.
+            // We can't query the VFS yet (not built), so do the
+            // same walk here — matches what VirtualFs::new_full does.
+            let mut set = std::collections::HashSet::new();
+            let probe = reader::open_archive(&opts.archive_spec)
+                .with_context(|| format!("re-open archive {} for fingerprint probe", opts.archive_spec))?
+                .into_archive();
+            for entry in probe.iter_entries() {
+                if let Some(wrap) = &entry.pq_wrap {
+                    if let Ok(fps) = crate::pqc::kem::parse_wrap_fingerprints(wrap) {
+                        for fp in fps {
+                            set.insert(fp);
+                        }
+                    }
+                }
+            }
+            set
+        };
+        super::pqc_keyring::resolve_recipients(
+            &required,
+            &opts.recipients,
+            opts.allow_recipient_narrowing,
+        )?
+    } else {
+        std::collections::HashMap::new()
+    };
+    if writable
+        && !identities.is_empty()
+        && !resolved_recipients.is_empty()
+        && !opts.quiet
+    {
+        eprintln!(
+            "tzip mount: --write --identity resolved {} recipient pubkey(s) for \
+             per-entry preservation (dirty entries re-wrap for their original \
+             recipient set; new files use mount-level --recipient set)",
+            resolved_recipients.len()
+        );
+    }
+
+    let vfs = VirtualFs::new_full_v2(
         archive,
         opts.password.clone(),
         opts.cache_mb,
@@ -158,7 +206,9 @@ pub fn mount(opts: MountOptions) -> Result<()> {
         archive_path.clone(),
         identities,
         commit_recipients,
+        resolved_recipients,
     )?;
+    let mut vfs = vfs;
 
     // Writable, local archive, and operator hasn't opted out →
     // attach an on-disk journal so `tzip mount --replay-journal`

@@ -928,6 +928,18 @@ pub struct MountArgs {
     #[arg(long = "recipient", value_name = "PUB.pem")]
     pub recipient: Vec<PathBuf>,
 
+    /// #242: on a writable PQC mount, fall back to the mount-level
+    /// `--recipient` set for any entry whose original wrap carried
+    /// a recipient fingerprint that couldn't be resolved via
+    /// `--recipient` files or the system keyring. Without this
+    /// flag the mount refuses to open when any fingerprint is
+    /// unresolved (the safe default — prevents silent narrowing
+    /// of per-entry access control). Opt in only when you've
+    /// deliberately chosen to re-wrap touched entries for a
+    /// narrower recipient set than the originals.
+    #[arg(long = "allow-recipient-narrowing")]
+    pub allow_recipient_narrowing: bool,
+
     #[arg(short = 'q', long)]
     pub quiet: bool,
 
@@ -1424,6 +1436,7 @@ impl MountArgs {
             verbose: self.verbose,
             identities: self.identity,
             recipients: self.recipient,
+            allow_recipient_narrowing: self.allow_recipient_narrowing,
         }))
     }
 }

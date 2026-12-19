@@ -324,6 +324,9 @@ path = "tests/cmd/pqc/create_cat.rs"
 name = "pqc_readers_identity"
 path = "tests/cmd/pqc/readers_identity.rs"
 [[test]]
+name = "pqc_mount_write_rewrap"
+path = "tests/cmd/pqc/mount_write_rewrap.rs"
+[[test]]
 name = "crash_matrix"
 path = "tests/zip/crash_matrix.rs"
 [[test]]

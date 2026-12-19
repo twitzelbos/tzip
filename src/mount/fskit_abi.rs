@@ -201,6 +201,7 @@ unsafe fn open_volume_impl(
         writable,
         archive_path,
         Vec::new(), // FSKit path doesn't carry PQC identities yet (#234 phase 3)
+        Vec::new(), // nor commit-time recipients (#238)
     ) {
         Ok(v) => v,
         Err(e) => return write_err(out_err, &format!("vfs init: {:#}", e)),

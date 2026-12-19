@@ -67,6 +67,7 @@ fn s3_mount_write_commit_updates_object() {
         /* writable = */ true,
         archive_spec.into(),
         Vec::new(),
+        Vec::new(),
     )
     .unwrap();
 

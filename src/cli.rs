@@ -919,6 +919,15 @@ pub struct MountArgs {
     #[arg(long = "identity", value_name = "SK.pem")]
     pub identity: Vec<PathBuf>,
 
+    /// Hybrid PQC recipient public key(s) for commit re-wrap on
+    /// `--write --identity`. Required for that combination (#238)
+    /// — on commit the mount re-emits every touched entry wrapped
+    /// for exactly this recipient set. Note: this REPLACES the
+    /// original wrap set for any dirty entry; unmodified entries
+    /// pass through verbatim with their original wrap intact.
+    #[arg(long = "recipient", value_name = "PUB.pem")]
+    pub recipient: Vec<PathBuf>,
+
     #[arg(short = 'q', long)]
     pub quiet: bool,
 
@@ -1412,6 +1421,7 @@ impl MountArgs {
             quiet: self.quiet,
             verbose: self.verbose,
             identities: self.identity,
+            recipients: self.recipient,
         }))
     }
 }

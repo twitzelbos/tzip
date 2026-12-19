@@ -109,6 +109,12 @@ pub struct MountOptions {
     /// at mount time and attached to the VFS so method-65532 bodies
     /// decrypt transparently on read. Empty = no PQC identity.
     pub identities: Vec<PathBuf>,
+    /// #238 follow-up: hybrid PQC recipient public key files for the
+    /// writable-mount commit path. Required when `write` and
+    /// `identities` are both set, otherwise `commit_options()` would
+    /// re-emit dirty bodies as plaintext Deflate and silently
+    /// downgrade the archive. Empty for read-only or non-PQC mounts.
+    pub recipients: Vec<PathBuf>,
 }
 
 /// Dispatch for the MountAction variants.

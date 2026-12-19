@@ -90,6 +90,7 @@ fn replay_recovers_pending_write_from_simulated_crash() {
         true,
         archive_path.clone(),
         Vec::new(),
+        Vec::new(),
     )
     .unwrap();
     let journal = Arc::new(Journal::open(&session_dir, Some(&archive_path)).unwrap());
@@ -235,6 +236,7 @@ fn checkpoint_commits_dirty_state_and_rotates_journal() {
         true,
         archive_path.clone(),
         Vec::new(),
+        Vec::new(),
     )
     .unwrap();
     let journal = Arc::new(Journal::open(&first_session, Some(&archive_path)).unwrap());
@@ -321,6 +323,7 @@ fn idle_checkpoint_is_a_true_noop_after_dirty_tracking() {
         true,
         archive_path.clone(),
         Vec::new(),
+        Vec::new(),
     )
     .unwrap();
     let journal = Arc::new(
@@ -398,6 +401,7 @@ fn enable_persistence_attaches_disk_read_cache() {
         true,
         archive_path.clone(),
         Vec::new(),
+        Vec::new(),
     )
     .unwrap();
     vfs.enable_persistence(&session_dir, &archive_path, 4096)
@@ -461,6 +465,7 @@ fn enable_persistence_with_zero_budget_skips_disk_cache() {
         true,
         archive_path.clone(),
         Vec::new(),
+        Vec::new(),
     )
     .unwrap();
     vfs.enable_persistence(&session_dir, &archive_path, 0)
@@ -516,6 +521,7 @@ fn vfs_overwrite_commit_with_read_cache_enabled() {
         false,
         true,
         archive_path.clone(),
+        Vec::new(),
         Vec::new(),
     )
     .unwrap();
@@ -600,6 +606,7 @@ fn failed_checkpoint_restores_dirty_tracking() {
         false,
         true,
         archive_path.clone(),
+        Vec::new(),
         Vec::new(),
     )
     .unwrap();

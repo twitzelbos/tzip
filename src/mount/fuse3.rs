@@ -96,23 +96,26 @@ pub fn mount(opts: MountOptions) -> Result<()> {
     };
     // #234 phase 2 follow-up: load PQC identities (if any) once up
     // front. Bail here on malformed keys so we never land in the
-    // VFS loop only to fail on first read. Writable + --identity
-    // would silently *downgrade* the archive on commit:
-    // `commit_options()` re-emits dirty bodies through `pipeline::run`
-    // with `recipients: vec![]`, which produces plaintext deflate
-    // entries where the originals were PQC-wrapped. Refuse until the
-    // commit path learns to preserve recipient wraps across unmodified
-    // entries and accept a `--recipient` flag for touched ones.
-    // Tracked in issue #238.
+    // VFS loop only to fail on first read.
+    //
+    // #238 writable gate: a `--write --identity` mount without a
+    // commit-time recipient set would silently downgrade touched
+    // PQC entries to plaintext Deflate (commit_options() would
+    // pass `recipients: vec![]` to pipeline::run). Resolution
+    // Option 2 — require at least one `--recipient` in that
+    // combination; on commit every re-emitted entry lands wrapped
+    // for exactly that recipient set. Unmodified entries pass
+    // through verbatim and keep their original wrap untouched.
     let identities: Vec<crate::pqc::kem::HybridIdentity> = if opts.identities.is_empty() {
         Vec::new()
     } else {
-        if writable {
+        if writable && opts.recipients.is_empty() {
             bail!(
-                "tzip mount --identity with --write would silently downgrade \
-                 PQC-encrypted entries to plaintext on commit — mount read-only, \
-                 or extract (`tzip x --identity`) then re-pack with \
-                 `tzip c --recipient`"
+                "tzip mount --identity with --write requires at least one \
+                 --recipient PUB.pem so the commit path can re-wrap touched \
+                 entries (#238). Without one, dirty bodies would land back \
+                 on disk as plaintext Deflate. Mount read-only to decrypt, \
+                 or pass --recipient to opt into the re-wrap on commit."
             );
         }
         opts.identities
@@ -121,6 +124,31 @@ pub fn mount(opts: MountOptions) -> Result<()> {
             .collect::<Result<_>>()
             .context("load --identity key(s) for mount")?
     };
+
+    // Validate recipient public keys up front so a malformed key
+    // trips here, not several minutes later on unmount. Only on the
+    // writable + identity path — a read-only mount can ignore any
+    // stray --recipient the operator tacked on (treated as a no-op).
+    let commit_recipients: Vec<PathBuf> =
+        if writable && !identities.is_empty() && !opts.recipients.is_empty() {
+            for p in &opts.recipients {
+                crate::pqc::keys::read_hybrid_pub_file(p).with_context(|| {
+                    format!("load --recipient key {}", p.display())
+                })?;
+            }
+            if !opts.quiet {
+                eprintln!(
+                    "tzip mount: --write --identity will re-wrap touched entries \
+                     for {} recipient(s) on commit (replaces original wrap set \
+                     for dirty entries; unmodified entries pass through verbatim)",
+                    opts.recipients.len()
+                );
+            }
+            opts.recipients.clone()
+        } else {
+            Vec::new()
+        };
+
     let mut vfs = VirtualFs::new_full(
         archive,
         opts.password.clone(),
@@ -129,6 +157,7 @@ pub fn mount(opts: MountOptions) -> Result<()> {
         writable,
         archive_path.clone(),
         identities,
+        commit_recipients,
     )?;
 
     // Writable, local archive, and operator hasn't opted out →

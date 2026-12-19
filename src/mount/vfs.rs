@@ -149,6 +149,15 @@ pub struct VirtualFs {
     /// attached; mounting an archive with encrypted entries then
     /// fails on first read, same shape as a missing AES password.
     identities: Vec<crate::pqc::kem::HybridIdentity>,
+    /// #238: hybrid PQC recipient public key paths used by the
+    /// commit path to re-wrap dirty bodies. Non-empty only on
+    /// `--write --identity` mounts; threaded through to
+    /// `pipeline::run` via `Options.recipients`. Empty = commit
+    /// emits plaintext (the existing non-PQC behaviour); mounting
+    /// `--write --identity` without `--recipient` is refused up in
+    /// the FUSE adapter, so the empty-but-PQC path never reaches
+    /// commit.
+    recipients: Vec<PathBuf>,
 }
 
 struct MutableState {
@@ -232,6 +241,7 @@ impl VirtualFs {
             false,
             PathBuf::new(),
             Vec::new(),
+            Vec::new(),
         )
     }
 
@@ -240,6 +250,9 @@ impl VirtualFs {
     /// engine against it. `identities` is the set of hybrid PQC
     /// private keys used to decrypt method-65532 bodies at read time;
     /// pass `Vec::new()` for archives that don't need PQC decryption.
+    /// `recipients` is the hybrid PQC public-key path set the commit
+    /// path re-wraps dirty bodies for (#238); pass `Vec::new()` for
+    /// read-only or non-PQC mounts.
     #[allow(clippy::too_many_arguments)]
     pub fn new_full(
         archive: Archive,
@@ -249,6 +262,7 @@ impl VirtualFs {
         writable: bool,
         archive_path: PathBuf,
         identities: Vec<crate::pqc::kem::HybridIdentity>,
+        recipients: Vec<PathBuf>,
     ) -> Result<Self> {
         let (nodes, children) = build_tree(&archive);
         Ok(Self {
@@ -268,6 +282,7 @@ impl VirtualFs {
             journal: std::sync::Mutex::new(None),
             read_cache: std::sync::Mutex::new(None),
             identities,
+            recipients,
         })
     }
 
@@ -1319,7 +1334,12 @@ impl VirtualFs {
             pdf_metadata: false,
             content_addressed: false,
             pdf_fulltext: false,
-            recipients: Vec::new(),
+            // #238: writable + --identity mounts load this via the
+            // FUSE adapter from mount-time `--recipient` keys and
+            // the commit re-emits every touched entry wrapped for
+            // exactly this recipient set. Non-PQC mounts leave it
+            // empty and the pipeline produces plaintext Deflate.
+            recipients: self.recipients.clone(),
         })
     }
 }

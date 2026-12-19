@@ -12,10 +12,11 @@
 //!      `update::run_update_s3` → `encode_delete_tail` →
 //!      `encode_items_into_writer`, which reads `opts.recipients`
 //!      and re-wraps the touched entry.
-//!   4. The post-commit archive carries BOTH entries as method 65532.
-//!      The untouched entry stays at its original LFH offset (carry
-//!      path). The edited entry decodes to the new body via the
-//!      hybrid identity.
+//!   4. The post-commit archive carries BOTH entries as method 65532
+//!      and the edited entry decodes to the new body via the hybrid
+//!      identity. (No LFH-offset check: the S3 delete-tail path
+//!      compacts kept entries to shifted offsets, unlike the local
+//!      truncate-append path.)
 //!
 //! Lives alongside `mount_s3_rw.rs` and reuses the same mock.
 
@@ -67,7 +68,7 @@ fn s3_mount_write_pqc_commit_preserves_wrap() {
     // Sanity-check the fixture: both entries must be PQC-wrapped
     // before we even start, otherwise the post-commit assertion is
     // meaningless.
-    let (initial_body, initial_keeper_lfh) = {
+    let initial_body = {
         let bytes = fs::read(tmp.path().join("out.zip")).unwrap();
         let opened = reader::open_archive(tmp.path().join("out.zip").to_str().unwrap())
             .expect("open fixture archive");
@@ -86,7 +87,7 @@ fn s3_mount_write_pqc_commit_preserves_wrap() {
             keeper.method_on_wire, METHOD_TZIP_PQC_AES_GCM,
             "fixture keeper.txt should be PQC-wrapped (method 65532)",
         );
-        (bytes, keeper.lfh_offset)
+        bytes
     };
 
     // Stand up the mock + point the SDK at it.
@@ -140,9 +141,17 @@ fn s3_mount_write_pqc_commit_preserves_wrap() {
 
     // Re-read the post-commit archive from the mock. Core assertions:
     //   * both entries still method 65532 — no silent downgrade
-    //   * keeper.txt kept its original LFH offset (append/delete
-    //     commit never touched its body bytes server-side)
     //   * orig.txt's plaintext body round-trips with the identity
+    //
+    // We deliberately do NOT assert that `keeper.txt` kept its original
+    // LFH offset. The S3 commit path for a tombstone+new edit runs
+    // through `update::run_update_s3_delete → encode_delete_tail`,
+    // which repacks every kept entry at a SHIFTED `new_lfh_offset`
+    // (compacting away the deleted entry's bytes). That's the opposite
+    // of the LOCAL writable-mount path (`run_update_append` truncate +
+    // rewrite-CDR), which does preserve original offsets. Asserting
+    // offset-stability here would reject correct S3 behaviour — see
+    // `src/update/s3.rs::encode_delete_tail`.
     let opened2 = reader::open_archive(archive_spec)
         .expect("re-open after commit");
     let mut arch2 = opened2.into_archive();
@@ -166,11 +175,6 @@ fn s3_mount_write_pqc_commit_preserves_wrap() {
     assert_eq!(
         post_keeper.method_on_wire, METHOD_TZIP_PQC_AES_GCM,
         "carried keeper.txt must stay PQC-wrapped",
-    );
-    assert_eq!(
-        post_keeper.lfh_offset, initial_keeper_lfh,
-        "keeper.txt should keep its original LFH offset (append/delete \
-         carry path doesn't rewrite it)",
     );
 
     let orig_idx = entries

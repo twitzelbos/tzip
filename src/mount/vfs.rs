@@ -158,6 +158,20 @@ pub struct VirtualFs {
     /// the FUSE adapter, so the empty-but-PQC path never reaches
     /// commit.
     recipients: Vec<PathBuf>,
+    /// #242 per-entry recipient preservation. Keyed by entry index
+    /// (same `idx` used by `Node::File::FileSource::Archive`).
+    /// Each value is the list of 16-byte recipient fingerprints the
+    /// original wrap carried, in slot order. Empty for non-PQC
+    /// entries or for v1 archives (which don't store fingerprints);
+    /// absent for entries that had no wrap extra at all.
+    entry_fingerprints: HashMap<usize, Vec<[u8; 16]>>,
+    /// #242 fingerprint → resolved public key, used by `commit` to
+    /// re-wrap each dirty entry for the SAME recipient set the
+    /// original carried. Populated by the FUSE adapter at mount
+    /// open from `--recipient` files and the system keyring. Empty
+    /// = fall back to mount-level `recipients` (replacement
+    /// semantics from #240).
+    resolved_recipients: HashMap<[u8; 16], crate::pqc::kem::HybridRecipientPublicKey>,
 }
 
 struct MutableState {
@@ -264,7 +278,44 @@ impl VirtualFs {
         identities: Vec<crate::pqc::kem::HybridIdentity>,
         recipients: Vec<PathBuf>,
     ) -> Result<Self> {
+        Self::new_full_v2(
+            archive,
+            password,
+            cache_mb,
+            verbose,
+            writable,
+            archive_path,
+            identities,
+            recipients,
+            HashMap::new(),
+        )
+    }
+
+    /// Writable-PQC-mount constructor (#242). Takes the same args as
+    /// [`new_full`] plus a `resolved_recipients` map (fingerprint →
+    /// public key) that the FUSE adapter populated from
+    /// `--recipient` files and the system keyring. When non-empty
+    /// the commit path re-wraps each dirty entry for the SAME
+    /// recipient set its original carried (per-entry preservation);
+    /// when empty the commit falls back to replacement semantics
+    /// using the mount-level `recipients` (the #240 behaviour).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_full_v2(
+        archive: Archive,
+        password: Option<String>,
+        cache_mb: usize,
+        verbose: bool,
+        writable: bool,
+        archive_path: PathBuf,
+        identities: Vec<crate::pqc::kem::HybridIdentity>,
+        recipients: Vec<PathBuf>,
+        resolved_recipients: HashMap<
+            [u8; 16],
+            crate::pqc::kem::HybridRecipientPublicKey,
+        >,
+    ) -> Result<Self> {
         let (nodes, children) = build_tree(&archive);
+        let entry_fingerprints = extract_entry_fingerprints(&archive);
         Ok(Self {
             archive: Mutex::new(archive),
             state: RwLock::new(MutableState {
@@ -283,7 +334,60 @@ impl VirtualFs {
             read_cache: std::sync::Mutex::new(None),
             identities,
             recipients,
+            entry_fingerprints,
+            resolved_recipients,
         })
+    }
+
+    /// #242: per-entry recipient fingerprint snapshot. Keyed by
+    /// archive entry index; value is the fingerprint list the
+    /// original wrap carried. Used by the FUSE adapter at mount
+    /// open to compute the set of distinct fingerprints that need
+    /// public-key resolution, and by `commit` to look up which
+    /// recipients each dirty entry's original slot wrapped for.
+    /// Empty entries are omitted.
+    pub(crate) fn pqc_entry_fingerprints(&self) -> &HashMap<usize, Vec<[u8; 16]>> {
+        &self.entry_fingerprints
+    }
+
+    /// #242: assemble the `name_in_archive → [pubkey]` map for the
+    /// commit path. Each archive entry whose fingerprint list fully
+    /// resolves via `resolved_recipients` gets an override; entries
+    /// with no fingerprints (non-PQC or v1-format wraps) or
+    /// unresolved fingerprints are omitted — those fall back to
+    /// `opts.recipients` (the mount-level replacement set from
+    /// #240). The FUSE adapter is responsible for enforcing the
+    /// "every fingerprint must resolve" policy at mount open so
+    /// commit never silently drops an entry's recipient.
+    fn build_pqc_overrides(
+        &self,
+    ) -> HashMap<String, std::sync::Arc<Vec<crate::pqc::kem::HybridRecipientPublicKey>>> {
+        let mut out = HashMap::new();
+        if self.resolved_recipients.is_empty() || self.entry_fingerprints.is_empty() {
+            return out;
+        }
+        let archive = self.archive.lock().unwrap();
+        for (idx, entry) in archive.iter_entries().enumerate() {
+            let Some(fps) = self.entry_fingerprints.get(&idx) else { continue };
+            if fps.is_empty() {
+                continue;
+            }
+            let mut recips = Vec::with_capacity(fps.len());
+            let mut all_resolved = true;
+            for fp in fps {
+                match self.resolved_recipients.get(fp) {
+                    Some(pk) => recips.push(pk.clone()),
+                    None => {
+                        all_resolved = false;
+                        break;
+                    }
+                }
+            }
+            if all_resolved {
+                out.insert(entry.name.clone(), std::sync::Arc::new(recips));
+            }
+        }
+        out
     }
 
     /// Read-side accessor that locks + clones the current journal
@@ -1274,6 +1378,12 @@ impl VirtualFs {
         delete: Vec<String>,
     ) -> Result<Options> {
         let cpu_jobs = num_cpus::get_physical().max(1);
+        // #242: build per-entry recipient map from the fingerprints
+        // captured at open time + the mount-time resolved pubkeys.
+        // Keyed by `name_in_archive` (= original archive entry path)
+        // so the feeder in `encode_items_into_writer` can attach the
+        // override to each staged WorkItem as it flows through.
+        let pqc_recipient_overrides = self.build_pqc_overrides();
         Ok(Options {
             archive: archive.to_path_buf(),
             paths: vec![staging.to_path_buf()],
@@ -1340,6 +1450,7 @@ impl VirtualFs {
             // exactly this recipient set. Non-PQC mounts leave it
             // empty and the pipeline produces plaintext Deflate.
             recipients: self.recipients.clone(),
+            pqc_recipient_overrides,
         })
     }
 }
@@ -1400,6 +1511,23 @@ fn join_entry_path(parent_path: &str, name: &str) -> String {
 /// Synthetic directories are created for every intermediate path
 /// component. Entries whose name ends in `/` are treated as explicit
 /// directory markers.
+/// #242: pull every PQC-wrapped entry's recipient fingerprint list out
+/// of the CDR at mount-open time. v1 wraps (no fingerprints stored)
+/// map to an empty Vec. Malformed wraps are silently skipped; the
+/// read path surfaces parse errors with context. Lives in `mount`
+/// rather than `pqc` to avoid a `pqc ↔ zipreader` module cycle.
+fn extract_entry_fingerprints(archive: &Archive) -> HashMap<usize, Vec<[u8; 16]>> {
+    let mut out = HashMap::new();
+    for (idx, entry) in archive.iter_entries().enumerate() {
+        if let Some(wrap) = &entry.pq_wrap {
+            if let Ok(fps) = crate::pqc::kem::parse_wrap_fingerprints(wrap) {
+                out.insert(idx, fps);
+            }
+        }
+    }
+    out
+}
+
 fn build_tree(archive: &Archive) -> (Vec<Node>, HashMap<Inode, Vec<(Vec<u8>, Inode, NodeKind)>>) {
     let mut nodes: Vec<Node> = Vec::new();
     let mut children: HashMap<Inode, Vec<(Vec<u8>, Inode, NodeKind)>> = HashMap::new();

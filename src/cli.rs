@@ -8,7 +8,7 @@ pub use crate::options::{resolve_password, Options, UserSetFlags};
 
 // #234 PQC subcommand args are defined alongside their command
 // modules to keep cli.rs under deslop-please's `long-file` cap.
-pub use crate::keygen::KeygenArgs;
+pub use crate::keygen::{KeygenArgs, KeyringArgs};
 pub use crate::sign::{SignArgs, SignOptions};
 
 impl UserSetFlags {
@@ -127,6 +127,13 @@ pub enum Cmd {
     /// Sign an archive with ML-DSA-65; emits `.tzip/sig.v1`.
     /// Repeatable `--identity` makes multi-signer archives. #234.
     Sign(SignArgs),
+
+    /// #242: import or probe hybrid recipient public keys stored
+    /// in the system keyring (macOS Keychain / Linux Secret
+    /// Service / Windows Credential Manager). Writable PQC mounts
+    /// resolve per-entry recipient fingerprints against these
+    /// stored pubkeys.
+    Keyring(KeyringArgs),
 }
 
 // ── Create ─────────────────────────────────────────────────────────────────
@@ -928,6 +935,18 @@ pub struct MountArgs {
     #[arg(long = "recipient", value_name = "PUB.pem")]
     pub recipient: Vec<PathBuf>,
 
+    /// #242: on a writable PQC mount, fall back to the mount-level
+    /// `--recipient` set for any entry whose original wrap carried
+    /// a recipient fingerprint that couldn't be resolved via
+    /// `--recipient` files or the system keyring. Without this
+    /// flag the mount refuses to open when any fingerprint is
+    /// unresolved (the safe default — prevents silent narrowing
+    /// of per-entry access control). Opt in only when you've
+    /// deliberately chosen to re-wrap touched entries for a
+    /// narrower recipient set than the originals.
+    #[arg(long = "allow-recipient-narrowing")]
+    pub allow_recipient_narrowing: bool,
+
     #[arg(short = 'q', long)]
     pub quiet: bool,
 
@@ -1136,6 +1155,7 @@ impl CreateArgs {
             strict_columnar: self.strict_columnar, pdf_recompress: self.pdf_recompress,
             pdf_metadata: self.pdf_metadata, content_addressed: self.content_addressed,
             pdf_fulltext: self.pdf_fulltext, recipients: self.recipient,
+            pqc_recipient_overrides: std::collections::HashMap::new(),
         })
     }
 }
@@ -1176,6 +1196,7 @@ impl UpdateArgs {
             strict_columnar: self.strict_columnar, pdf_recompress: self.pdf_recompress,
             pdf_metadata: self.pdf_metadata, content_addressed: self.content_addressed,
             pdf_fulltext: self.pdf_fulltext, recipients: self.recipient,
+            pqc_recipient_overrides: std::collections::HashMap::new(),
         })
     }
 }
@@ -1422,6 +1443,7 @@ impl MountArgs {
             verbose: self.verbose,
             identities: self.identity,
             recipients: self.recipient,
+            allow_recipient_narrowing: self.allow_recipient_narrowing,
         }))
     }
 }

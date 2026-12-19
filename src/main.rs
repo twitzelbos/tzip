@@ -96,6 +96,7 @@ fn main() -> Result<()> {
         }
         cli::Cmd::Daemon(args) => daemon::run(args),
         cli::Cmd::Keygen(args) => keygen::run(args),
+        cli::Cmd::Keyring(args) => keygen::run_keyring(args),
         cli::Cmd::Sign(args) => {
             let code = sign::run(args.into_options()?)?;
             std::process::exit(code);

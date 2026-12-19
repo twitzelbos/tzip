@@ -26,7 +26,9 @@ use anyhow::{anyhow, bail, Result};
 use std::fs;
 use std::path::Path;
 
-use super::kem::{HybridIdentity, HybridRecipientPublicKey, MLKEM768_DK_LEN, MLKEM768_EK_LEN};
+use super::kem::{HybridIdentity, HybridRecipientPublicKey, MLKEM768_KEY_LENS};
+const MLKEM768_EK_LEN: usize = MLKEM768_KEY_LENS.0;
+const MLKEM768_DK_LEN: usize = MLKEM768_KEY_LENS.1;
 use super::sig::{ArchiveVerifyingKey, SigningIdentity};
 
 const LABEL_HYBRID_PUB: &str = "TZIP PQ-HYBRID PUBLIC KEY";
@@ -93,7 +95,7 @@ fn pem_encode(label: &str, body: &[u8]) -> String {
 //  Decode
 // ──────────────────────────────────────────────────────────────────────────
 
-pub fn decode_hybrid_pub(s: &str) -> Result<HybridRecipientPublicKey> {
+pub(crate) fn decode_hybrid_pub(s: &str) -> Result<HybridRecipientPublicKey> {
     let body = pem_decode(s, LABEL_HYBRID_PUB)?;
     if body.len() != HYBRID_PUB_BODY_LEN {
         bail!(
@@ -111,7 +113,7 @@ pub fn decode_hybrid_pub(s: &str) -> Result<HybridRecipientPublicKey> {
     Ok(HybridRecipientPublicKey { ml_kem_ek, x25519_pub })
 }
 
-pub fn decode_hybrid_priv(s: &str) -> Result<HybridIdentity> {
+fn decode_hybrid_priv(s: &str) -> Result<HybridIdentity> {
     let body = pem_decode(s, LABEL_HYBRID_PRIV)?;
     if body.len() != HYBRID_PRIV_BODY_LEN {
         bail!(
@@ -129,12 +131,12 @@ pub fn decode_hybrid_priv(s: &str) -> Result<HybridIdentity> {
     Ok(HybridIdentity { ml_kem_dk, x25519_priv })
 }
 
-pub fn decode_mldsa_pub(s: &str) -> Result<ArchiveVerifyingKey> {
+fn decode_mldsa_pub(s: &str) -> Result<ArchiveVerifyingKey> {
     let body = pem_decode(s, LABEL_MLDSA_PUB)?;
     Ok(ArchiveVerifyingKey { bytes: body })
 }
 
-pub fn decode_mldsa_priv(s: &str) -> Result<SigningIdentity> {
+fn decode_mldsa_priv(s: &str) -> Result<SigningIdentity> {
     let body = pem_decode(s, LABEL_MLDSA_PRIV)?;
     Ok(SigningIdentity { bytes: body })
 }

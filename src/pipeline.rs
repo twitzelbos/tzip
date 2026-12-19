@@ -1615,7 +1615,16 @@ fn encode_one(
         )
     };
 
-    let (body, encrypted, method_on_wire, pq_wrap) = if let Some(recips) = recipients {
+    // #242: per-entry recipient override wins over the global
+    // `opts.recipients`. Writable PQC mounts populate this so each
+    // dirty entry re-wraps for the SAME recipient set its original
+    // carried, preserving per-entry access control.
+    let effective_recipients: Option<&[crate::pqc::kem::HybridRecipientPublicKey]> =
+        item.pqc_recipient_override
+            .as_deref()
+            .map(|v| v.as_slice())
+            .or(recipients);
+    let (body, encrypted, method_on_wire, pq_wrap) = if let Some(recips) = effective_recipients {
         // #234 phase 2: compress-then-GCM under a fresh per-entry CEK
         // wrapped once per recipient via the hybrid KEM. Replaces the
         // AE-2 password path for this entry; the extra_blob lands on

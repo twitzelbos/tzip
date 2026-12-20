@@ -238,11 +238,13 @@ tzip jq        FILTER <ARCHIVE>…      # streamed JSON filter via jaq
 tzip query     -s SQL <ARCHIVE>…      # DuckDB SQL on .tzip/columnar.v1.parquet
 tzip pdf-search TERM <ARCHIVE>        # per-page PDF full-text index (.tzip/pdf-pages.v1); prints `file.pdf page N` per hit
 
-# Post-quantum cryptography (#234)
+# Post-quantum cryptography (#234, #242)
 tzip keygen    --pq-hybrid <PUB> <PRIV>     # ML-KEM-768 + X25519 recipient keypair
 tzip keygen    --sign ml-dsa <PUB> <PRIV>   # ML-DSA-65 signing keypair
 tzip sign      <ARCHIVE> --identity <PRIV>  # append `.tzip/sig.v1` (repeatable --identity = multi-signer)
 #   tzip verify <ARCHIVE> --signer <PUB>    (on the verify subcommand above)
+tzip keyring   import <PUB>                 # store recipient pubkey in system keyring (macOS Keychain / Linux Secret Service) keyed by fingerprint
+tzip keyring   list <PUB>...                # probe each pubkey: prints `<fingerprint-hex> <path> [stored|absent]`
 
 # Misc
 tzip mount     <ARCHIVE> <MP>         # FUSE mount an archive as a filesystem
@@ -1632,7 +1634,8 @@ tzip mount https://example.com/release.zip /tmp/mnt &
 | `--read-cache-mb <MIB>` | 1024 | **Writable Linux mounts only.** Size budget for the disk-backed read cache under the session dir — decompressed entry bodies land on disk alongside the journal so repeat reads on large archives skip decompression without thrashing the `--cache-mb` RAM LRU. `0` disables (RAM-only reads). GCs with the session dir on clean unmount. |
 | `--replay-journal <DIR>` | | **Recovery mode.** Doesn't mount — reads the write-journal at `<DIR>` and reapplies the recorded mutations against the archive, committing via `tzip u --atomic`. The archive path is read from the journal header; override with `--archive` on the positional slot if you've moved the file. Session dir is deleted on successful commit. |
 | `--identity <SK.pem>` | | **PQC decryption.** Hybrid PQC identity key(s) used to decrypt method-65532 entries on read. Repeatable. Combining with `--write` also requires `--recipient` (see below). |
-| `--recipient <PUB.pem>` | | **PQC commit re-wrap.** Hybrid PQC recipient public key(s). Required with `--write --identity`: on unmount every dirty entry is re-wrapped for exactly this recipient set. Unmodified entries pass through verbatim. Ignored on read-only mounts and non-PQC archives. |
+| `--recipient <PUB.pem>` | | **PQC commit re-wrap.** Hybrid PQC recipient public key(s). On a writable PQC mount, used (alongside the system keyring and per-entry preservation from #242) to resolve each entry's original recipient fingerprints so dirty entries re-wrap for their original recipient sets. Pass explicit files here when the keyring daemon isn't available (CI, headless servers). Ignored on read-only mounts and non-PQC archives. |
+| `--allow-recipient-narrowing` | off | **Writable PQC mount only (#242).** Opt in to the #240 replacement semantics for any entry whose original wrap carried a recipient fingerprint that couldn't be resolved against `--recipient` files or the system keyring — dirty entries for those slots re-wrap for the mount-level `--recipient` set only, narrowing per-entry access on commit. Without this flag the mount refuses to open when any fingerprint is unresolved. |
 
 ### Semantics
 

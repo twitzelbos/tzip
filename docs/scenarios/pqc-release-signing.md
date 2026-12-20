@@ -166,9 +166,9 @@ process; no "PQ release" / "legacy release" split.
 
 ## Features at work
 
-- `src/pqc/sig.rs` — ML-DSA-65 (FIPS 204) sign + verify via the
+- `src/zip/pqc/sig.rs` — ML-DSA-65 (FIPS 204) sign + verify via the
   pure-Rust `ml-dsa` crate (#234)
-- `src/pqc/keys.rs` — PEM key file I/O; private keys written 0600
+- `src/zip/pqc/keys.rs` — PEM key file I/O; private keys written 0600
   on Unix
 - `src/cmd/keygen.rs` — `tzip keygen --sign ml-dsa <pub> <priv>`
 - `src/cmd/sign.rs` — truncate-then-append CDR rewrite; existing
@@ -187,13 +187,18 @@ process; no "PQ release" / "legacy release" split.
   re-pack the archive with a tool that drops sentinel entries, the
   signature is lost. Easiest path: stay in the tzip toolchain for
   the signing-side artifact flow.
-- **Recipient encryption is now shipped too**, with one caveat:
-  writable PQC mounts (`tzip mount --write --identity …`) are
-  refused today because the commit path would silently downgrade
-  touched entries to plaintext — see #238. macOS FSKit mount with
-  `--identity` is likewise deferred; use Linux/FUSE3 read-only
-  mounts, or `tzip x --identity` on macOS. The main paths
-  (`tzip c --recipient`, `tzip cat|x|grep --identity`) all work.
+- **Recipient encryption is now shipped too**, including writable
+  PQC mounts on Linux/FUSE3. The create / read paths
+  (`tzip create --recipient`, `tzip cat|x|grep --identity`)
+  shipped first (#234 phase 2); writable mount landed via #240
+  (mount-time `--recipient` re-wrap, closes #238) and #243
+  (per-entry recipient preservation via wire-format v2 + system
+  keyring, closes #242 — `tzip keyring import` to store recipient
+  pubkeys in macOS Keychain / Linux Secret Service, then
+  `tzip mount --write --identity` resolves each entry's wrap
+  fingerprints against the keyring). macOS FSKit mount with
+  `--identity` is still deferred; use Linux/FUSE3 for writable PQC
+  mounts, or `tzip x --identity` on macOS.
 - **Algorithm choice**. `ml-dsa` (FIPS 204) is the only signing
   algorithm in v1. `slh-dsa` (FIPS 205 — hash-based, most
   conservative security assumption) will land behind a feature

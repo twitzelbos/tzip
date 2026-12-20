@@ -68,8 +68,9 @@ pub fn run_update_rewrap(opts: Options) -> Result<()> {
         || crate::update_http::is_http_archive(&opts.archive)
     {
         bail!(
-            "tzip u --rewrap: not yet supported on remote archives ({}). \
-             Download the archive, run --rewrap locally, upload the result.",
+            "tzip u --rewrap: not yet supported on remote archives ({}); see \
+             issue #254. Workaround: download the archive, run --rewrap \
+             locally, upload the result.",
             opts.archive.display()
         );
     }
@@ -227,7 +228,12 @@ pub fn run_update_rewrap(opts: Options) -> Result<()> {
                     crc32: re.crc32,
                     method_on_wire: METHOD_TZIP_PQC_AES_GCM,
                     inner_method: re.inner_method,
-                    encrypted: false,
+                    // Preserve the source entry's encrypted-bit state
+                    // and gp bit 1. PQC entries can legitimately be
+                    // written with or without the WinZIP encrypted-
+                    // flag — both forms decrypt via the PQC path (the
+                    // reader checks `pq_wrap.is_some()` first).
+                    encrypted: re.encrypted,
                     gp_bit1: re.gp_flags & (1 << 1) != 0,
                     version_needed: re.version_needed.max(20),
                     mtime: re.mtime,

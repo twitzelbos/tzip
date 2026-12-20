@@ -1,0 +1,39 @@
+[package]
+name = "tzip-rag"
+version = "0.1.0"
+edition = "2021"
+authors = ["Thomas Witzel <thomas@q.bio>"]
+description = "RAG/knowledge-graph foundation on top of tzip archives — URI scheme, chunking, provenance."
+license = "BSD-3-Clause"
+
+[lib]
+name = "tzip_rag"
+path = "src/lib.rs"
+doctest = false
+
+[features]
+default = []
+# Pull in tiktoken-rs for a proper token count in chunk `meta.token_estimate`
+# instead of the char/4 heuristic. Opt-in because tiktoken-rs ties us to
+# a particular tokenizer release and ~4 MB of model data.
+tiktoken = ["dep:tiktoken-rs"]
+# Semantic code chunking via tree-sitter. Opt-in — pulls in tree-sitter's
+# C runtime plus per-language grammar crates (which we'd add as they're
+# needed). Stub today; populated in a later increment.
+code-semantic = []
+
+[dependencies]
+# Schema structs for Chunk / ChunkMeta / ArchiveRef; JSONL serialisation
+# lives in tzip-core (which already has serde_json in its tree).
+serde = { version = "1", features = ["derive"] }
+thiserror = "1"
+# Chunk identity: SHA-256 of chunk text — stable across runs, the
+# citation anchor increment 5 (incremental re-indexing) diffs against.
+sha2 = "0.10"
+hex = "0.4"
+
+# Feature-gated extras. Nothing wired in increment 1 beyond the stubs.
+tiktoken-rs = { version = "0.5", optional = true }
+
+[dev-dependencies]
+tempfile = "3"

@@ -1623,6 +1623,45 @@ Called out so operators know what the follow-up PRs will bring:
 
 ---
 
+## RAG foundation (`tzip chunk`, `tzip resolve`)
+
+**Increment 1** (#256) of a 5-step ladder toward using a tzip archive
+as the authoritative, byte-addressable source of truth for
+RAG / knowledge-graph pipelines:
+
+- **`tzip://` URI scheme** — citations like
+  `tzip://ca:<sha256>#entry=doc.txt&bytes=0-255&line=1-4` name an
+  exact byte range in an exact (hash-identified) archive. Round-trips
+  through parse + emit; see
+  [`tzip-rag/src/uri.rs`](tzip-rag/src/uri.rs).
+- **`tzip chunk`** — walks an archive, chunks text / PDF (per-page or
+  concat) / code (character), emits deterministic JSONL where every
+  line carries `{id, source, text, bytes, line, meta}`. With
+  `--with-manifest` the sidecar lands as `.tzip/chunks.v1.jsonl`
+  inside the archive via the same atomic `tzip u` path.
+- **`tzip resolve`** — given a `tzip://` URI and an `--archive`, hands
+  back exactly the bytes it names. Verifies the archive's SHA-256
+  against the URI's `ca:` form and verifies `.tzip/sig.v1` root-hash
+  integrity + optional `--signer` fingerprint, all skippable under
+  `--no-verify`.
+
+End-to-end walkthrough:
+[docs/scenarios/rag-foundation.md](docs/scenarios/rag-foundation.md).
+
+```bash
+tzip chunk archive.zip --with-manifest
+tzip resolve 'tzip://ca:<sha>#entry=doc.txt&bytes=120-240' --archive archive.zip
+```
+
+Both subcommands live behind the default-on `rag` feature; the
+pure-algorithms crate is `tzip-rag/` (workspace member, no tzip-core
+dependency). Increments 2–5 (vector sidecar, graph sidecar, hybrid
+query, incremental re-index) live downstream of this foundation and
+are tracked in the
+[design doc](docs/design/tzip-rag-foundation.md).
+
+---
+
 ## Mounting archives as a filesystem (`tzip mount`)
 
 `tzip mount <archive> <mountpoint>` serves any ZIP as a read-only

@@ -1,5 +1,13 @@
 # Design: tzip-rag foundation — URI scheme + `tzip chunk`
 
+> **Status (2026-12-20):** Increment 1 **shipped** as a workspace split
+> (`tzip-core` + `tzip-rag`) plus `tzip chunk` and `tzip resolve`
+> subcommands (both behind the default-on `rag` feature). See the
+> end-to-end walkthrough in
+> [docs/scenarios/rag-foundation.md](../scenarios/rag-foundation.md).
+> Open questions in §8 are tracked as follow-ups; the shipped behavior
+> matches the decisions recorded in §3 and §4.
+
 ## Goal
 
 Make a tzip archive the authoritative, content-addressed backing store for

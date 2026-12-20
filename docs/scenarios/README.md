@@ -28,6 +28,7 @@ today — and in published cloud pricing / disk-level numbers.
 - [tzipd: `tzip serve` as a managed daemon](tzipd-fleet-serving.md) — config file + PID file + `GET /healthz` (#190)
 - [HTTP suffix-range probe for tiny reads](http-suffix-range-tiny-reads.md) — one GET collapses the cold-open sequence (#206)
 - [Post-quantum release signing](pqc-release-signing.md) — ML-DSA-65 multi-signer `.tzip/sig.v1` sentinel (#234, #235)
+- [RAG foundation: chunk a corpus, resolve citations](rag-foundation.md) — `tzip chunk` + `tzip resolve` + `tzip://` URI (#256, increment 1)
 - [Post-quantum recipient encryption](pqc-recipient-encryption.md) — hybrid-KEM wrap + writable mount with per-entry preservation + system keyring (#238, #242, #240, #243)
 
 Each story covers:

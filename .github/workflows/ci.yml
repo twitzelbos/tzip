@@ -114,14 +114,14 @@ jobs:
         run: brew install p7zip
 
       - name: cargo check (default features)
-        run: cargo check --verbose --all-targets
+        run: cargo check --verbose --workspace --all-targets
 
       - name: cargo check (raw-apfs)
-        run: cargo check --verbose --features raw-apfs --all-targets
+        run: cargo check --verbose --workspace --features raw-apfs --all-targets
 
       - name: cargo check (raw-apfs + io-uring, Linux only)
         if: matrix.os == 'ubuntu-latest'
-        run: cargo check --verbose --features raw-apfs,io-uring --all-targets
+        run: cargo check --verbose --workspace --features raw-apfs,io-uring --all-targets
 
       - name: cargo test
-        run: cargo test --verbose
+        run: cargo test --verbose --workspace

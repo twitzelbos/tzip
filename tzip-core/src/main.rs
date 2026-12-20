@@ -118,6 +118,8 @@ fn main() -> Result<()> {
             let code = sign::run(args.into_options()?)?;
             std::process::exit(code);
         }
+        #[cfg(feature = "rag")]
+        cli::Cmd::Chunk(args) => tzip::chunk_cmd::run(args),
     }
 }
 

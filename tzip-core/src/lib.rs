@@ -128,13 +128,20 @@ pub mod ingest;
 #[path = "cmd/daemon.rs"]
 pub mod daemon;
 // #234
-#[path = "cmd/keygen.rs"]
+#[path = "cmd/pqc/keygen.rs"]
 pub mod keygen;
-#[path = "cmd/sign.rs"]
+#[path = "cmd/pqc/sign.rs"]
 pub mod sign;
 #[cfg(feature = "pdf-metadata")]
 #[path = "cmd/pdf_search.rs"]
 pub mod pdf_search;
+
+// tzip-RAG foundation: `tzip chunk` + `tzip resolve` subcommands live
+// here in tzip-core (the single `tzip` binary) but delegate chunking
+// + URI parsing to the tzip-rag crate. Behind the `rag` feature.
+#[cfg(feature = "rag")]
+#[path = "cmd/rag/chunk.rs"]
+pub mod chunk_cmd;
 
 // #181: reversible PDF-stream recompression. Behind
 // `--features pdf-preflate` because preflate-rs transitively pulls

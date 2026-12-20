@@ -6,10 +6,11 @@ use std::path::PathBuf;
 pub use crate::method::Method;
 pub use crate::options::{resolve_password, Options, UserSetFlags};
 
-// #234 PQC subcommand args are defined alongside their command
-// modules to keep cli.rs under deslop-please's `long-file` cap.
+// Subcommand Args defined alongside their command modules per #234, to keep cli.rs under deslop-please's `long-file` cap.
 pub use crate::keygen::{KeygenArgs, KeyringArgs};
 pub use crate::sign::{SignArgs, SignOptions};
+#[cfg(feature = "rag")]
+pub use crate::chunk_cmd::{ChunkArgs, ChunkFormatArg};
 
 impl UserSetFlags {
     /// Call with the matches of the `create` or `u` subcommand.
@@ -134,6 +135,10 @@ pub enum Cmd {
     /// resolve per-entry recipient fingerprints against these
     /// stored pubkeys.
     Keyring(KeyringArgs),
+
+    /// Emit chunking JSONL (text/PDF/code) with tzip:// URIs. #256.
+    #[cfg(feature = "rag")]
+    Chunk(ChunkArgs),
 }
 
 // ── Create ─────────────────────────────────────────────────────────────────
@@ -1992,5 +1997,4 @@ pub struct DaemonArgs {
     pub verbose: bool,
 }
 
-// `KeygenArgs` / `SignAlgo` → `src/cmd/keygen.rs`; `SignArgs` /
-// `SignOptions` → `src/cmd/sign.rs`. Re-exported at the top.
+// `KeygenArgs` / `SignAlgo` → `cmd/pqc/keygen.rs`; `SignArgs` / `SignOptions` → `cmd/pqc/sign.rs`. Re-exported at the top.

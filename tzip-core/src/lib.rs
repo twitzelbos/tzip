@@ -142,6 +142,9 @@ pub mod pdf_search;
 #[cfg(feature = "rag")]
 #[path = "cmd/rag/chunk.rs"]
 pub mod chunk_cmd;
+#[cfg(feature = "rag")]
+#[path = "cmd/rag/resolve.rs"]
+pub mod resolve_cmd;
 
 // #181: reversible PDF-stream recompression. Behind
 // `--features pdf-preflate` because preflate-rs transitively pulls

@@ -120,6 +120,8 @@ fn main() -> Result<()> {
         }
         #[cfg(feature = "rag")]
         cli::Cmd::Chunk(args) => tzip::chunk_cmd::run(args),
+        #[cfg(feature = "rag")]
+        cli::Cmd::Resolve(args) => tzip::resolve_cmd::run(args),
     }
 }
 

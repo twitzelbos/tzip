@@ -23,5 +23,5 @@
 pub mod uri;
 pub mod chunk;
 
-pub use uri::TzipUri;
+pub use uri::{ArchiveRef, TzipUri, UriError};
 pub use chunk::{Chunk, ChunkConfig, ChunkFormat, ChunkMeta};

@@ -63,6 +63,7 @@ use kem::build_wrapped_entry_v1_for_test as kem_build_wrapped_entry_v1_for_test;
 use kem::generate_hybrid_keypair as kem_generate_hybrid_keypair;
 use kem::is_v1_wrap as kem_is_v1_wrap;
 use kem::parse_wrap_fingerprints as kem_parse_wrap_fingerprints;
+use kem::rewrap_v1_wrap_to_v2 as kem_rewrap_v1_wrap_to_v2;
 use kem::unwrap_entry_body as kem_unwrap_entry_body;
 
 pub fn generate_hybrid_keypair() -> (HybridIdentity, HybridRecipientPublicKey) {
@@ -122,6 +123,17 @@ pub(crate) fn unwrap_entry_body(
     ciphertext: &[u8],
 ) -> Result<(u16, u64, Vec<u8>)> {
     kem_unwrap_entry_body(wrap_blob, identities, ciphertext)
+}
+
+/// Body-preserving v1 → v2 rewrap for `tzip u --rewrap` (#252).
+/// Returns the new v2 wrap-extra bytes; the entry's body ciphertext
+/// stays unchanged.
+pub(crate) fn rewrap_v1_wrap_to_v2(
+    v1_wrap_blob: &[u8],
+    identities: &[HybridIdentity],
+    new_recipients: &[HybridRecipientPublicKey],
+) -> Result<Vec<u8>> {
+    kem_rewrap_v1_wrap_to_v2(v1_wrap_blob, identities, new_recipients)
 }
 
 // ── sig forwarders ─────────────────────────────────────────────────────

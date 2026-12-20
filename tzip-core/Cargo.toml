@@ -376,6 +376,10 @@ name = "rag_embed"
 path = "tests/cmd/rag/embed.rs"
 required-features = ["rag"]
 [[test]]
+name = "rag_graphrag"
+path = "tests/cmd/rag/graphrag.rs"
+required-features = ["rag"]
+[[test]]
 name = "crash_matrix"
 path = "tests/zip/crash_matrix.rs"
 [[test]]

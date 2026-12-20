@@ -2447,6 +2447,15 @@ macos-latest (see `.github/workflows/ci.yml`).
 
 ---
 
+## Design docs
+
+Deeper proposals and in-progress designs live under [`docs/design/`](docs/design/):
+
+- [Elasticsearch feature parity](docs/design/elastic-feature-parity.md) — the roadmap for closing the Elastic-vs-tzip comparison, all phases shipped.
+- [tzip-rag foundation](docs/design/tzip-rag-foundation.md) — `tzip://` URI scheme + `tzip chunk` JSONL; shared foundation for the planned vector + knowledge-graph layer.
+
+---
+
 ## Attribution & wire-format references
 
 - PKWARE APPNOTE.TXT v6.3.10 (ZIP format)

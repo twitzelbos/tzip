@@ -22,9 +22,11 @@
 
 pub mod uri;
 pub mod chunk;
+pub mod embed;
 
 pub use uri::{ArchiveRef, TzipUri, UriError};
 pub use chunk::{
     chunk_entry, finalize_chunks, pick_format, Chunk, ChunkConfig, ChunkFormat, ChunkInput,
     ChunkMeta, RawChunk,
 };
+pub use embed::{ApiEmbedder, Embedder, Embedding, MockEmbedder, EMBEDDING_DIM};

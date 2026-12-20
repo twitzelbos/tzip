@@ -237,6 +237,8 @@ zip = "0.6"
 # tzip library path, so they pull the same crates tzip uses at runtime.
 sha2 = "0.10"
 md-5 = "0.10"
+# Blocking HTTP mock for the rag_embed API-backend test.
+mockito = "1"
 
 [build-dependencies]
 cc = "1"
@@ -368,6 +370,10 @@ required-features = ["rag"]
 [[test]]
 name = "rag_resolve"
 path = "tests/cmd/rag/resolve.rs"
+required-features = ["rag"]
+[[test]]
+name = "rag_embed"
+path = "tests/cmd/rag/embed.rs"
 required-features = ["rag"]
 [[test]]
 name = "crash_matrix"

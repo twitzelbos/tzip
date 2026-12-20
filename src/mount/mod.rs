@@ -28,6 +28,12 @@ pub mod replay;
 #[cfg(unix)]
 pub mod mount_lock;
 
+// #242: per-entry recipient preservation — the keyring + --recipient
+// resolver that turns the fingerprint set captured from an archive's
+// wrap extras into concrete HybridRecipientPublicKey values the
+// commit path can re-wrap dirty entries against.
+pub mod pqc_keyring;
+
 #[cfg(target_os = "linux")]
 pub mod fuse3;
 
@@ -115,6 +121,14 @@ pub struct MountOptions {
     /// re-emit dirty bodies as plaintext Deflate and silently
     /// downgrade the archive. Empty for read-only or non-PQC mounts.
     pub recipients: Vec<PathBuf>,
+    /// #242 opt-in: on a writable PQC mount, fall back to the
+    /// mount-level `recipients` set for any entry whose original
+    /// wrap carried a recipient fingerprint we couldn't resolve
+    /// (missing `--recipient` file and no keyring entry). Without
+    /// this flag the mount refuses to open, forcing the operator to
+    /// supply every pubkey or opt into the narrowing semantics
+    /// explicitly.
+    pub allow_recipient_narrowing: bool,
 }
 
 /// Dispatch for the MountAction variants.

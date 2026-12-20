@@ -1233,11 +1233,19 @@ pub(crate) fn encode_items_into_writer<W: Write + Seek>(
     let (feed_tx, feed_rx) = bounded::<(u64, WorkItem)>(read_bound);
 
     let index_counter = Arc::new(AtomicU64::new(0));
+    // #242 per-entry recipient override: apply the opts map to each
+    // item at feed time. Mount commit sets the map; everyone else
+    // passes an empty one so the override stays None (the global
+    // `opts.recipients` then wins as before).
+    let per_entry_recipients = opts.pqc_recipient_overrides.clone();
     let feeder = {
         let feed_tx = feed_tx.clone();
         let index_counter = Arc::clone(&index_counter);
         thread::spawn(move || -> Result<()> {
-            for it in items {
+            for mut it in items {
+                if let Some(ov) = per_entry_recipients.get(&it.name_in_archive) {
+                    it.pqc_recipient_override = Some(Arc::clone(ov));
+                }
                 let idx = index_counter.fetch_add(1, AtomicOrdering::Relaxed);
                 if feed_tx.send((idx, it)).is_err() {
                     break;

@@ -231,6 +231,7 @@ fn build_ingest_options(
         // `tzip create` directly.
         pdf_fulltext: have_pdf_metadata && !opts.no_pdf_fulltext,
         recipients: opts.recipients.clone(),
+        pqc_recipient_overrides: std::collections::HashMap::new(),
     }
 }
 

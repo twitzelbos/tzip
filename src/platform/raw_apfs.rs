@@ -733,6 +733,7 @@ impl RawApfsSource {
                 dirfd: None,
                 basename: None,
                 external_attr: 0,
+                pqc_recipient_override: None,
             });
             count.fetch_add(1, AtomicOrdering::Relaxed);
             Ok(())
@@ -841,6 +842,7 @@ impl RawApfsSource {
                     dirfd: None,
                     basename: None,
                     external_attr: 0,
+                    pqc_recipient_override: None,
                 })
                 .is_err()
             {
@@ -1258,6 +1260,7 @@ impl RawApfsSource {
                             dirfd: None,
                             basename: None,
                             external_attr: 0,
+                            pqc_recipient_override: None,
                         },
                     );
                     slot.sent = true;
@@ -1300,6 +1303,7 @@ impl RawApfsSource {
                         dirfd: None,
                         basename: None,
                         external_attr: 0,
+                        pqc_recipient_override: None,
                     },
                 );
                 slot.sent = true;
@@ -1338,6 +1342,7 @@ impl RawApfsSource {
                             dirfd: None,
                             basename: None,
                             external_attr: 0,
+                            pqc_recipient_override: None,
                         },
                     );
                     slot.sent = true;

@@ -802,6 +802,7 @@ impl ServeState {
             content_addressed: false,
             pdf_fulltext: false,
             recipients: Vec::new(),
+            pqc_recipient_overrides: std::collections::HashMap::new(),
         }
     }
 

@@ -159,4 +159,18 @@ impl ReadEntry {
             None
         }
     }
+
+    /// #242: extract the PQC recipient fingerprints from this entry's
+    /// wrap extra (if any). Returns:
+    ///   * `None` — no wrap extra (non-PQC entry).
+    ///   * `Some(empty)` — v1 wrap extra (pre-#242; fingerprints
+    ///     aren't stored in that format).
+    ///   * `Some(fps)` — v2 wrap, one fingerprint per recipient slot.
+    /// Errors propagate for malformed wrap blobs — callers who want
+    /// to treat those as "no fingerprints" can match `.ok().flatten()`.
+    pub fn pqc_recipient_fingerprints(&self) -> Option<anyhow::Result<Vec<[u8; 16]>>> {
+        self.pq_wrap
+            .as_ref()
+            .map(|w| crate::pqc::kem::parse_wrap_fingerprints(w))
+    }
 }

@@ -31,6 +31,14 @@ pub struct WorkItem {
     /// DOS attribute flags. Zero asks the writer for its legacy
     /// 0o100644 default.
     pub external_attr: u32,
+    /// #242 per-entry recipient override. When `Some`, the encoder
+    /// re-wraps THIS item for exactly these recipients instead of
+    /// the global `opts.recipients`. Writable PQC mounts (#242)
+    /// populate this from each dirty entry's original wrap set so
+    /// the archive's per-entry access-control contract survives
+    /// an edit. `None` = fall back to `opts.recipients` (the create
+    /// / mount-replacement path from #240).
+    pub pqc_recipient_override: Option<Arc<Vec<crate::pqc::kem::HybridRecipientPublicKey>>>,
 }
 
 impl std::fmt::Debug for WorkItem {
@@ -199,6 +207,7 @@ fn build_item(path: &Path, name: &str, meta: &std::fs::Metadata) -> Result<WorkI
         dirfd: None,
         basename: None,
         external_attr: external_attr_from_meta(meta),
+        pqc_recipient_override: None,
     })
 }
 

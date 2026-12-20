@@ -58,7 +58,7 @@ jobs:
       - name: Install deslop-please
         run: cargo install --locked deslop-please@0.1.4
       - name: Run deslop-please
-        run: deslop-please
+        run: deslop-please --allow .deslop-allow
 
   test:
     name: test (${{ matrix.os }})
@@ -105,9 +105,9 @@ jobs:
       # zstd / .7z extraction. They skip gracefully if it isn't installed,
       # but we want to actually exercise those paths in CI.
       # On-prem the host has these installed once (no sudo for the runner).
-      - name: Install p7zip + FUSE3 (Ubuntu)
+      - name: Install p7zip + FUSE3 + libdbus (Ubuntu)
         if: matrix.os == 'ubuntu-latest' && runner.environment == 'github-hosted'
-        run: sudo apt-get update && sudo apt-get install -y p7zip-full fuse3 libfuse3-dev
+        run: sudo apt-get update && sudo apt-get install -y p7zip-full fuse3 libfuse3-dev libdbus-1-dev pkg-config
 
       - name: Install p7zip (macOS)
         if: matrix.os == 'macos-latest'

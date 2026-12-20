@@ -1623,9 +1623,9 @@ Called out so operators know what the follow-up PRs will bring:
 
 ---
 
-## RAG foundation (`tzip chunk`, `tzip resolve`, `tzip embed`)
+## RAG foundation (`tzip chunk`, `tzip resolve`, `tzip embed`, `tzip graphrag`)
 
-**Increments 1-2** of a 5-step ladder toward using a tzip archive
+**Increments 1-3** of a 5-step ladder toward using a tzip archive
 as the authoritative, byte-addressable source of truth for
 RAG / knowledge-graph pipelines:
 
@@ -1653,10 +1653,18 @@ RAG / knowledge-graph pipelines:
   archive; `-o PATH` writes it externally. Opt-in sub-features
   `rag-local-embed` (candle + BGE-small-en-v1.5) and `rag-lancedb`
   (external ANN) are carved out behind feature flags for later.
+- **`tzip graphrag ingest`** (increment 3) — bolt-on wrapper around
+  Microsoft's open-source Python GraphRAG CLI (`pip install graphrag`
+  — not a tzip build dep). Stages chunks under a tempdir, shells out
+  to `graphrag index`, rewrites the output `text_units` parquet to
+  carry a `source` tzip:// URI column, and injects the six artifacts
+  as `.tzip/graphrag/<name>.v1.parquet` sidecars. LLM cost warning:
+  GraphRAG burns a lot of tokens; start small.
 
 End-to-end walkthroughs:
 [rag-foundation.md](docs/scenarios/rag-foundation.md) (chunk/resolve),
-[rag-embeddings.md](docs/scenarios/rag-embeddings.md) (embed).
+[rag-embeddings.md](docs/scenarios/rag-embeddings.md) (embed),
+[rag-graphrag-ingest.md](docs/scenarios/rag-graphrag-ingest.md) (graph).
 
 ```bash
 tzip chunk archive.zip --with-manifest
@@ -1664,13 +1672,15 @@ tzip embed archive.zip --with-manifest       # mock backend, no network
 tzip embed archive.zip -o vectors.parquet \
     --embedder api --api-url https://api.openai.com/v1/embeddings \
     --api-model text-embedding-3-small --api-key-env OPENAI_API_KEY
+tzip graphrag ingest archive.zip \
+    --llm-url https://api.openai.com/v1 --llm-model gpt-4o-mini
 tzip resolve 'tzip://ca:<sha>#entry=doc.txt&bytes=120-240' --archive archive.zip
 ```
 
-All three subcommands live behind the default-on `rag` feature; the
+All four subcommands live behind the default-on `rag` feature; the
 pure-algorithms crate is `tzip-rag/` (workspace member, no tzip-core
-dependency). Increments 3–5 (graph sidecar, hybrid query, incremental
-re-index) live downstream and are tracked in the
+dependency). Increments 4–5 (hybrid query, incremental re-index)
+live downstream and are tracked in the
 [design doc](docs/design/tzip-rag-foundation.md).
 
 ---

@@ -294,7 +294,7 @@ fn extract_chunks_sidecar_to_tmp(
     std::fs::write(tmp.path(), &bytes)
         .context("tzip graphrag ingest: write chunks sidecar tempfile")?;
 
-    Ok(tmp.into_temp_path().keep().context("tzip graphrag ingest: persist chunks tempfile")?.into())
+    tmp.into_temp_path().keep().context("tzip graphrag ingest: persist chunks tempfile")
 }
 
 // ── Staging dir lifecycle ──────────────────────────────────────────────────
@@ -409,7 +409,7 @@ fn graphrag_update_options(
         level: 6,
         cpu_jobs,
         read_jobs: 2,
-        walk_jobs: cpu_jobs.min(4).max(1),
+        walk_jobs: cpu_jobs.clamp(1, 4),
         password: None,
         sort: false,
         exclude: vec![],

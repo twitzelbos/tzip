@@ -1,6 +1,6 @@
 # Design: tzip-rag foundation — URI scheme + `tzip chunk`
 
-> **Status (2026-12-20):** Increments 1 and 2 **shipped**.
+> **Status (2026-12-20):** Increments 1, 2, and 3 **shipped**.
 >
 > - Increment 1: workspace split (`tzip-core` + `tzip-rag`) + `tzip chunk` +
 >   `tzip resolve` subcommands. See
@@ -11,6 +11,14 @@
 >   Opt-in sub-features `rag-local-embed` (candle + BGE-small-en-v1.5) and
 >   `rag-lancedb` (external ANN store) carved out in Cargo.toml for later
 >   slices. See [docs/scenarios/rag-embeddings.md](../scenarios/rag-embeddings.md).
+> - Increment 3: `tzip graphrag ingest` — Python-bolt-on over Microsoft's
+>   open-source GraphRAG (v3.3.x). Stages the archive's chunks sidecar,
+>   drives `graphrag index` as a subprocess with live stderr, rewrites
+>   `text_units` to carry a `source` tzip:// column, injects six parquets
+>   at `.tzip/graphrag/{documents,text_units,entities,relationships,
+>   communities,community_reports}.v1.parquet`. Upstream `graphrag` CLI
+>   is NOT a build dep (operator-installed `pip install graphrag`). See
+>   [docs/scenarios/rag-graphrag-ingest.md](../scenarios/rag-graphrag-ingest.md).
 >
 > Open questions in §8 remain tracked as follow-ups; the shipped behaviour
 > matches the decisions recorded in §3 and §4.

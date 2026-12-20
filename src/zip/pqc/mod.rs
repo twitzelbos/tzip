@@ -59,7 +59,9 @@ pub use sig::{ArchiveVerifyingKey, EntryDigestInput, SigningIdentity};
 // ── kem forwarders ─────────────────────────────────────────────────────
 
 use kem::build_wrapped_entry as kem_build_wrapped_entry;
+use kem::build_wrapped_entry_v1_for_test as kem_build_wrapped_entry_v1_for_test;
 use kem::generate_hybrid_keypair as kem_generate_hybrid_keypair;
+use kem::is_v1_wrap as kem_is_v1_wrap;
 use kem::parse_wrap_fingerprints as kem_parse_wrap_fingerprints;
 use kem::unwrap_entry_body as kem_unwrap_entry_body;
 
@@ -85,6 +87,33 @@ pub(crate) fn build_wrapped_entry(
 
 pub(crate) fn parse_wrap_fingerprints(wrap_blob: &[u8]) -> Result<Vec<[u8; 16]>> {
     kem_parse_wrap_fingerprints(wrap_blob)
+}
+
+/// True if `wrap_blob` is the legacy v1 format (no per-recipient
+/// fingerprints). #250: writable PQC mounts must bail on v1 wraps
+/// absent `--allow-recipient-narrowing`.
+pub(crate) fn is_v1_wrap(wrap_blob: &[u8]) -> bool {
+    kem_is_v1_wrap(wrap_blob)
+}
+
+/// Test-only: build a v1-format wrap for synthesising legacy
+/// archives in #250's regression tests. `#[doc(hidden)]` on the
+/// inner fn — don't call from non-test code.
+#[doc(hidden)]
+pub fn build_wrapped_entry_v1_for_test(
+    recipients: &[HybridRecipientPublicKey],
+    inner_method: u16,
+    plaintext_crc32: u32,
+    plaintext_size: u64,
+    compressed_body: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    kem_build_wrapped_entry_v1_for_test(
+        recipients,
+        inner_method,
+        plaintext_crc32,
+        plaintext_size,
+        compressed_body,
+    )
 }
 
 pub(crate) fn unwrap_entry_body(

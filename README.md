@@ -1579,6 +1579,17 @@ the first missing fingerprint — pass `--allow-recipient-narrowing`
 to deliberately fall back to the mount-level `--recipient` set
 for those entries (narrows per-entry access on commit).
 
+**Legacy v1-format archives.** Archives produced between [#237][pr-237]
+and [#243][pr-243] use a v1 wrap format that predates per-recipient
+fingerprints. Writable PQC mounts on these archives bail at open
+time unless `--allow-recipient-narrowing` is passed, since per-entry
+preservation needs v2 metadata. `tzip u --rewrap` to migrate v1
+archives into v2 in-place is a planned follow-up ([#252][issue-252]).
+
+[pr-237]: https://github.com/twitzelbos/tzip/pull/237
+[pr-243]: https://github.com/twitzelbos/tzip/pull/243
+[issue-252]: https://github.com/twitzelbos/tzip/issues/252
+
 ### Not yet shipped
 
 Called out so operators know what the follow-up PRs will bring:

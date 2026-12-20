@@ -585,3 +585,178 @@ fn write_identity_without_any_recipient_bails_before_vfs_opens() {
         stderr
     );
 }
+
+// ── Case 5 (v1-format wrap, #250) ─────────────────────────────────────
+//
+// Writers always emit v2 in production, so we synthesise a one-entry v1
+// archive via `tzip::pqc::build_wrapped_entry_v1_for_test` (doc-hidden,
+// test-only helper) + a direct `ZipWriter` emit. #250 adds a mount-time
+// check that bails on any v1-format wrap unless `--allow-recipient-
+// narrowing` is set, since per-entry preservation needs v2 fingerprints.
+
+#[cfg(target_os = "linux")]
+fn write_v1_archive_single_entry(
+    archive_path: &Path,
+    entry_name: &str,
+    body_plaintext: &[u8],
+    recipient_pub: &Path,
+) {
+    use std::fs::File;
+    use tzip::pqc::{
+        build_wrapped_entry_v1_for_test, read_hybrid_pub_file,
+    };
+    use tzip::zipwriter::{EncodedEntry, ZipWriter};
+
+    let pk = read_hybrid_pub_file(recipient_pub).expect("load recipient pub");
+    let crc = crc32fast::hash(body_plaintext);
+    // inner_method = 0 (store); body goes straight to AES-GCM.
+    let (ciphertext, v1_extra) = build_wrapped_entry_v1_for_test(
+        &[pk],
+        0,
+        crc,
+        body_plaintext.len() as u64,
+        body_plaintext,
+    )
+    .expect("build v1 wrap");
+
+    let f = File::create(archive_path).expect("create archive file");
+    let mut zw = ZipWriter::new(f);
+    zw.write_entry(EncodedEntry {
+        index: 0,
+        name: entry_name.to_string(),
+        body: ciphertext,
+        uncompressed_size: body_plaintext.len() as u64,
+        crc32: crc,
+        method_on_wire: 65532, // METHOD_TZIP_PQC_AES_GCM
+        inner_method: 0,
+        encrypted: true,
+        gp_bit1: false,
+        version_needed: 20,
+        mtime: (0, 0),
+        external_attr: 0,
+        md5_digest: None,
+        sha256_digest: None,
+        index_terms: None,
+        facet_body: None,
+        pdf_pages: None,
+        pq_wrap: Some(v1_extra),
+    })
+    .expect("write v1 entry");
+    zw.finish().expect("finish archive");
+}
+
+/// Case 5a: v1-format archive + writable mount + identity + no narrowing
+/// opt-in → mount bails at open time naming the v1 entries. Without the
+/// #250 check, the resolver would see an empty required-fingerprint set
+/// and silently fall back to replacement semantics.
+#[cfg(target_os = "linux")]
+#[test]
+fn write_identity_on_v1_archive_bails_without_narrowing_opt_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    let (alice_pub, alice_priv) = keygen_hybrid(dir, "alice");
+
+    let arch = dir.join("v1-archive.zip");
+    write_v1_archive_single_entry(
+        &arch,
+        "legacy.txt",
+        b"wrapped under v1\n",
+        &alice_pub,
+    );
+
+    let mount_dir = dir.join("mnt");
+    fs::create_dir_all(&mount_dir).unwrap();
+    let (ok, _stdout, stderr) = run_cmd(
+        dir,
+        &[
+            "mount",
+            "--write",
+            "--identity",
+            alice_priv.to_str().unwrap(),
+            "--recipient",
+            alice_pub.to_str().unwrap(),
+            arch.to_str().unwrap(),
+            mount_dir.to_str().unwrap(),
+        ],
+    );
+    assert!(!ok, "expected v1 bail, stderr was: {}", stderr);
+    assert!(
+        stderr.contains("v1-format PQC wraps"),
+        "stderr should name the v1 condition:\n{}",
+        stderr
+    );
+    assert!(
+        stderr.contains("legacy.txt"),
+        "stderr should name the v1 entry:\n{}",
+        stderr
+    );
+    assert!(
+        stderr.contains("--allow-recipient-narrowing"),
+        "stderr should mention the escape hatch:\n{}",
+        stderr
+    );
+}
+
+/// Case 5b: same v1 archive + `--allow-recipient-narrowing` → mount
+/// proceeds, stderr warns about the narrowing fall-back. We don't drive
+/// the commit path here (would need a working FUSE mountpoint) — the
+/// mount-time warning is what this test guards; commit-path narrowing
+/// is covered by the existing #240 `pqc_mount_write_rewrap` suite.
+#[cfg(target_os = "linux")]
+#[test]
+fn write_identity_on_v1_archive_warns_with_narrowing_opt_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    let (alice_pub, alice_priv) = keygen_hybrid(dir, "alice");
+
+    let arch = dir.join("v1-archive.zip");
+    write_v1_archive_single_entry(
+        &arch,
+        "legacy.txt",
+        b"wrapped under v1\n",
+        &alice_pub,
+    );
+
+    // Mount in a background thread so we can SIGTERM it after the
+    // startup banner lands — we just want the warning line on stderr,
+    // we don't need the FUSE session itself to progress.
+    let mount_dir = dir.join("mnt");
+    fs::create_dir_all(&mount_dir).unwrap();
+    let mut child = Command::new(tzip_bin())
+        .current_dir(dir)
+        .args([
+            "mount",
+            "--write",
+            "--identity",
+            alice_priv.to_str().unwrap(),
+            "--recipient",
+            alice_pub.to_str().unwrap(),
+            "--allow-recipient-narrowing",
+            arch.to_str().unwrap(),
+            mount_dir.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tzip mount");
+
+    // Give the mount a moment to print its banner + warning, then
+    // kill it — we don't need the FUSE session to complete.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let _ = child.kill();
+    let out = child.wait_with_output().expect("wait child");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    assert!(
+        stderr.contains("v1-format PQC wraps"),
+        "stderr should carry the v1 warning line:\n{}",
+        stderr
+    );
+    assert!(
+        stderr.contains("narrow their recipient sets"),
+        "stderr warning should describe the narrowing fall-back:\n{}",
+        stderr
+    );
+}

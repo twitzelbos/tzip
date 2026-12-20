@@ -387,10 +387,10 @@ pub fn run_cat(opts: ReaderOptions) -> Result<()> {
 
     // #234 phase 2: load PQC identities from --identity SK.pem flags.
     // Only kicks in for entries with method 65532; otherwise ignored.
-    let identities: Vec<crate::pqc::kem::HybridIdentity> = opts
+    let identities: Vec<crate::pqc::HybridIdentity> = opts
         .identities
         .iter()
-        .map(|p| crate::pqc::keys::read_hybrid_priv_file(p))
+        .map(|p| crate::pqc::read_hybrid_priv_file(p))
         .collect::<Result<_>>()?;
 
     let idx = find_entry_index(&arch, &name)?;
@@ -455,10 +455,10 @@ pub fn run_extract(opts: ReaderOptions) -> Result<()> {
     // #234 phase 2: load PQC identities once; share across workers via
     // an Arc<Vec<_>>. Private-key material is expensive to re-read per
     // worker and fine to share immutably.
-    let identities: Vec<crate::pqc::kem::HybridIdentity> = opts
+    let identities: Vec<crate::pqc::HybridIdentity> = opts
         .identities
         .iter()
-        .map(|p| crate::pqc::keys::read_hybrid_priv_file(p))
+        .map(|p| crate::pqc::read_hybrid_priv_file(p))
         .collect::<Result<_>>()?;
     let identities = std::sync::Arc::new(identities);
 

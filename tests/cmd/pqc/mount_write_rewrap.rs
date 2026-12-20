@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use tzip::mount::vfs::VirtualFs;
-use tzip::pqc::keys::read_hybrid_priv_file;
+use tzip::pqc::read_hybrid_priv_file;
 use tzip::zipreader::Archive;
 
 fn tzip_bin() -> PathBuf {

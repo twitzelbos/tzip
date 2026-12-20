@@ -1284,14 +1284,14 @@ pub(crate) fn encode_items_into_writer<W: Write + Seek>(
     let pdf_fulltext = opts.pdf_fulltext;
     let level = opts.level;
     let password = opts.password.clone();
-    let recipients: Option<Arc<Vec<crate::pqc::kem::HybridRecipientPublicKey>>> =
+    let recipients: Option<Arc<Vec<crate::pqc::HybridRecipientPublicKey>>> =
         if opts.recipients.is_empty() {
             None
         } else {
             let keys: Result<Vec<_>> = opts
                 .recipients
                 .iter()
-                .map(|p| crate::pqc::keys::read_hybrid_pub_file(p))
+                .map(|p| crate::pqc::read_hybrid_pub_file(p))
                 .collect();
             Some(Arc::new(keys?))
         };
@@ -1492,14 +1492,14 @@ fn encode_items_to_map(
     let pdf_fulltext = opts.pdf_fulltext;
     let level = opts.level;
     let password = opts.password.clone();
-    let recipients: Option<Arc<Vec<crate::pqc::kem::HybridRecipientPublicKey>>> =
+    let recipients: Option<Arc<Vec<crate::pqc::HybridRecipientPublicKey>>> =
         if opts.recipients.is_empty() {
             None
         } else {
             let keys: Result<Vec<_>> = opts
                 .recipients
                 .iter()
-                .map(|p| crate::pqc::keys::read_hybrid_pub_file(p))
+                .map(|p| crate::pqc::read_hybrid_pub_file(p))
                 .collect();
             Some(Arc::new(keys?))
         };

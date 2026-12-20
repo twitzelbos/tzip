@@ -106,7 +106,7 @@ pub fn mount(opts: MountOptions) -> Result<()> {
     // combination; on commit every re-emitted entry lands wrapped
     // for exactly that recipient set. Unmodified entries pass
     // through verbatim and keep their original wrap untouched.
-    let identities: Vec<crate::pqc::kem::HybridIdentity> = if opts.identities.is_empty() {
+    let identities: Vec<crate::pqc::HybridIdentity> = if opts.identities.is_empty() {
         Vec::new()
     } else {
         if writable && opts.recipients.is_empty() {
@@ -120,7 +120,7 @@ pub fn mount(opts: MountOptions) -> Result<()> {
         }
         opts.identities
             .iter()
-            .map(|p| crate::pqc::keys::read_hybrid_priv_file(p))
+            .map(|p| crate::pqc::read_hybrid_priv_file(p))
             .collect::<Result<_>>()
             .context("load --identity key(s) for mount")?
     };
@@ -132,7 +132,7 @@ pub fn mount(opts: MountOptions) -> Result<()> {
     let commit_recipients: Vec<PathBuf> =
         if writable && !identities.is_empty() && !opts.recipients.is_empty() {
             for p in &opts.recipients {
-                crate::pqc::keys::read_hybrid_pub_file(p).with_context(|| {
+                crate::pqc::read_hybrid_pub_file(p).with_context(|| {
                     format!("load --recipient key {}", p.display())
                 })?;
             }
@@ -167,7 +167,7 @@ pub fn mount(opts: MountOptions) -> Result<()> {
                 .into_archive();
             for entry in probe.iter_entries() {
                 if let Some(wrap) = &entry.pq_wrap {
-                    if let Ok(fps) = crate::pqc::kem::parse_wrap_fingerprints(wrap) {
+                    if let Ok(fps) = crate::pqc::parse_wrap_fingerprints(wrap) {
                         for fp in fps {
                             set.insert(fp);
                         }

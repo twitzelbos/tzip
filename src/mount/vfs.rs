@@ -148,7 +148,7 @@ pub struct VirtualFs {
     /// (method 65532) during the read path. Empty = no identity
     /// attached; mounting an archive with encrypted entries then
     /// fails on first read, same shape as a missing AES password.
-    identities: Vec<crate::pqc::kem::HybridIdentity>,
+    identities: Vec<crate::pqc::HybridIdentity>,
     /// #238: hybrid PQC recipient public key paths used by the
     /// commit path to re-wrap dirty bodies. Non-empty only on
     /// `--write --identity` mounts; threaded through to
@@ -171,7 +171,7 @@ pub struct VirtualFs {
     /// open from `--recipient` files and the system keyring. Empty
     /// = fall back to mount-level `recipients` (replacement
     /// semantics from #240).
-    resolved_recipients: HashMap<[u8; 16], crate::pqc::kem::HybridRecipientPublicKey>,
+    resolved_recipients: HashMap<[u8; 16], crate::pqc::HybridRecipientPublicKey>,
 }
 
 struct MutableState {
@@ -275,7 +275,7 @@ impl VirtualFs {
         verbose: bool,
         writable: bool,
         archive_path: PathBuf,
-        identities: Vec<crate::pqc::kem::HybridIdentity>,
+        identities: Vec<crate::pqc::HybridIdentity>,
         recipients: Vec<PathBuf>,
     ) -> Result<Self> {
         Self::new_full_v2(
@@ -307,11 +307,11 @@ impl VirtualFs {
         verbose: bool,
         writable: bool,
         archive_path: PathBuf,
-        identities: Vec<crate::pqc::kem::HybridIdentity>,
+        identities: Vec<crate::pqc::HybridIdentity>,
         recipients: Vec<PathBuf>,
         resolved_recipients: HashMap<
             [u8; 16],
-            crate::pqc::kem::HybridRecipientPublicKey,
+            crate::pqc::HybridRecipientPublicKey,
         >,
     ) -> Result<Self> {
         let (nodes, children) = build_tree(&archive);
@@ -361,7 +361,7 @@ impl VirtualFs {
     /// commit never silently drops an entry's recipient.
     fn build_pqc_overrides(
         &self,
-    ) -> HashMap<String, std::sync::Arc<Vec<crate::pqc::kem::HybridRecipientPublicKey>>> {
+    ) -> HashMap<String, std::sync::Arc<Vec<crate::pqc::HybridRecipientPublicKey>>> {
         let mut out = HashMap::new();
         if self.resolved_recipients.is_empty() || self.entry_fingerprints.is_empty() {
             return out;
@@ -1520,7 +1520,7 @@ fn extract_entry_fingerprints(archive: &Archive) -> HashMap<usize, Vec<[u8; 16]>
     let mut out = HashMap::new();
     for (idx, entry) in archive.iter_entries().enumerate() {
         if let Some(wrap) = &entry.pq_wrap {
-            if let Ok(fps) = crate::pqc::kem::parse_wrap_fingerprints(wrap) {
+            if let Ok(fps) = crate::pqc::parse_wrap_fingerprints(wrap) {
                 out.insert(idx, fps);
             }
         }

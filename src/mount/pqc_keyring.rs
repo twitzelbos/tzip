@@ -22,7 +22,7 @@ use anyhow::{anyhow, Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use crate::pqc::kem::HybridRecipientPublicKey;
+use crate::pqc::HybridRecipientPublicKey;
 
 /// Keyring service name under which `tzip` stores recipient pubkeys.
 /// The account is the lowercase hex-encoded 16-byte fingerprint.
@@ -46,7 +46,7 @@ pub fn keyring_import(pubkey: &HybridRecipientPublicKey) -> Result<[u8; 16]> {
     let hex = fingerprint_hex(&fp);
     let entry = keyring::Entry::new(KEYRING_SERVICE, &hex)
         .with_context(|| format!("construct keyring entry for {}", hex))?;
-    let encoded = crate::pqc::keys::encode_hybrid_pub(pubkey);
+    let encoded = crate::pqc::encode_hybrid_pub(pubkey);
     entry
         .set_password(&encoded)
         .with_context(|| format!("store pubkey {} in system keyring", hex))?;
@@ -79,7 +79,7 @@ pub(crate) fn keyring_lookup_one(fp: &[u8; 16]) -> Option<HybridRecipientPublicK
     let hex = fingerprint_hex(fp);
     let entry = keyring::Entry::new(KEYRING_SERVICE, &hex).ok()?;
     let pem = entry.get_password().ok()?;
-    let pk = crate::pqc::keys::decode_hybrid_pub(&pem).ok()?;
+    let pk = crate::pqc::decode_hybrid_pub(&pem).ok()?;
     if pk.fingerprint() == *fp {
         Some(pk)
     } else {
@@ -107,7 +107,7 @@ pub(crate) fn resolve_recipients(
 
     // Load every --recipient and index by fingerprint.
     for p in recipient_files {
-        let pk = crate::pqc::keys::read_hybrid_pub_file(p)
+        let pk = crate::pqc::read_hybrid_pub_file(p)
             .with_context(|| format!("load --recipient key {}", p.display()))?;
         out.insert(pk.fingerprint(), pk);
     }
@@ -155,15 +155,15 @@ mod tests {
 
     #[test]
     fn resolve_from_files_covers_all() {
-        use crate::pqc::kem::generate_hybrid_keypair;
+        use crate::pqc::generate_hybrid_keypair;
         let (_, pk_a) = generate_hybrid_keypair();
         let (_, pk_b) = generate_hybrid_keypair();
 
         let tmp = tempfile::tempdir().unwrap();
         let a_path = tmp.path().join("a.pub");
         let b_path = tmp.path().join("b.pub");
-        std::fs::write(&a_path, crate::pqc::keys::encode_hybrid_pub(&pk_a)).unwrap();
-        std::fs::write(&b_path, crate::pqc::keys::encode_hybrid_pub(&pk_b)).unwrap();
+        std::fs::write(&a_path, crate::pqc::encode_hybrid_pub(&pk_a)).unwrap();
+        std::fs::write(&b_path, crate::pqc::encode_hybrid_pub(&pk_b)).unwrap();
 
         let required: HashSet<[u8; 16]> =
             [pk_a.fingerprint(), pk_b.fingerprint()].into_iter().collect();
@@ -176,7 +176,7 @@ mod tests {
 
     #[test]
     fn resolve_without_file_or_keyring_bails_by_default() {
-        use crate::pqc::kem::generate_hybrid_keypair;
+        use crate::pqc::generate_hybrid_keypair;
         let (_, pk) = generate_hybrid_keypair();
         let required: HashSet<[u8; 16]> = [pk.fingerprint()].into_iter().collect();
         let err = match resolve_recipients(&required, &[], false) {
@@ -190,7 +190,7 @@ mod tests {
 
     #[test]
     fn resolve_allow_narrowing_drops_unresolved() {
-        use crate::pqc::kem::generate_hybrid_keypair;
+        use crate::pqc::generate_hybrid_keypair;
         let (_, pk) = generate_hybrid_keypair();
         let required: HashSet<[u8; 16]> = [pk.fingerprint()].into_iter().collect();
         let got = match resolve_recipients(&required, &[], true) {

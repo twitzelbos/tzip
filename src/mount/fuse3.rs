@@ -156,26 +156,69 @@ pub fn mount(opts: MountOptions) -> Result<()> {
     // against. The adapter does the resolution here (not in VFS) so
     // we can bail BEFORE the mount succeeds if any fingerprint is
     // unresolved. Non-writable or non-PQC mounts skip this entirely.
+    //
+    // #250: in the same probe, collect names of entries whose wrap
+    // extra is the pre-#242 v1 format (no per-recipient fingerprints).
+    // v1 wraps can't be preserved per-entry — resolver would see an
+    // empty required set and silently fall back to replacement
+    // semantics. Bail here unless the operator opted into narrowing.
     let resolved_recipients = if writable && !identities.is_empty() {
-        let required: std::collections::HashSet<[u8; 16]> = {
-            // Hit the archive once to pull per-entry fingerprints.
-            // We can't query the VFS yet (not built), so do the
-            // same walk here — matches what VirtualFs::new_full does.
-            let mut set = std::collections::HashSet::new();
+        let mut required: std::collections::HashSet<[u8; 16]> =
+            std::collections::HashSet::new();
+        let mut v1_names: Vec<String> = Vec::new();
+        {
+            // Hit the archive once to pull per-entry fingerprints
+            // and detect v1-format wraps. We can't query the VFS yet
+            // (not built), so do the same walk here — matches what
+            // VirtualFs::new_full does.
             let probe = reader::open_archive(&opts.archive_spec)
                 .with_context(|| format!("re-open archive {} for fingerprint probe", opts.archive_spec))?
                 .into_archive();
             for entry in probe.iter_entries() {
                 if let Some(wrap) = &entry.pq_wrap {
-                    if let Ok(fps) = crate::pqc::parse_wrap_fingerprints(wrap) {
+                    if crate::pqc::is_v1_wrap(wrap) {
+                        v1_names.push(entry.name.clone());
+                    } else if let Ok(fps) = crate::pqc::parse_wrap_fingerprints(wrap) {
                         for fp in fps {
-                            set.insert(fp);
+                            required.insert(fp);
                         }
                     }
                 }
             }
-            set
-        };
+        }
+        if !v1_names.is_empty() {
+            let n = v1_names.len();
+            let preview: Vec<String> =
+                v1_names.iter().take(3).cloned().collect();
+            let preview_str = if n > preview.len() {
+                format!("{}, …", preview.join(", "))
+            } else {
+                preview.join(", ")
+            };
+            if !opts.allow_recipient_narrowing {
+                bail!(
+                    "tzip mount --write --identity on archive containing \
+                     v1-format PQC wraps: fingerprint metadata is missing \
+                     on {} entr{} ({}), so per-entry recipient sets cannot \
+                     be preserved. Either upgrade the archive by re-packing \
+                     with `tzip u --rewrap` (not yet shipped — see issue \
+                     #252), or pass --allow-recipient-narrowing with \
+                     explicit --recipient keys to accept replacement \
+                     semantics.",
+                    n,
+                    if n == 1 { "y" } else { "ies" },
+                    preview_str,
+                );
+            } else if !opts.quiet {
+                eprintln!(
+                    "tzip mount: WARNING — {} entr{} use v1-format PQC wraps; \
+                     commit will narrow their recipient sets to the \
+                     mount-time --recipient list",
+                    n,
+                    if n == 1 { "y" } else { "ies" },
+                );
+            }
+        }
         super::pqc_keyring::resolve_recipients(
             &required,
             &opts.recipients,

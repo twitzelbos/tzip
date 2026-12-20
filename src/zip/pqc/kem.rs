@@ -616,6 +616,69 @@ pub(crate) fn parse_wrap_fingerprints(
     Ok(fps)
 }
 
+/// True if `wrap_blob` is the legacy v1 format (no per-recipient
+/// fingerprints). #250: writable PQC mounts must bail on v1 wraps
+/// unless `--allow-recipient-narrowing` is set, since per-entry
+/// preservation needs the v2 fingerprint metadata. Returns false
+/// for v2, malformed, or non-wrap blobs.
+pub(crate) fn is_v1_wrap(wrap_blob: &[u8]) -> bool {
+    !wrap_blob.is_empty() && wrap_blob[0] == 1
+}
+
+/// Test-only: build a v1-format wrap extra (no fingerprints) for
+/// synthesising legacy archives in #250's regression tests. Writers
+/// always emit v2 in production — this is the ONLY path to a v1
+/// wrap that compiles in; do not call from non-test code.
+#[doc(hidden)]
+pub fn build_wrapped_entry_v1_for_test(
+    recipients: &[HybridRecipientPublicKey],
+    inner_method: u16,
+    plaintext_crc32: u32,
+    plaintext_size: u64,
+    compressed_body: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    if recipients.is_empty() {
+        anyhow::bail!("pqc build_wrapped_entry_v1_for_test: at least one recipient required");
+    }
+    if recipients.len() > u8::MAX as usize {
+        anyhow::bail!(
+            "pqc build_wrapped_entry_v1_for_test: at most {} recipients, got {}",
+            u8::MAX,
+            recipients.len()
+        );
+    }
+    let mut rng = rand::rngs::OsRng;
+    let mut cek = [0u8; DATA_KEY_LEN];
+    rand_core::RngCore::fill_bytes(&mut rng, &mut cek);
+    let mut body_nonce = [0u8; AES_GCM_NONCE_LEN];
+    rand_core::RngCore::fill_bytes(&mut rng, &mut body_nonce);
+    let cipher = Aes256Gcm::new_from_slice(&cek).expect("aes-256 key length");
+    let mut ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&body_nonce),
+            Payload { msg: compressed_body, aad: &[] },
+        )
+        .map_err(|e| anyhow::anyhow!("pqc body encrypt failed: {}", e))?;
+    let mut extra = Vec::with_capacity(
+        WRAP_HEADER_LEN + recipients.len() * RECIPIENT_WRAP_LEN + AES_GCM_NONCE_LEN,
+    );
+    extra.push(1u8); // v1 version byte
+    extra.write_u16::<LittleEndian>(inner_method)?;
+    extra.write_u32::<LittleEndian>(plaintext_crc32)?;
+    extra.write_u64::<LittleEndian>(plaintext_size)?;
+    extra.push(recipients.len() as u8);
+    for r in recipients {
+        let wrap = wrap_one(&mut rng, r, &cek)
+            .map_err(|e| anyhow::anyhow!("wrap CEK for recipient: {}", e))?;
+        extra.extend_from_slice(&wrap);
+    }
+    extra.extend_from_slice(&body_nonce);
+    use zeroize::Zeroize as _;
+    cek.zeroize();
+    ciphertext.shrink_to_fit();
+    Ok((ciphertext, extra))
+}
+
 /// Facade for `zipreader::stream_entry_source_to`: parse a wrap
 /// extra, try each identity until one decapsulates the CEK, then
 /// AES-GCM-decrypt the entry body. Returns `(inner_method,

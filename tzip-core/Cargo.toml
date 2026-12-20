@@ -332,7 +332,7 @@ name = "daemon"
 path = "tests/cmd/daemon.rs"
 [[test]]
 name = "serve_healthz"
-path = "tests/cmd/serve_healthz.rs"
+path = "tests/cmd/serve/healthz.rs"
 [[test]]
 name = "pqc_sign_verify"
 path = "tests/cmd/pqc/sign_verify.rs"
@@ -351,6 +351,14 @@ path = "tests/cmd/pqc/mount_preserve_recipients.rs"
 [[test]]
 name = "pqc_rewrap_v1_to_v2"
 path = "tests/cmd/pqc/rewrap_v1_to_v2.rs"
+[[test]]
+name = "rag_chunk"
+path = "tests/cmd/rag/chunk.rs"
+required-features = ["rag"]
+[[test]]
+name = "rag_resolve"
+path = "tests/cmd/rag/resolve.rs"
+required-features = ["rag"]
 [[test]]
 name = "crash_matrix"
 path = "tests/zip/crash_matrix.rs"
@@ -375,13 +383,13 @@ name = "tail"
 path = "tests/cmd/tail.rs"
 [[test]]
 name = "serve"
-path = "tests/cmd/serve.rs"
+path = "tests/cmd/serve/basics.rs"
 [[test]]
 name = "serve_resumable_client"
-path = "tests/cmd/serve_resumable_client.rs"
+path = "tests/cmd/serve/resumable_client.rs"
 [[test]]
 name = "serve_webdav_lock"
-path = "tests/cmd/serve_webdav_lock.rs"
+path = "tests/cmd/serve/webdav_lock.rs"
 [[test]]
 name = "grep"
 path = "tests/cmd/grep.rs"

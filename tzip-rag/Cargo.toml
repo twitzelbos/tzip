@@ -23,10 +23,9 @@ tiktoken = ["dep:tiktoken-rs"]
 code-semantic = []
 
 [dependencies]
-# JSONL emission (chunks sidecar) + schema structs.
+# Schema structs for Chunk / ChunkMeta / ArchiveRef; JSONL serialisation
+# lives in tzip-core (which already has serde_json in its tree).
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
-anyhow = "1"
 thiserror = "1"
 # Chunk identity: SHA-256 of chunk text — stable across runs, the
 # citation anchor increment 5 (incremental re-indexing) diffs against.

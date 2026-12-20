@@ -11,6 +11,8 @@ pub use crate::keygen::{KeygenArgs, KeyringArgs};
 pub use crate::sign::{SignArgs, SignOptions};
 #[cfg(feature = "rag")]
 pub use crate::{chunk_cmd::{ChunkArgs, ChunkFormatArg}, embed_cmd::{EmbedArgs, EmbedderKindArg}, resolve_cmd::ResolveArgs};
+#[cfg(feature = "rag")]
+pub use crate::graphrag_cmd::{GraphragArgs, GraphragCmd, GraphragIngestArgs};
 
 impl UserSetFlags {
     /// Call with the matches of the `create` or `u` subcommand.
@@ -132,10 +134,11 @@ pub enum Cmd {
     /// #242: hybrid recipient public keys in the system keyring (macOS Keychain / Linux Secret Service / Windows Cred. Mgr.); backs writable PQC mount recipient resolution.
     Keyring(KeyringArgs),
 
-    /// RAG — chunk JSONL (#256), resolve URI → bytes (#256), embed to .tzip/vectors.v1.parquet.
+    /// RAG — chunk JSONL (#256), resolve (#256), embed (#258), graphrag ingest (#262).
     #[cfg(feature = "rag")] Chunk(ChunkArgs),
     #[cfg(feature = "rag")] Resolve(ResolveArgs),
     #[cfg(feature = "rag")] Embed(EmbedArgs),
+    #[cfg(feature = "rag")] Graphrag(GraphragArgs),
 }
 
 // ── Create ─────────────────────────────────────────────────────────────────

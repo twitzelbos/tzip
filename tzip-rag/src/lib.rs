@@ -24,6 +24,7 @@ pub mod uri;
 pub mod chunk;
 pub mod embed;
 pub mod store;
+pub mod graphrag;
 
 pub use uri::{ArchiveRef, TzipUri, UriError};
 pub use chunk::{

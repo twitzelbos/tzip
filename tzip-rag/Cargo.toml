@@ -59,6 +59,9 @@ blake3 = "1"
 arrow-array = "60"
 arrow-schema = "60"
 parquet = { version = "60", default-features = false, features = ["arrow", "snap"] }
+# Increment 3: reading upstream GraphRAG parquet outputs, borrowed
+# bytes buffers.
+bytes = "1"
 # Increment 2: OpenAI-compatible embeddings HTTP client. ureq matches
 # tzip-core's existing HTTP client — blocking, TLS via rustls, no
 # tokio runtime pulled in on the default feature set.

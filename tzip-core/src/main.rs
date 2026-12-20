@@ -124,6 +124,8 @@ fn main() -> Result<()> {
         cli::Cmd::Resolve(args) => tzip::resolve_cmd::run(args),
         #[cfg(feature = "rag")]
         cli::Cmd::Embed(args) => tzip::embed_cmd::run(args),
+        #[cfg(feature = "rag")]
+        cli::Cmd::Graphrag(args) => tzip::graphrag_cmd::run(args),
     }
 }
 

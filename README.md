@@ -1583,12 +1583,26 @@ for those entries (narrows per-entry access on commit).
 and [#243][pr-243] use a v1 wrap format that predates per-recipient
 fingerprints. Writable PQC mounts on these archives bail at open
 time unless `--allow-recipient-narrowing` is passed, since per-entry
-preservation needs v2 metadata. `tzip u --rewrap` to migrate v1
-archives into v2 in-place is a planned follow-up ([#252][issue-252]).
+preservation needs v2 metadata. Migrate in-place with:
+
+```
+tzip u ARCHIVE --rewrap --identity ME.priv --recipient ALICE.pub [--recipient BOB.pub ...]
+```
+
+Body ciphertext is preserved (no decrypt / recompress / re-encrypt);
+the CEK is decapsulated with your identity and re-wrapped under the
+supplied recipients with v2 framing. Drops any existing archive
+signature and `.tzip/*` sidecars (both would go stale — the wrap
+extras get new fingerprint bytes, shifting every entry's position).
+Re-sign with `tzip sign --algo mldsa-65` after rewrapping if the
+archive needs a signature. See the [PQC recipient-encryption
+scenario doc](docs/scenarios/pqc-recipient-encryption.md#migrating-v1-archives-to-v2)
+for a walked example. S3 / HTTP rewrap is a planned follow-up
+([#254][issue-254]).
 
 [pr-237]: https://github.com/twitzelbos/tzip/pull/237
 [pr-243]: https://github.com/twitzelbos/tzip/pull/243
-[issue-252]: https://github.com/twitzelbos/tzip/issues/252
+[issue-254]: https://github.com/twitzelbos/tzip/issues/254
 
 ### Not yet shipped
 

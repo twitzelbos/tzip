@@ -10,7 +10,11 @@ pub use crate::options::{resolve_password, Options, UserSetFlags};
 pub use crate::keygen::{KeygenArgs, KeyringArgs};
 pub use crate::sign::{SignArgs, SignOptions};
 #[cfg(feature = "rag")]
-pub use crate::{chunk_cmd::{ChunkArgs, ChunkFormatArg}, resolve_cmd::ResolveArgs};
+pub use crate::{
+    chunk_cmd::{ChunkArgs, ChunkFormatArg},
+    embed_cmd::{EmbedArgs, EmbedderKindArg},
+    resolve_cmd::ResolveArgs,
+};
 
 impl UserSetFlags {
     /// Call with the matches of the `create` or `u` subcommand.
@@ -138,6 +142,10 @@ pub enum Cmd {
     /// Resolve a tzip:// URI back to its exact decompressed bytes. #256.
     #[cfg(feature = "rag")]
     Resolve(ResolveArgs),
+    /// Embed an archive's chunks; write .tzip/vectors.v1.parquet.
+    /// Increment 2 of the RAG roadmap.
+    #[cfg(feature = "rag")]
+    Embed(EmbedArgs),
 }
 
 // ── Create ─────────────────────────────────────────────────────────────────

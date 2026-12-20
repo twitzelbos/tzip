@@ -1,0 +1,444 @@
+//! `tzip embed` — produce embeddings for an archive's chunks and
+//! write them to the canonical `.tzip/vectors.v1.parquet` sidecar
+//! (or an external `-o PATH`).
+//!
+//! Lives behind the `rag` feature. Reuses `tzip chunk`'s archive
+//! iteration + chunker machinery via a shared internal path; the
+//! per-chunk cost is one hash + one embedder call, so the long pole
+//! is almost always the embedder (API latency; local inference).
+//!
+//! Two modes of chunk sourcing:
+//!   * Inline (default): walk the archive, chunk every entry, embed.
+//!     Same flags as `tzip chunk` for include/exclude/format/size.
+//!   * `--chunks PATH`: read an existing JSONL (previously produced
+//!     by `tzip chunk`), embed every chunk. Skips re-walking the
+//!     archive; useful when chunking is stable but you want to
+//!     re-embed with a different backend.
+//!
+//! Two embedder backends in this slice:
+//!   * `--embedder mock` (default): BLAKE3-seeded deterministic
+//!     vectors. Zero cost, zero network. Every integration test.
+//!   * `--embedder api`: OpenAI-compatible POST to --api-url with
+//!     --api-model, optionally --api-key-env for bearer.
+//!
+//! Local (candle) embedder is deferred to a later slice behind the
+//! `rag-local-embed` feature flag.
+
+#![cfg(feature = "rag")]
+
+use anyhow::{bail, Context, Result};
+use clap::Args;
+use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+
+use tzip_rag::{
+    write_vectors_parquet, ApiEmbedder, Chunk, Embedder, Embedding, MockEmbedder, TzipUri,
+    VectorsParquetMeta,
+};
+
+use crate::chunk_cmd::{ChunkArgs, ChunkFormatArg};
+
+/// The sidecar entry name used by `--with-manifest`.
+pub const VECTORS_SIDECAR_NAME: &str = ".tzip/vectors.v1.parquet";
+
+#[derive(Args, Debug)]
+pub struct EmbedArgs {
+    /// Archive to embed. Local path, `http(s)://…`, or `s3://bucket/key`.
+    pub archive: String,
+
+    /// Parquet output path. Mutually exclusive with `--with-manifest`.
+    /// If neither is set, defaults to `<archive-basename>.vectors.parquet`
+    /// next to the archive — never stdout (parquet is binary).
+    #[arg(short = 'o', long = "output")]
+    pub output: Option<PathBuf>,
+
+    /// Write the parquet inside the archive as `.tzip/vectors.v1.parquet`
+    /// via `tzip u`. Mutually exclusive with `--output`.
+    #[arg(long)]
+    pub with_manifest: bool,
+
+    /// Read chunks from this JSONL path (produced by `tzip chunk`)
+    /// instead of chunking inline. The JSONL's archive_ref must
+    /// match this invocation's archive.
+    #[arg(long = "chunks")]
+    pub chunks_jsonl: Option<PathBuf>,
+
+    // ── Inline chunking knobs (ignored when --chunks is set) ────────────
+    #[arg(long, value_enum, default_value = "auto")]
+    pub format: ChunkFormatArg,
+
+    #[arg(long, default_value_t = 512)]
+    pub chunk_size: usize,
+
+    #[arg(long, default_value_t = 64)]
+    pub chunk_overlap: usize,
+
+    #[arg(long = "include")]
+    pub include: Vec<String>,
+
+    #[arg(long = "exclude")]
+    pub exclude: Vec<String>,
+
+    #[arg(long)]
+    pub pdf_pages: bool,
+
+    #[arg(long)]
+    pub identity: Vec<PathBuf>,
+
+    // ── Embedder selection ──────────────────────────────────────────────
+    /// Embedding backend.
+    #[arg(long, value_enum, default_value = "mock")]
+    pub embedder: EmbedderKindArg,
+
+    /// `--embedder api`: endpoint URL (e.g. `https://api.openai.com/v1/embeddings`).
+    #[arg(long = "api-url")]
+    pub api_url: Option<String>,
+
+    /// `--embedder api`: model identifier (e.g. `text-embedding-3-small`).
+    #[arg(long = "api-model")]
+    pub api_model: Option<String>,
+
+    /// `--embedder api`: env var holding the bearer token. Not the token
+    /// itself — never put secrets on argv.
+    #[arg(long = "api-key-env")]
+    pub api_key_env: Option<String>,
+
+    /// `--embedder api`: per-request timeout in seconds.
+    #[arg(long = "api-timeout-secs", default_value_t = 60)]
+    pub api_timeout_secs: u64,
+
+    /// Batch size (how many chunks per embedder call). Mock ignores
+    /// this; API batches up to the service's limit. Default 32 is a
+    /// safe upper bound for most hosted services.
+    #[arg(long = "batch-size", default_value_t = 32)]
+    pub batch_size: usize,
+
+    /// Quiet: suppress stderr progress / summary.
+    #[arg(short = 'q', long)]
+    pub quiet: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum EmbedderKindArg {
+    /// Deterministic BLAKE3-seeded f32 vectors. No network.
+    Mock,
+    /// OpenAI-compatible HTTP endpoint.
+    Api,
+}
+
+pub fn run(args: EmbedArgs) -> Result<()> {
+    if args.with_manifest && args.output.is_some() {
+        bail!("tzip embed: --with-manifest and --output are mutually exclusive");
+    }
+    if args.batch_size == 0 {
+        bail!("tzip embed: --batch-size must be > 0");
+    }
+
+    // Pick the embedder up front so config errors surface before any
+    // chunking work.
+    let embedder = build_embedder(&args)?;
+
+    // Load chunks: either inline-chunk the archive, or read JSONL.
+    let (archive_sha, chunks) = if let Some(path) = &args.chunks_jsonl {
+        load_chunks_jsonl(path)?
+    } else {
+        inline_chunk(&args)?
+    };
+
+    if chunks.is_empty() {
+        if !args.quiet {
+            eprintln!("tzip embed: no chunks to embed — nothing to do");
+        }
+        return Ok(());
+    }
+
+    // Embed in batches, preserving chunk order.
+    let embeddings = embed_all(embedder.as_ref(), &chunks, args.batch_size, args.quiet)?;
+
+    let meta = VectorsParquetMeta {
+        archive_sha256: archive_sha.clone().unwrap_or_default(),
+        produced_at: chrono::Utc::now().to_rfc3339(),
+        model: embedder.model().to_string(),
+    };
+
+    if args.with_manifest {
+        inject_sidecar_into_archive(&args.archive, &embeddings, &meta, args.quiet)?;
+    } else {
+        write_to_file(&args, &embeddings, &meta)?;
+    }
+
+    if !args.quiet {
+        eprintln!(
+            "tzip embed: {} embeddings via {} ({})",
+            embeddings.len(),
+            embedder.model(),
+            if args.with_manifest {
+                "injected as .tzip/vectors.v1.parquet"
+            } else {
+                "external parquet"
+            }
+        );
+    }
+
+    Ok(())
+}
+
+fn build_embedder(args: &EmbedArgs) -> Result<Box<dyn Embedder>> {
+    match args.embedder {
+        EmbedderKindArg::Mock => Ok(Box::new(MockEmbedder::new())),
+        EmbedderKindArg::Api => {
+            let url = args
+                .api_url
+                .as_deref()
+                .context("tzip embed --embedder api requires --api-url")?;
+            let model = args
+                .api_model
+                .as_deref()
+                .context("tzip embed --embedder api requires --api-model")?;
+            let bearer = if let Some(env_var) = &args.api_key_env {
+                Some(std::env::var(env_var).with_context(|| {
+                    format!("tzip embed: read --api-key-env {env_var}")
+                })?)
+            } else {
+                None
+            };
+            let emb = ApiEmbedder::new(url, model, bearer)
+                .context("tzip embed: build API embedder")?
+                .with_timeout(args.api_timeout_secs);
+            Ok(Box::new(emb))
+        }
+    }
+}
+
+fn inline_chunk(args: &EmbedArgs) -> Result<(Option<String>, Vec<Chunk>)> {
+    // Build a ChunkArgs that mirrors our settings, then invoke the
+    // shared chunker. We ask for stdout output, capture it, re-parse.
+    // Simpler than refactoring chunk::run to return the chunks
+    // directly; the cost is one round-trip through JSON, which is
+    // cheap vs the embedder round-trip.
+    //
+    // A later refactor could plumb a `pub fn gather_chunks(...)` out
+    // of chunk.rs; keeping this contained for slice 4.
+    use crate::chunk_cmd as chunk;
+
+    let tmp = tempfile::NamedTempFile::new().context("tzip embed: tempfile")?;
+    let tmp_path = tmp.path().to_path_buf();
+
+    let chunk_args = ChunkArgs {
+        archive: args.archive.clone(),
+        output: Some(tmp_path.clone()),
+        format: args.format,
+        chunk_size: args.chunk_size,
+        chunk_overlap: args.chunk_overlap,
+        include: args.include.clone(),
+        exclude: args.exclude.clone(),
+        pdf_pages: args.pdf_pages,
+        with_manifest: false,
+        identity: args.identity.clone(),
+        quiet: true,
+    };
+
+    chunk::run(chunk_args).context("tzip embed: inline chunking failed")?;
+
+    // Re-read the JSONL and parse into (archive_sha, Vec<Chunk>).
+    let (sha, chunks) = load_chunks_jsonl(&tmp_path)?;
+
+    // Keep temp alive until here.
+    drop(tmp);
+    // Mirror the exact behaviour expected: if the tempfile was already
+    // moved by `chunk::run`, the drop is a no-op. If not, it cleans up.
+    let _ = (tmp_path, &sha);
+
+    Ok((sha, chunks))
+}
+
+fn load_chunks_jsonl(path: &PathBuf) -> Result<(Option<String>, Vec<Chunk>)> {
+    let f = File::open(path)
+        .with_context(|| format!("tzip embed: open --chunks {}", path.display()))?;
+    let reader = BufReader::new(f);
+    let mut lines = reader.lines();
+
+    let header_line: String = lines
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("tzip embed: --chunks file is empty"))?
+        .context("tzip embed: read header line")?;
+    // Deserialize the header as an untyped Value — RunHeader carries
+    // `&'static str` fields that can't be deserialised from an owned
+    // String. We only need `source_archive_sha256` anyway.
+    let header: serde_json::Value = serde_json::from_str(&header_line)
+        .context("tzip embed: parse run header")?;
+    let source_sha = header
+        .get("source_archive_sha256")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let mut chunks: Vec<Chunk> = Vec::new();
+    for line in lines {
+        let line = line.context("tzip embed: read chunk line")?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let c: Chunk = serde_json::from_str(&line).with_context(|| {
+            format!("tzip embed: parse chunk line {}", chunks.len() + 2)
+        })?;
+        chunks.push(c);
+    }
+
+    Ok((source_sha, chunks))
+}
+
+fn embed_all(
+    embedder: &dyn Embedder,
+    chunks: &[Chunk],
+    batch_size: usize,
+    quiet: bool,
+) -> Result<Vec<Embedding>> {
+    let model = embedder.model().to_string();
+    let mut out = Vec::with_capacity(chunks.len());
+    let mut done = 0;
+    for batch in chunks.chunks(batch_size) {
+        let texts: Vec<&str> = batch.iter().map(|c| c.text.as_str()).collect();
+        let vectors = embedder
+            .embed_batch(&texts)
+            .with_context(|| format!("tzip embed: embedder failed on batch starting at {done}"))?;
+        if vectors.len() != batch.len() {
+            bail!(
+                "tzip embed: embedder returned {} vectors for batch of {}",
+                vectors.len(),
+                batch.len()
+            );
+        }
+        for (c, v) in batch.iter().zip(vectors.into_iter()) {
+            // Chunk.source is the serialised URI text; parse back to
+            // a TzipUri for the Embedding struct, which carries the
+            // typed form so downstream code doesn't have to reparse.
+            let source = TzipUri::parse(&c.source)
+                .with_context(|| format!("tzip embed: parse chunk source URI '{}'", c.source))?;
+            out.push(Embedding {
+                chunk_id: c.id.clone(),
+                source,
+                vector: v,
+                model: model.clone(),
+            });
+        }
+        done += batch.len();
+        if !quiet {
+            eprintln!("tzip embed: {done}/{}", chunks.len());
+        }
+    }
+    Ok(out)
+}
+
+fn write_to_file(
+    args: &EmbedArgs,
+    embeddings: &[Embedding],
+    meta: &VectorsParquetMeta,
+) -> Result<()> {
+    let out_path = args.output.clone().unwrap_or_else(|| {
+        let base = std::path::Path::new(&args.archive);
+        base.with_extension("vectors.parquet")
+    });
+    let f = File::create(&out_path)
+        .with_context(|| format!("tzip embed: create {}", out_path.display()))?;
+    write_vectors_parquet(f, embeddings, meta)
+        .with_context(|| format!("tzip embed: write {}", out_path.display()))?;
+    Ok(())
+}
+
+fn inject_sidecar_into_archive(
+    archive: &str,
+    embeddings: &[Embedding],
+    meta: &VectorsParquetMeta,
+    _quiet: bool,
+) -> Result<()> {
+    use tempfile::tempdir;
+
+    let is_remote = archive.starts_with("http://")
+        || archive.starts_with("https://")
+        || archive.starts_with("s3://");
+    if is_remote {
+        bail!(
+            "tzip embed --with-manifest is local-only in this increment; \
+             use --output to write the parquet next to the remote archive, \
+             then upload it as a separate object"
+        );
+    }
+
+    let staging = tempdir().context("tzip embed: staging tempdir")?;
+    let tzip_dir = staging.path().join(".tzip");
+    std::fs::create_dir_all(&tzip_dir).context("tzip embed: mkdir .tzip/")?;
+    let sidecar = tzip_dir.join("vectors.v1.parquet");
+    let f = File::create(&sidecar)
+        .with_context(|| format!("tzip embed: create {}", sidecar.display()))?;
+    write_vectors_parquet(f, embeddings, meta)
+        .context("tzip embed: write parquet to staging")?;
+
+    // Invoke update::run_update with the staging directory as --paths
+    // and the archive as --archive. Same shape as tzip chunk's
+    // --with-manifest path — mirrors its invariants (delete=none,
+    // update=true, atomic for local path).
+    let abs_archive = std::fs::canonicalize(archive)
+        .with_context(|| format!("tzip embed: canonicalize {archive}"))?;
+
+    let opts = crate::options::Options {
+        archive: abs_archive,
+        paths: vec![staging.path().to_path_buf()],
+        method: crate::method::Method::Deflate,
+        level: 6,
+        cpu_jobs: num_cpus::get_physical().max(1),
+        read_jobs: 2,
+        walk_jobs: 2,
+        password: None,
+        sort: false,
+        exclude: vec![],
+        quiet: true,
+        verbose: false,
+        keep_cache: false,
+        streaming: false,
+        solid: false,
+        tui: false,
+        classic_walk: false,
+        dispatch_io: false,
+        usb_info: false,
+        warn_contention: false,
+        #[cfg(any(
+            all(feature = "raw-apfs", target_os = "macos"),
+            target_os = "linux"
+        ))]
+        raw_block: false,
+        #[cfg(all(feature = "raw-apfs", any(target_os = "macos", target_os = "linux")))]
+        apfs_device: None,
+        #[cfg(all(feature = "io-uring", target_os = "linux"))]
+        io_uring: false,
+        basename_only: true,
+        user_flags: crate::options::UserSetFlags::default(),
+        update: true,
+        delete: vec![],
+        resume_upload_id: None,
+        verify_resume: false,
+        atomic: true,
+        write_md5: false,
+        write_sha256: false,
+        index_names: false,
+        index_terms: Vec::new(),
+        facet: Vec::new(),
+        write_columnar: None,
+        strict_columnar: false,
+        pdf_recompress: false,
+        pdf_metadata: false,
+        content_addressed: false,
+        pdf_fulltext: false,
+        recipients: Vec::new(),
+        pqc_recipient_overrides: std::collections::HashMap::new(),
+        rewrap: false,
+        pqc_rewrap_identities: vec![],
+    };
+
+    crate::walker::with_empty_archive_prefix(|| crate::update::run_update(opts))
+        .context("tzip embed: inject sidecar via update::run_update")?;
+
+    Ok(())
+}

@@ -122,6 +122,8 @@ fn main() -> Result<()> {
         cli::Cmd::Chunk(args) => tzip::chunk_cmd::run(args),
         #[cfg(feature = "rag")]
         cli::Cmd::Resolve(args) => tzip::resolve_cmd::run(args),
+        #[cfg(feature = "rag")]
+        cli::Cmd::Embed(args) => tzip::embed_cmd::run(args),
     }
 }
 

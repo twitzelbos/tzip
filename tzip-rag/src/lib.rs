@@ -23,6 +23,7 @@
 pub mod uri;
 pub mod chunk;
 pub mod embed;
+pub mod store;
 
 pub use uri::{ArchiveRef, TzipUri, UriError};
 pub use chunk::{
@@ -30,3 +31,4 @@ pub use chunk::{
     ChunkMeta, RawChunk,
 };
 pub use embed::{ApiEmbedder, Embedder, Embedding, MockEmbedder, EMBEDDING_DIM};
+pub use store::{write_vectors_parquet, ParquetWriteError, VectorsParquetMeta};

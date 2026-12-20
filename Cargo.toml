@@ -337,6 +337,9 @@ path = "tests/cmd/pqc/mount_write_rewrap.rs"
 name = "pqc_mount_preserve_recipients"
 path = "tests/cmd/pqc/mount_preserve_recipients.rs"
 [[test]]
+name = "pqc_rewrap_v1_to_v2"
+path = "tests/cmd/pqc/rewrap_v1_to_v2.rs"
+[[test]]
 name = "crash_matrix"
 path = "tests/zip/crash_matrix.rs"
 [[test]]

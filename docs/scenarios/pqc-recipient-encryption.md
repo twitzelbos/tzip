@@ -194,6 +194,57 @@ Without `--allow-recipient-narrowing` the mount bails at open
 time, naming the first unresolved fingerprint. This is the guard
 rail against accidental narrowing — crypto is loud by default.
 
+### Migrating v1 archives to v2
+
+Archives produced during the brief window between recipient encryption
+landing in PR [#237](https://github.com/twitzelbos/tzip/pull/237)
+and per-entry preservation landing in PR [#243](https://github.com/twitzelbos/tzip/pull/243)
+use a v1 wrap format that predates per-recipient fingerprints.
+Writable mounts on these archives bail at open with:
+
+```
+tzip mount --write --identity on archive containing v1-format PQC wraps:
+fingerprint metadata is missing on N entries ...
+```
+
+`tzip u --rewrap` migrates such archives in place. Body ciphertext is
+preserved — no decrypt / recompress / re-encrypt — so even gigabyte
+corpora rewrap in seconds:
+
+```sh
+tzip u docs.zip --rewrap \
+  --identity ./bob.priv \
+  --recipient alice.pub --recipient bob.pub --recipient carol.pub
+# tzip u --rewrap: migrated 1200 v1→v2, carried 0, dropped 3 .tzip/* sentinel(s)
+```
+
+Behaviour:
+
+- **Body ciphertext untouched.** The CEK is decapsulated from the v1
+  wrap using your `--identity`, then re-wrapped under the supplied
+  `--recipient` set with v2 framing. Same CEK + same body nonce means
+  the archive's existing AES-GCM ciphertext still decrypts.
+- **Signature is dropped.** If the archive carried a `.tzip/sig.v1`
+  sentinel, rewrap invalidates it (wrap-extra bytes change, so the
+  root hash shifts) and drops it with a stderr warning. Re-sign with
+  `tzip sign --algo mldsa-65` after rewrapping if you need a signature.
+- **`.tzip/*` sidecars drop too.** Index segments, `manifest.v2`,
+  columnar sidecars reference entries by CDR position — new v2 wraps
+  shift everything after the first rewrapped entry, so those caches go
+  stale. Re-run your `tzip create --index-terms / --facet / --write-columnar`
+  commands against the rewrapped archive if you depend on them.
+- **Atomic.** Writes to `<archive>.tzip-rewrap-<pid>` then renames
+  on success. A crash before the rename leaves the original intact.
+- **Exit 2 on no-op.** An archive with zero v1 wraps (already v2, or
+  non-PQC) exits code 2 with a specific message so scripts can treat
+  it as "nothing to do" rather than an error.
+- **Local only.** S3 / HTTP archives are refused up front — see
+  [#254](https://github.com/twitzelbos/tzip/issues/254) for the remote
+  rewrap plan. Workaround: download, rewrap locally, upload.
+
+After rewrap the archive carries v2 fingerprints and the writable
+mount flow above works without `--allow-recipient-narrowing`.
+
 ## Scale numbers
 
 | Metric | GPG-per-recipient | tzip hybrid |
@@ -226,7 +277,8 @@ for entries where no `--recipient` applies.
 - `src/mount/fuse3.rs` — mount-time fingerprint probe; bails before mount succeeds if any required pubkey is unresolved and `--allow-recipient-narrowing` is off
 - `src/mount/vfs.rs::commit_options` — per-entry `pqc_recipient_overrides` map threaded into commit
 - `src/update/local.rs::encode_items_into_writer` — override-aware encoder; falls back to `opts.recipients` for brand-new files
-- Wire format: method `65532` body, extra `0x7A69` wrap (v2 carries recipient fingerprints; v1 is read-only compat — see [#244](https://github.com/twitzelbos/tzip/issues/244))
+- `src/update/rewrap.rs` — `tzip u --rewrap` body-preserving v1 → v2 migration ([#252](https://github.com/twitzelbos/tzip/issues/252))
+- Wire format: method `65532` body, extra `0x7A69` wrap (v2 carries recipient fingerprints; v1 is read-only compat — rewrap to v2 with `tzip u --rewrap`)
 
 ## Caveats
 
@@ -238,11 +290,14 @@ for entries where no `--recipient` applies.
   mount falls back to `--recipient PUB.pem` on the CLI.
 - **v1-format archives** predate recipient fingerprints in the
   wrap extra. Writable mounts bail at open unless you pass
-  `--allow-recipient-narrowing`, which proceeds with the
-  mount-level `--recipient` set (the pre-#243 behaviour).
-- **Adding a recipient after the fact** rewraps only entries you
-  touch through the mount. Full-archive rewrap is a separate
-  `tzip u` operation — see [#244](https://github.com/twitzelbos/tzip/issues/244).
+  `--allow-recipient-narrowing`, or run `tzip u --rewrap` first to
+  migrate (see the section above).
+- **Adding a recipient to every existing entry** is exactly what
+  `tzip u --rewrap` does — rerun with the expanded `--recipient`
+  list and every v1 entry lands wrapped for the new set. For v2
+  archives the mount-based editing path narrows each entry as it's
+  touched; a full-archive add-a-recipient pass on a v2 archive is
+  a planned follow-up.
 - **Private key custody**. Treat hybrid private keys like any
   Ed25519 SSH key: `0600`, password manager, or hardware wallet
   once HSM support lands.

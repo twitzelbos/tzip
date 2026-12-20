@@ -1451,6 +1451,8 @@ impl VirtualFs {
             // empty and the pipeline produces plaintext Deflate.
             recipients: self.recipients.clone(),
             pqc_recipient_overrides,
+            rewrap: false,
+            pqc_rewrap_identities: Vec::new(),
         })
     }
 }

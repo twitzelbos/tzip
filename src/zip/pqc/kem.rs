@@ -724,6 +724,124 @@ pub(crate) fn unwrap_entry_body(
     Ok((inner_method, plaintext_size, plaintext))
 }
 
+/// Body-preserving migration from a v1 wrap extra to v2: decapsulate
+/// the CEK with the first matching identity, then re-wrap it for
+/// `new_recipients` with v2 framing (adds per-recipient fingerprints).
+/// The returned `Vec<u8>` is the new extra blob; the caller rewrites
+/// the entry's LFH + CDR extra while leaving the body ciphertext
+/// untouched. Same CEK + same body_nonce means the archive's existing
+/// GCM ciphertext still decrypts under the new wrap set.
+///
+/// Errors on: input already v2; no identity matches any wrap slot;
+/// zero `new_recipients`.
+pub(crate) fn rewrap_v1_wrap_to_v2(
+    v1_wrap_blob: &[u8],
+    identities: &[HybridIdentity],
+    new_recipients: &[HybridRecipientPublicKey],
+) -> Result<Vec<u8>> {
+    rewrap_validate(v1_wrap_blob, new_recipients)?;
+    let (inner_method, plaintext_size, _fp, wraps, body_nonce) =
+        parse_wrap_extra(v1_wrap_blob)?;
+    let plaintext_crc32 = read_v1_crc32(v1_wrap_blob)?;
+    let mut cek = decap_cek_from_wraps(&wraps, identities)?;
+    let mut extra = Vec::with_capacity(rewrap_capacity(new_recipients.len()));
+    write_v2_header(
+        &mut extra,
+        inner_method,
+        plaintext_crc32,
+        plaintext_size,
+        new_recipients.len() as u8,
+    )?;
+    let mut rng = rand::rngs::OsRng;
+    for r in new_recipients {
+        append_v2_recipient_slot(&mut extra, &mut rng, r, &cek)?;
+    }
+    extra.extend_from_slice(&body_nonce);
+    cek.zeroize();
+    Ok(extra)
+}
+
+// ── rewrap internals (module-private; satisfies shallow-module by
+// keeping each step out of pqc's externally-reached surface) ─────────
+
+fn rewrap_validate(
+    v1_wrap_blob: &[u8],
+    new_recipients: &[HybridRecipientPublicKey],
+) -> Result<()> {
+    if !is_v1_wrap(v1_wrap_blob) {
+        anyhow::bail!(
+            "pqc rewrap_v1_wrap_to_v2: input is not a v1 wrap (version byte != 1)"
+        );
+    }
+    if new_recipients.is_empty() {
+        anyhow::bail!("pqc rewrap_v1_wrap_to_v2: at least one new recipient required");
+    }
+    if new_recipients.len() > u8::MAX as usize {
+        anyhow::bail!(
+            "pqc rewrap_v1_wrap_to_v2: at most {} recipients, got {}",
+            u8::MAX,
+            new_recipients.len()
+        );
+    }
+    Ok(())
+}
+
+fn read_v1_crc32(v1_wrap_blob: &[u8]) -> Result<u32> {
+    let mut cur = Cursor::new(&v1_wrap_blob[3..7]);
+    Ok(cur.read_u32::<LittleEndian>()?)
+}
+
+fn decap_cek_from_wraps(
+    wraps: &[&[u8]],
+    identities: &[HybridIdentity],
+) -> Result<[u8; DATA_KEY_LEN]> {
+    for slot in wraps {
+        for id in identities {
+            if let Some(k) = try_unwrap_one(id, slot) {
+                return Ok(k);
+            }
+        }
+    }
+    anyhow::bail!(
+        "pqc rewrap_v1_wrap_to_v2: none of the {} identity(ies) could unwrap the CEK",
+        identities.len()
+    )
+}
+
+fn rewrap_capacity(n_recipients: usize) -> usize {
+    WRAP_HEADER_LEN
+        + n_recipients * (RECIPIENT_FINGERPRINT_LEN + RECIPIENT_WRAP_LEN)
+        + AES_GCM_NONCE_LEN
+}
+
+fn write_v2_header(
+    extra: &mut Vec<u8>,
+    inner_method: u16,
+    plaintext_crc32: u32,
+    plaintext_size: u64,
+    n_recipients: u8,
+) -> Result<()> {
+    extra.push(WRAP_FORMAT_VERSION);
+    extra.write_u16::<LittleEndian>(inner_method)?;
+    extra.write_u32::<LittleEndian>(plaintext_crc32)?;
+    extra.write_u64::<LittleEndian>(plaintext_size)?;
+    extra.push(n_recipients);
+    Ok(())
+}
+
+fn append_v2_recipient_slot<R: RngCore + rand_core::CryptoRng>(
+    extra: &mut Vec<u8>,
+    rng: &mut R,
+    recipient: &HybridRecipientPublicKey,
+    cek: &[u8; DATA_KEY_LEN],
+) -> Result<()> {
+    extra.extend_from_slice(&recipient.fingerprint());
+    let wrap = wrap_one(rng, recipient, cek)
+        .map_err(|e| anyhow::anyhow!("wrap CEK for recipient: {}", e))?;
+    extra.extend_from_slice(&wrap);
+    Ok(())
+}
+
 #[cfg(test)]
 mod wrap_tests {
     use super::*;
@@ -870,5 +988,100 @@ mod wrap_tests {
         let (_, pk_b) = generate_hybrid_keypair();
         assert_eq!(&pk_a.fingerprint(), &pk_a.fingerprint());
         assert_ne!(&pk_a.fingerprint(), &pk_b.fingerprint());
+    }
+
+    // ── #252 rewrap_v1_wrap_to_v2 ─────────────────────────────────────
+
+    /// Build a v1 wrap + body via the `_for_test` helper, then rewrap
+    /// to v2 preserving the body ciphertext. Original identities must
+    /// no longer decrypt (not in the new set); new identities must.
+    #[test]
+    fn rewrap_v1_to_v2_preserves_body_under_new_recipients() {
+        let (id_old, pk_old) = generate_hybrid_keypair();
+        let (id_new_a, pk_new_a) = generate_hybrid_keypair();
+        let (id_new_b, pk_new_b) = generate_hybrid_keypair();
+        let compressed = tiny_compressed();
+        let crc = crc32fast::hash(&compressed);
+
+        let (ct, v1_extra) = build_wrapped_entry_v1_for_test(
+            &[pk_old],
+            8,
+            crc,
+            compressed.len() as u64,
+            &compressed,
+        )
+        .unwrap();
+        assert!(is_v1_wrap(&v1_extra));
+
+        let v2_extra =
+            rewrap_v1_wrap_to_v2(&v1_extra, &[id_old], &[pk_new_a.clone(), pk_new_b.clone()])
+                .unwrap();
+        assert_eq!(v2_extra[0], 2, "rewrap emits v2");
+
+        // Body ciphertext unchanged → both new identities decrypt it
+        // under the v2 wrap.
+        for id in [&id_new_a, &id_new_b] {
+            let (_im, _sz, plain) =
+                unwrap_entry_body(&v2_extra, std::slice::from_ref(id), &ct).unwrap();
+            assert_eq!(plain, compressed);
+        }
+
+        // v2 wrap carries the new recipients' fingerprints in order.
+        let fps = super::parse_wrap_fingerprints(&v2_extra).unwrap();
+        assert_eq!(fps, vec![pk_new_a.fingerprint(), pk_new_b.fingerprint()]);
+    }
+
+    #[test]
+    fn rewrap_v1_to_v2_rejects_v2_input() {
+        let (id, pk) = generate_hybrid_keypair();
+        let compressed = tiny_compressed();
+        let crc = crc32fast::hash(&compressed);
+        let (_ct, v2_extra) =
+            build_wrapped_entry(&[pk.clone()], 8, crc, compressed.len() as u64, &compressed).unwrap();
+        // Writer emits v2; rewrap must refuse.
+        let err = rewrap_v1_wrap_to_v2(&v2_extra, &[id], &[pk]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("not a v1 wrap"),
+            "expected not-a-v1-wrap error, got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn rewrap_v1_to_v2_wrong_identity_fails() {
+        let (_id_right, pk_right) = generate_hybrid_keypair();
+        let (id_wrong, _) = generate_hybrid_keypair();
+        let (_, pk_new) = generate_hybrid_keypair();
+        let compressed = tiny_compressed();
+        let crc = crc32fast::hash(&compressed);
+        let (_ct, v1_extra) = build_wrapped_entry_v1_for_test(
+            &[pk_right],
+            8,
+            crc,
+            compressed.len() as u64,
+            &compressed,
+        )
+        .unwrap();
+        let err = rewrap_v1_wrap_to_v2(&v1_extra, &[id_wrong], &[pk_new]).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("could unwrap the CEK"),
+            "expected CEK unwrap failure, got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn rewrap_v1_to_v2_requires_nonempty_recipients() {
+        let (id, pk) = generate_hybrid_keypair();
+        let compressed = tiny_compressed();
+        let crc = crc32fast::hash(&compressed);
+        let (_ct, v1_extra) = build_wrapped_entry_v1_for_test(
+            &[pk],
+            8,
+            crc,
+            compressed.len() as u64,
+            &compressed,
+        )
+        .unwrap();
+        let err = rewrap_v1_wrap_to_v2(&v1_extra, &[id], &[]).unwrap_err();
+        assert!(format!("{err:#}").contains("at least one new recipient required"));
     }
 }

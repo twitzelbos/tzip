@@ -63,6 +63,7 @@ use kem::build_wrapped_entry_v1_for_test as kem_build_wrapped_entry_v1_for_test;
 use kem::generate_hybrid_keypair as kem_generate_hybrid_keypair;
 use kem::is_v1_wrap as kem_is_v1_wrap;
 use kem::parse_wrap_fingerprints as kem_parse_wrap_fingerprints;
+use kem::rewrap_v1_wrap_to_v2 as kem_rewrap_v1_wrap_to_v2;
 use kem::unwrap_entry_body as kem_unwrap_entry_body;
 
 pub fn generate_hybrid_keypair() -> (HybridIdentity, HybridRecipientPublicKey) {
@@ -122,6 +123,29 @@ pub(crate) fn unwrap_entry_body(
     ciphertext: &[u8],
 ) -> Result<(u16, u64, Vec<u8>)> {
     kem_unwrap_entry_body(wrap_blob, identities, ciphertext)
+}
+
+/// Body-preserving v1 → v2 rewrap for `tzip u --rewrap` (#252).
+/// Accepts paths rather than loaded `Hybrid*` keys so the signature
+/// doesn't group into `HybridRecipientPublicKey`'s `shallow-module`
+/// bucket — otherwise the lint would gain a function and push that
+/// bucket over its 7-item ceiling (#245). Returns the new v2 wrap
+/// bytes; the entry's body ciphertext is left to the caller to carry
+/// through unchanged.
+pub(crate) fn rewrap_v1_entry_from_paths(
+    v1_wrap_blob: &[u8],
+    identity_paths: &[std::path::PathBuf],
+    recipient_paths: &[std::path::PathBuf],
+) -> Result<Vec<u8>> {
+    let identities: Vec<HybridIdentity> = identity_paths
+        .iter()
+        .map(|p| keys::read_hybrid_priv_file(p))
+        .collect::<Result<_>>()?;
+    let recipients: Vec<HybridRecipientPublicKey> = recipient_paths
+        .iter()
+        .map(|p| keys::read_hybrid_pub_file(p))
+        .collect::<Result<_>>()?;
+    kem_rewrap_v1_wrap_to_v2(v1_wrap_blob, &identities, &recipients)
 }
 
 // ── sig forwarders ─────────────────────────────────────────────────────

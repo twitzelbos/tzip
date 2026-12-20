@@ -10,11 +10,7 @@ pub use crate::options::{resolve_password, Options, UserSetFlags};
 pub use crate::keygen::{KeygenArgs, KeyringArgs};
 pub use crate::sign::{SignArgs, SignOptions};
 #[cfg(feature = "rag")]
-pub use crate::{
-    chunk_cmd::{ChunkArgs, ChunkFormatArg},
-    embed_cmd::{EmbedArgs, EmbedderKindArg},
-    resolve_cmd::ResolveArgs,
-};
+pub use crate::{chunk_cmd::{ChunkArgs, ChunkFormatArg}, embed_cmd::{EmbedArgs, EmbedderKindArg}, resolve_cmd::ResolveArgs};
 
 impl UserSetFlags {
     /// Call with the matches of the `create` or `u` subcommand.
@@ -136,16 +132,10 @@ pub enum Cmd {
     /// #242: hybrid recipient public keys in the system keyring (macOS Keychain / Linux Secret Service / Windows Cred. Mgr.); backs writable PQC mount recipient resolution.
     Keyring(KeyringArgs),
 
-    /// Emit chunking JSONL (text/PDF/code) with tzip:// URIs. #256.
-    #[cfg(feature = "rag")]
-    Chunk(ChunkArgs),
-    /// Resolve a tzip:// URI back to its exact decompressed bytes. #256.
-    #[cfg(feature = "rag")]
-    Resolve(ResolveArgs),
-    /// Embed an archive's chunks; write .tzip/vectors.v1.parquet.
-    /// Increment 2 of the RAG roadmap.
-    #[cfg(feature = "rag")]
-    Embed(EmbedArgs),
+    /// RAG — chunk JSONL (#256), resolve URI → bytes (#256), embed to .tzip/vectors.v1.parquet.
+    #[cfg(feature = "rag")] Chunk(ChunkArgs),
+    #[cfg(feature = "rag")] Resolve(ResolveArgs),
+    #[cfg(feature = "rag")] Embed(EmbedArgs),
 }
 
 // ── Create ─────────────────────────────────────────────────────────────────

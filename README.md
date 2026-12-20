@@ -1623,9 +1623,9 @@ Called out so operators know what the follow-up PRs will bring:
 
 ---
 
-## RAG foundation (`tzip chunk`, `tzip resolve`)
+## RAG foundation (`tzip chunk`, `tzip resolve`, `tzip embed`)
 
-**Increment 1** (#256) of a 5-step ladder toward using a tzip archive
+**Increments 1-2** of a 5-step ladder toward using a tzip archive
 as the authoritative, byte-addressable source of truth for
 RAG / knowledge-graph pipelines:
 
@@ -1644,20 +1644,33 @@ RAG / knowledge-graph pipelines:
   against the URI's `ca:` form and verifies `.tzip/sig.v1` root-hash
   integrity + optional `--signer` fingerprint, all skippable under
   `--no-verify`.
+- **`tzip embed`** (increment 2) — walks an archive's chunks, produces
+  384-dim vectors via a `MockEmbedder` (BLAKE3-seeded, deterministic,
+  default) or an OpenAI-compatible API endpoint (any of OpenAI, Together,
+  DeepInfra, LM Studio, vLLM, Ollama's `/v1/embeddings` compat path),
+  writes a canonical `.tzip/vectors.v1.parquet` sidecar with per-row
+  `tzip://` citations. `--with-manifest` injects the parquet into the
+  archive; `-o PATH` writes it externally. Opt-in sub-features
+  `rag-local-embed` (candle + BGE-small-en-v1.5) and `rag-lancedb`
+  (external ANN) are carved out behind feature flags for later.
 
-End-to-end walkthrough:
-[docs/scenarios/rag-foundation.md](docs/scenarios/rag-foundation.md).
+End-to-end walkthroughs:
+[rag-foundation.md](docs/scenarios/rag-foundation.md) (chunk/resolve),
+[rag-embeddings.md](docs/scenarios/rag-embeddings.md) (embed).
 
 ```bash
 tzip chunk archive.zip --with-manifest
+tzip embed archive.zip --with-manifest       # mock backend, no network
+tzip embed archive.zip -o vectors.parquet \
+    --embedder api --api-url https://api.openai.com/v1/embeddings \
+    --api-model text-embedding-3-small --api-key-env OPENAI_API_KEY
 tzip resolve 'tzip://ca:<sha>#entry=doc.txt&bytes=120-240' --archive archive.zip
 ```
 
-Both subcommands live behind the default-on `rag` feature; the
+All three subcommands live behind the default-on `rag` feature; the
 pure-algorithms crate is `tzip-rag/` (workspace member, no tzip-core
-dependency). Increments 2–5 (vector sidecar, graph sidecar, hybrid
-query, incremental re-index) live downstream of this foundation and
-are tracked in the
+dependency). Increments 3–5 (graph sidecar, hybrid query, incremental
+re-index) live downstream and are tracked in the
 [design doc](docs/design/tzip-rag-foundation.md).
 
 ---

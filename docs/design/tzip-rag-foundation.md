@@ -1,11 +1,18 @@
 # Design: tzip-rag foundation — URI scheme + `tzip chunk`
 
-> **Status (2026-12-20):** Increment 1 **shipped** as a workspace split
-> (`tzip-core` + `tzip-rag`) plus `tzip chunk` and `tzip resolve`
-> subcommands (both behind the default-on `rag` feature). See the
-> end-to-end walkthrough in
-> [docs/scenarios/rag-foundation.md](../scenarios/rag-foundation.md).
-> Open questions in §8 are tracked as follow-ups; the shipped behavior
+> **Status (2026-12-20):** Increments 1 and 2 **shipped**.
+>
+> - Increment 1: workspace split (`tzip-core` + `tzip-rag`) + `tzip chunk` +
+>   `tzip resolve` subcommands. See
+>   [docs/scenarios/rag-foundation.md](../scenarios/rag-foundation.md).
+> - Increment 2: `tzip embed` with mock + OpenAI-compatible API backends,
+>   canonical `.tzip/vectors.v1.parquet` sidecar with per-row `tzip://`
+>   citations, `--with-manifest` to inject the sidecar into the archive.
+>   Opt-in sub-features `rag-local-embed` (candle + BGE-small-en-v1.5) and
+>   `rag-lancedb` (external ANN store) carved out in Cargo.toml for later
+>   slices. See [docs/scenarios/rag-embeddings.md](../scenarios/rag-embeddings.md).
+>
+> Open questions in §8 remain tracked as follow-ups; the shipped behaviour
 > matches the decisions recorded in §3 and §4.
 
 ## Goal

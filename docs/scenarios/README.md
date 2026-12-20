@@ -29,6 +29,7 @@ today — and in published cloud pricing / disk-level numbers.
 - [HTTP suffix-range probe for tiny reads](http-suffix-range-tiny-reads.md) — one GET collapses the cold-open sequence (#206)
 - [Post-quantum release signing](pqc-release-signing.md) — ML-DSA-65 multi-signer `.tzip/sig.v1` sentinel (#234, #235)
 - [RAG foundation: chunk a corpus, resolve citations](rag-foundation.md) — `tzip chunk` + `tzip resolve` + `tzip://` URI (#256, increment 1)
+- [RAG embeddings: parquet vector sidecar with provenance](rag-embeddings.md) — `tzip embed` (mock / OpenAI-compatible), `.tzip/vectors.v1.parquet` sidecar (increment 2)
 - [Post-quantum recipient encryption](pqc-recipient-encryption.md) — hybrid-KEM wrap + writable mount with per-entry preservation + system keyring (#238, #242, #240, #243)
 
 Each story covers:

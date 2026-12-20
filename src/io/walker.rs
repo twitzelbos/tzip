@@ -38,7 +38,7 @@ pub struct WorkItem {
     /// the archive's per-entry access-control contract survives
     /// an edit. `None` = fall back to `opts.recipients` (the create
     /// / mount-replacement path from #240).
-    pub pqc_recipient_override: Option<Arc<Vec<crate::pqc::kem::HybridRecipientPublicKey>>>,
+    pub pqc_recipient_override: Option<Arc<Vec<crate::pqc::HybridRecipientPublicKey>>>,
 }
 
 impl std::fmt::Debug for WorkItem {

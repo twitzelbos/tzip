@@ -56,7 +56,7 @@ pub(crate) fn encode_item(
     method: Method,
     level: u32,
     password: Option<&str>,
-    recipients: Option<&[crate::pqc::kem::HybridRecipientPublicKey]>,
+    recipients: Option<&[crate::pqc::HybridRecipientPublicKey]>,
     scratch: &mut Scratch,
     single_file_parallel: bool,
     want_md5: bool,
@@ -716,14 +716,14 @@ pub fn run(opts: Options) -> Result<()> {
     // #234 phase 2: load recipient PEMs once per `tzip create` run.
     // Shared across workers via `Arc`; empty when no `--recipient`
     // was passed, so the encode path falls through to password / plain.
-    let recipients: Option<std::sync::Arc<Vec<crate::pqc::kem::HybridRecipientPublicKey>>> =
+    let recipients: Option<std::sync::Arc<Vec<crate::pqc::HybridRecipientPublicKey>>> =
         if opts.recipients.is_empty() {
             None
         } else {
             let keys: Result<Vec<_>> = opts
                 .recipients
                 .iter()
-                .map(|p| crate::pqc::keys::read_hybrid_pub_file(p))
+                .map(|p| crate::pqc::read_hybrid_pub_file(p))
                 .collect();
             Some(std::sync::Arc::new(keys?))
         };
@@ -1450,7 +1450,7 @@ fn encode_one(
     method: Method,
     level: u32,
     password: Option<&str>,
-    recipients: Option<&[crate::pqc::kem::HybridRecipientPublicKey]>,
+    recipients: Option<&[crate::pqc::HybridRecipientPublicKey]>,
     scratch: &mut Scratch,
     single_file_parallel: bool,
     want_md5: bool,
@@ -1619,7 +1619,7 @@ fn encode_one(
     // `opts.recipients`. Writable PQC mounts populate this so each
     // dirty entry re-wraps for the SAME recipient set its original
     // carried, preserving per-entry access control.
-    let effective_recipients: Option<&[crate::pqc::kem::HybridRecipientPublicKey]> =
+    let effective_recipients: Option<&[crate::pqc::HybridRecipientPublicKey]> =
         item.pqc_recipient_override
             .as_deref()
             .map(|v| v.as_slice())
@@ -1629,7 +1629,7 @@ fn encode_one(
         // wrapped once per recipient via the hybrid KEM. Replaces the
         // AE-2 password path for this entry; the extra_blob lands on
         // both LFH and CDR via `EncodedEntry.pq_wrap`.
-        let (ciphertext, extra_blob) = crate::pqc::kem::build_wrapped_entry(
+        let (ciphertext, extra_blob) = crate::pqc::build_wrapped_entry(
             recips,
             inner_method,
             crc32,

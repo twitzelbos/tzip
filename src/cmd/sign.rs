@@ -34,8 +34,8 @@ use std::io::{Seek, SeekFrom};
 use std::path::PathBuf;
 
 use crate::options::resolve_password;
-use crate::pqc::keys::read_mldsa_priv_file;
-use crate::pqc::sig::{
+use crate::pqc::read_mldsa_priv_file;
+use crate::pqc::{
     compute_root_hash, sign_root_hash, verifier_fingerprint, ArchiveVerifyingKey, EntryDigestInput,
     SigningIdentity,
 };

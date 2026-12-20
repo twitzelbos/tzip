@@ -7,9 +7,9 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, ValueEnum};
 use std::path::PathBuf;
 
-use crate::pqc::keys::{
-    encode_hybrid_priv, encode_hybrid_pub, encode_mldsa_priv, encode_mldsa_pub,
-    read_hybrid_pub_file, write_private_key_file, write_public_key_file,
+use crate::pqc::{
+    read_hybrid_pub_file, write_hybrid_priv_file, write_hybrid_pub_file,
+    write_mldsa_priv_file, write_mldsa_pub_file,
 };
 
 /// Which kind of keypair to generate. Exactly one of `--pq-hybrid`
@@ -46,9 +46,9 @@ pub struct KeygenArgs {
 
 pub fn run(args: KeygenArgs) -> Result<()> {
     if args.pq_hybrid {
-        let (id, pk) = crate::pqc::kem::generate_hybrid_keypair();
-        write_public_key_file(&args.public_key_path, &encode_hybrid_pub(&pk))?;
-        write_private_key_file(&args.private_key_path, &encode_hybrid_priv(&id))?;
+        let (id, pk) = crate::pqc::generate_hybrid_keypair();
+        write_hybrid_pub_file(&args.public_key_path, &pk)?;
+        write_hybrid_priv_file(&args.private_key_path, &id)?;
         if !args.quiet {
             eprintln!(
                 "tzip keygen: hybrid (ML-KEM-768 + X25519)\n\
@@ -62,9 +62,9 @@ pub fn run(args: KeygenArgs) -> Result<()> {
     } else if let Some(algo) = args.sign {
         match algo {
             SignAlgo::MlDsa => {
-                let (id, vk) = crate::pqc::sig::generate_signing_keypair();
-                write_public_key_file(&args.public_key_path, &encode_mldsa_pub(&vk))?;
-                write_private_key_file(&args.private_key_path, &encode_mldsa_priv(&id))?;
+                let (id, vk) = crate::pqc::generate_signing_keypair();
+                write_mldsa_pub_file(&args.public_key_path, &vk)?;
+                write_mldsa_priv_file(&args.private_key_path, &id)?;
                 if !args.quiet {
                     eprintln!(
                         "tzip keygen: ML-DSA-65\n\

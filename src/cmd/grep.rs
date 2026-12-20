@@ -40,10 +40,10 @@ pub fn run(opts: GrepOptions) -> Result<()> {
     // #234 phase 2: resolve PQC identity files once up-front; share
     // via an Arc. Reading each private key is O(ms) and we don't want
     // to repeat it per archive / per entry.
-    let identities: Vec<crate::pqc::kem::HybridIdentity> = opts
+    let identities: Vec<crate::pqc::HybridIdentity> = opts
         .identities
         .iter()
-        .map(|p| crate::pqc::keys::read_hybrid_priv_file(p))
+        .map(|p| crate::pqc::read_hybrid_priv_file(p))
         .collect::<Result<_>>()?;
     let identities = Arc::new(identities);
 
@@ -131,7 +131,7 @@ fn process_archive(
     out: Arc<Mutex<Box<dyn Write + Send>>>,
     cache: Option<Arc<crate::indexcache::IndexCache>>,
     report: crate::report::RunReport,
-    identities: Arc<Vec<crate::pqc::kem::HybridIdentity>>,
+    identities: Arc<Vec<crate::pqc::HybridIdentity>>,
 ) -> Result<()> {
     // Phase 1: parse CDR, filter entries, populate lfh_total_size.
     let mut driver = open_archive_with_cache(url, cache)
@@ -433,7 +433,7 @@ fn scan_entry(
     pdf_page_candidates: Option<
         &std::collections::HashMap<u32, std::collections::HashSet<u32>>,
     >,
-    identities: &[crate::pqc::kem::HybridIdentity],
+    identities: &[crate::pqc::HybridIdentity],
 ) -> Result<()> {
     // #182 phase 2 follow-up: PDF-aware branch. When the archive has
     // a `.tzip/pdf-pages.v1` sidecar AND this entry is a `.pdf` AND
@@ -808,7 +808,7 @@ fn scan_pdf_entry(
     opts: &GrepOptions,
     out: &Arc<Mutex<Box<dyn Write + Send>>>,
     pages_filter: Option<&std::collections::HashSet<u32>>,
-    identities: &[crate::pqc::kem::HybridIdentity],
+    identities: &[crate::pqc::HybridIdentity],
 ) -> Result<u64> {
     let mut body: Vec<u8> = Vec::new();
     let ids_opt = if identities.is_empty() { None } else { Some(identities) };

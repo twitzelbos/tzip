@@ -171,6 +171,6 @@ impl ReadEntry {
     pub fn pqc_recipient_fingerprints(&self) -> Option<anyhow::Result<Vec<[u8; 16]>>> {
         self.pq_wrap
             .as_ref()
-            .map(|w| crate::pqc::kem::parse_wrap_fingerprints(w))
+            .map(|w| crate::pqc::parse_wrap_fingerprints(w))
     }
 }

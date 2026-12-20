@@ -53,11 +53,11 @@ pub fn emit<W: Write + Seek>(
         let recips: Result<Vec<_>> = opts
             .recipients
             .iter()
-            .map(|p| crate::pqc::keys::read_hybrid_pub_file(p))
+            .map(|p| crate::pqc::read_hybrid_pub_file(p))
             .collect();
         let recips = recips?;
         let (ciphertext, extra_blob) =
-            crate::pqc::kem::build_wrapped_entry(&recips, 0, crc, body_len, &body)?;
+            crate::pqc::build_wrapped_entry(&recips, 0, crc, body_len, &body)?;
         (
             ciphertext,
             true,

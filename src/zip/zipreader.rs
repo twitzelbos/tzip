@@ -989,7 +989,7 @@ impl Archive {
         &mut self,
         idx: usize,
         password: Option<&str>,
-        identities: Option<&[crate::pqc::kem::HybridIdentity]>,
+        identities: Option<&[crate::pqc::HybridIdentity]>,
         dst: &mut W,
     ) -> Result<u64> {
         self.lfh_total_size_of(idx)?;
@@ -1135,7 +1135,7 @@ pub(crate) fn stream_entry_source_to_with_identities<W: std::io::Write>(
     source: &mut dyn ReadSeek,
     re: &ReadEntry,
     password: Option<&str>,
-    identities: Option<&[crate::pqc::kem::HybridIdentity]>,
+    identities: Option<&[crate::pqc::HybridIdentity]>,
     dst: &mut W,
 ) -> Result<u64> {
     let body_offset = re.lfh_offset + re.lfh_total_size as u64;
@@ -1180,7 +1180,7 @@ pub(crate) fn stream_entry_source_to_with_identities<W: std::io::Write>(
             .read_to_end(&mut ciphertext)
             .with_context(|| format!("read pqc body of {}", re.name))?;
         let (inner_id, plaintext_size, compressed) =
-            crate::pqc::kem::unwrap_entry_body(wrap_blob, identities, &ciphertext)
+            crate::pqc::unwrap_entry_body(wrap_blob, identities, &ciphertext)
                 .with_context(|| format!("decrypt pqc body of {}", re.name))?;
         let inner_method = method_from_id(inner_id, re.gp_flags).ok_or_else(|| {
             anyhow!(

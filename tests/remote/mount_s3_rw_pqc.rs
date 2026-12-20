@@ -27,8 +27,8 @@ use std::fs;
 
 use mock::*;
 use tzip::mount::vfs::VirtualFs;
-use tzip::pqc::kem::{generate_hybrid_keypair, HybridIdentity};
-use tzip::pqc::keys::encode_hybrid_pub;
+use tzip::pqc::{generate_hybrid_keypair, HybridIdentity};
+use tzip::pqc::encode_hybrid_pub;
 use tzip::reader;
 use tzip::zipformat::METHOD_TZIP_PQC_AES_GCM;
 

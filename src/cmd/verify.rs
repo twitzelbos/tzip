@@ -272,8 +272,8 @@ pub fn run(opts: VerifyOptions) -> Result<i32> {
 /// success, 1 if no signature in the archive verified under any of
 /// the supplied signers.
 fn verify_signatures(spec: &str, opts: &VerifyOptions) -> Result<i32> {
-    use crate::pqc::keys::read_mldsa_pub_file;
-    use crate::pqc::sig::{
+    use crate::pqc::read_mldsa_pub_file;
+    use crate::pqc::{
         compute_root_hash, verifier_fingerprint, verify_root_hash, EntryDigestInput,
     };
     use crate::sign::{SigSentinel, SIG_SENTINEL_NAME};
@@ -340,7 +340,7 @@ fn verify_signatures(spec: &str, opts: &VerifyOptions) -> Result<i32> {
     // Load each --signer file and build a (fingerprint, verifier)
     // table so each sentinel signature only has to look up its
     // matching verifier by fingerprint — avoids N·M verifies.
-    let mut want: std::collections::HashMap<String, crate::pqc::sig::ArchiveVerifyingKey> =
+    let mut want: std::collections::HashMap<String, crate::pqc::ArchiveVerifyingKey> =
         std::collections::HashMap::new();
     for p in &opts.signers {
         let vk = read_mldsa_pub_file(p)

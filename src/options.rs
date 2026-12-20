@@ -177,6 +177,6 @@ pub struct Options {
     /// recipient access. Empty for everything but mount commit.
     pub pqc_recipient_overrides: std::collections::HashMap<
         String,
-        std::sync::Arc<Vec<crate::pqc::kem::HybridRecipientPublicKey>>,
+        std::sync::Arc<Vec<crate::pqc::HybridRecipientPublicKey>>,
     >,
 }

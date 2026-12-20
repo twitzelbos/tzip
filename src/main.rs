@@ -6,7 +6,7 @@
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches};
 
-use tzip::{aggregate, bench, cli, daemon, diff, find, grep, hash, ingest, jq, keygen, mount, pipeline, query, reader, serve, sign, tail, update, update_http, update_s3, verify};
+use tzip::{aggregate, bench, cli, daemon, diff, find, grep, hash, ingest, jq, keygen, mount, pipeline, query, reader, serve, sign, tail, update, update_http, update_rewrap, update_s3, verify};
 #[cfg(feature = "pdf-metadata")]
 use tzip::pdf_search;
 
@@ -43,12 +43,29 @@ fn main() -> Result<()> {
             // at argv-parse time keeps `pipeline` from depending
             // on `update`, breaking a long-standing module cycle.
             //
+            // `--rewrap` (#252) is a body-preserving v1→v2 PQC
+            // migration. Runs before the other update branches so it
+            // claims every PQC-wrapped archive before the normal
+            // update pipeline touches it. `NothingToRewrap` surfaces
+            // as exit code 2 (not an error — no v1 wraps to migrate).
+            //
             // `s3://` archives route to `update_s3::run_update_s3`
             // (issue #68) — append via S3 multipart upload with
             // server-side part copy. The live object never enters
             // a half-written state: `CompleteMultipartUpload` is
             // the atomic swap, `If-Match` provides the CAS.
-            if update_s3::is_s3_archive(&opts.archive) {
+            if opts.rewrap {
+                match update_rewrap::run_update_rewrap(opts) {
+                    Ok(()) => Ok(()),
+                    Err(e) => {
+                        if e.downcast_ref::<update_rewrap::NothingToRewrap>().is_some() {
+                            eprintln!("{}", e);
+                            std::process::exit(update_rewrap::REWRAP_NO_V1_EXIT);
+                        }
+                        Err(e)
+                    }
+                }
+            } else if update_s3::is_s3_archive(&opts.archive) {
                 update_s3::run_update_s3(opts)
             } else if update_http::is_http_archive(&opts.archive) {
                 update_http::run_update_http_serve(opts)

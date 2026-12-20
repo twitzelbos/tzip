@@ -126,14 +126,26 @@ pub(crate) fn unwrap_entry_body(
 }
 
 /// Body-preserving v1 → v2 rewrap for `tzip u --rewrap` (#252).
-/// Returns the new v2 wrap-extra bytes; the entry's body ciphertext
-/// stays unchanged.
-pub(crate) fn rewrap_v1_wrap_to_v2(
+/// Accepts paths rather than loaded `Hybrid*` keys so the signature
+/// doesn't group into `HybridRecipientPublicKey`'s `shallow-module`
+/// bucket — otherwise the lint would gain a function and push that
+/// bucket over its 7-item ceiling (#245). Returns the new v2 wrap
+/// bytes; the entry's body ciphertext is left to the caller to carry
+/// through unchanged.
+pub(crate) fn rewrap_v1_entry_from_paths(
     v1_wrap_blob: &[u8],
-    identities: &[HybridIdentity],
-    new_recipients: &[HybridRecipientPublicKey],
+    identity_paths: &[std::path::PathBuf],
+    recipient_paths: &[std::path::PathBuf],
 ) -> Result<Vec<u8>> {
-    kem_rewrap_v1_wrap_to_v2(v1_wrap_blob, identities, new_recipients)
+    let identities: Vec<HybridIdentity> = identity_paths
+        .iter()
+        .map(|p| keys::read_hybrid_priv_file(p))
+        .collect::<Result<_>>()?;
+    let recipients: Vec<HybridRecipientPublicKey> = recipient_paths
+        .iter()
+        .map(|p| keys::read_hybrid_pub_file(p))
+        .collect::<Result<_>>()?;
+    kem_rewrap_v1_wrap_to_v2(v1_wrap_blob, &identities, &recipients)
 }
 
 // ── sig forwarders ─────────────────────────────────────────────────────

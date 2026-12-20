@@ -430,6 +430,22 @@ pub struct UpdateArgs {
     #[arg(long = "recipient", value_name = "PK.pem",
           conflicts_with_all = ["password", "password_file"])]
     pub recipient: Vec<PathBuf>,
+
+    /// Convert a PQC-encrypted archive from legacy v1 wrap format to
+    /// current v2 (adds per-recipient fingerprints for per-entry
+    /// preservation on writable mounts). Requires --identity and at
+    /// least one --recipient. Drops any existing archive signature
+    /// and .tzip/* sidecars. See #252.
+    #[arg(long, conflicts_with_all = [
+        "delete", "atomic", "sort", "index_names", "index_terms",
+        "facet", "write_columnar", "pdf_recompress", "pdf_metadata",
+        "content_addressed", "pdf_fulltext",
+    ])]
+    pub rewrap: bool,
+    /// Hybrid PQC identity private key(s) for `--rewrap`. Required
+    /// when --rewrap is set; ignored otherwise.
+    #[arg(long = "identity", value_name = "SK.pem", requires = "rewrap")]
+    pub identity: Vec<PathBuf>,
 }
 
 // ── Reader (ls / cat / x) ──────────────────────────────────────────────────
@@ -1156,6 +1172,7 @@ impl CreateArgs {
             pdf_metadata: self.pdf_metadata, content_addressed: self.content_addressed,
             pdf_fulltext: self.pdf_fulltext, recipients: self.recipient,
             pqc_recipient_overrides: std::collections::HashMap::new(),
+            rewrap: false, pqc_rewrap_identities: Vec::new(),
         })
     }
 }
@@ -1171,7 +1188,20 @@ impl UpdateArgs {
             bail!(".7z archives do not support `u` — rebuild the .7z from source");
         }
         let password = resolve_password(self.password.as_deref(), self.password_file.as_deref())?;
-        if self.paths.is_empty() && self.delete.is_empty() {
+        // #252: --rewrap is body-preserving v1→v2 PQC migration; clap
+        // already rejects --delete / --atomic / --sort / etc., so we
+        // just confirm identity + recipient + no positional paths.
+        if self.rewrap {
+            if self.identity.is_empty() {
+                bail!("`tzip u --rewrap` requires at least one --identity SK.pem");
+            }
+            if self.recipient.is_empty() {
+                bail!("`tzip u --rewrap` requires at least one --recipient PK.pem");
+            }
+            if !self.paths.is_empty() {
+                bail!("`tzip u --rewrap` does not accept positional paths");
+            }
+        } else if self.paths.is_empty() && self.delete.is_empty() {
             bail!("`tzip u` needs at least one input path or --delete GLOB");
         }
         Ok(Options {
@@ -1197,6 +1227,7 @@ impl UpdateArgs {
             pdf_metadata: self.pdf_metadata, content_addressed: self.content_addressed,
             pdf_fulltext: self.pdf_fulltext, recipients: self.recipient,
             pqc_recipient_overrides: std::collections::HashMap::new(),
+            rewrap: self.rewrap, pqc_rewrap_identities: self.identity,
         })
     }
 }

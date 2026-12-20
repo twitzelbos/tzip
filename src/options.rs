@@ -179,4 +179,15 @@ pub struct Options {
         String,
         std::sync::Arc<Vec<crate::pqc::HybridRecipientPublicKey>>,
     >,
+    /// #252 `tzip u --rewrap` body-preserving v1→v2 migration mode.
+    /// When true, the normal update dispatcher routes to
+    /// `update_rewrap::run_update_rewrap`; new paths / --delete are
+    /// forbidden, and `pqc_rewrap_identities` + `recipients` MUST be
+    /// non-empty.
+    pub rewrap: bool,
+    /// #252 identity key paths used by `--rewrap` to decapsulate the
+    /// original (v1-wrapped) CEK. Distinct from mount `--identity`:
+    /// never flows through pipeline/mount paths. Empty unless
+    /// `rewrap` is true.
+    pub pqc_rewrap_identities: Vec<PathBuf>,
 }

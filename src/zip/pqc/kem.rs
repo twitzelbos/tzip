@@ -732,14 +732,42 @@ pub(crate) fn unwrap_entry_body(
 /// untouched. Same CEK + same body_nonce means the archive's existing
 /// GCM ciphertext still decrypts under the new wrap set.
 ///
-/// Errors on: input already v2 (nothing to do; the `Err` is specific
-/// so the caller can surface a clear "already v2" message); no
-/// identity matches any wrap slot; zero `new_recipients`.
+/// Errors on: input already v2; no identity matches any wrap slot;
+/// zero `new_recipients`.
 pub(crate) fn rewrap_v1_wrap_to_v2(
     v1_wrap_blob: &[u8],
     identities: &[HybridIdentity],
     new_recipients: &[HybridRecipientPublicKey],
 ) -> Result<Vec<u8>> {
+    rewrap_validate(v1_wrap_blob, new_recipients)?;
+    let (inner_method, plaintext_size, _fp, wraps, body_nonce) =
+        parse_wrap_extra(v1_wrap_blob)?;
+    let plaintext_crc32 = read_v1_crc32(v1_wrap_blob)?;
+    let mut cek = decap_cek_from_wraps(&wraps, identities)?;
+    let mut extra = Vec::with_capacity(rewrap_capacity(new_recipients.len()));
+    write_v2_header(
+        &mut extra,
+        inner_method,
+        plaintext_crc32,
+        plaintext_size,
+        new_recipients.len() as u8,
+    )?;
+    let mut rng = rand::rngs::OsRng;
+    for r in new_recipients {
+        append_v2_recipient_slot(&mut extra, &mut rng, r, &cek)?;
+    }
+    extra.extend_from_slice(&body_nonce);
+    cek.zeroize();
+    Ok(extra)
+}
+
+// ── rewrap internals (module-private; satisfies shallow-module by
+// keeping each step out of pqc's externally-reached surface) ─────────
+
+fn rewrap_validate(
+    v1_wrap_blob: &[u8],
+    new_recipients: &[HybridRecipientPublicKey],
+) -> Result<()> {
     if !is_v1_wrap(v1_wrap_blob) {
         anyhow::bail!(
             "pqc rewrap_v1_wrap_to_v2: input is not a v1 wrap (version byte != 1)"
@@ -755,55 +783,63 @@ pub(crate) fn rewrap_v1_wrap_to_v2(
             new_recipients.len()
         );
     }
+    Ok(())
+}
 
-    let (inner_method, plaintext_size, _fp, wraps, body_nonce) =
-        parse_wrap_extra(v1_wrap_blob)?;
-    // crc32 lives at bytes [3..7] of the wrap header; parse_wrap_extra
-    // discards it, so re-read directly rather than widening its
-    // ParsedWrap tuple just for this caller.
-    let plaintext_crc32 = {
-        let mut cur = Cursor::new(&v1_wrap_blob[3..7]);
-        cur.read_u32::<LittleEndian>()?
-    };
+fn read_v1_crc32(v1_wrap_blob: &[u8]) -> Result<u32> {
+    let mut cur = Cursor::new(&v1_wrap_blob[3..7]);
+    Ok(cur.read_u32::<LittleEndian>()?)
+}
 
-    // Decapsulate the CEK — needed intact to rebuild v2 without
-    // forcing a body re-encryption.
-    let mut cek_opt: Option<[u8; DATA_KEY_LEN]> = None;
-    'outer: for slot in &wraps {
+fn decap_cek_from_wraps(
+    wraps: &[&[u8]],
+    identities: &[HybridIdentity],
+) -> Result<[u8; DATA_KEY_LEN]> {
+    for slot in wraps {
         for id in identities {
             if let Some(k) = try_unwrap_one(id, slot) {
-                cek_opt = Some(k);
-                break 'outer;
+                return Ok(k);
             }
         }
     }
-    let mut cek = cek_opt.ok_or_else(|| {
-        anyhow::anyhow!(
-            "pqc rewrap_v1_wrap_to_v2: none of the {} identity(ies) could unwrap the CEK",
-            identities.len()
-        )
-    })?;
+    anyhow::bail!(
+        "pqc rewrap_v1_wrap_to_v2: none of the {} identity(ies) could unwrap the CEK",
+        identities.len()
+    )
+}
 
-    let per_recipient = RECIPIENT_FINGERPRINT_LEN + RECIPIENT_WRAP_LEN;
-    let mut extra = Vec::with_capacity(
-        WRAP_HEADER_LEN + new_recipients.len() * per_recipient + AES_GCM_NONCE_LEN,
-    );
+fn rewrap_capacity(n_recipients: usize) -> usize {
+    WRAP_HEADER_LEN
+        + n_recipients * (RECIPIENT_FINGERPRINT_LEN + RECIPIENT_WRAP_LEN)
+        + AES_GCM_NONCE_LEN
+}
+
+fn write_v2_header(
+    extra: &mut Vec<u8>,
+    inner_method: u16,
+    plaintext_crc32: u32,
+    plaintext_size: u64,
+    n_recipients: u8,
+) -> Result<()> {
     extra.push(WRAP_FORMAT_VERSION);
     extra.write_u16::<LittleEndian>(inner_method)?;
     extra.write_u32::<LittleEndian>(plaintext_crc32)?;
     extra.write_u64::<LittleEndian>(plaintext_size)?;
-    extra.push(new_recipients.len() as u8);
-    let mut rng = rand::rngs::OsRng;
-    for r in new_recipients {
-        let fp = r.fingerprint();
-        extra.extend_from_slice(&fp);
-        let wrap = wrap_one(&mut rng, r, &cek)
-            .map_err(|e| anyhow::anyhow!("wrap CEK for recipient: {}", e))?;
-        extra.extend_from_slice(&wrap);
-    }
-    extra.extend_from_slice(&body_nonce);
-    cek.zeroize();
-    Ok(extra)
+    extra.push(n_recipients);
+    Ok(())
+}
+
+fn append_v2_recipient_slot<R: RngCore + rand_core::CryptoRng>(
+    extra: &mut Vec<u8>,
+    rng: &mut R,
+    recipient: &HybridRecipientPublicKey,
+    cek: &[u8; DATA_KEY_LEN],
+) -> Result<()> {
+    extra.extend_from_slice(&recipient.fingerprint());
+    let wrap = wrap_one(rng, recipient, cek)
+        .map_err(|e| anyhow::anyhow!("wrap CEK for recipient: {}", e))?;
+    extra.extend_from_slice(&wrap);
+    Ok(())
 }
 
 #[cfg(test)]

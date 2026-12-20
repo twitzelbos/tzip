@@ -25,11 +25,21 @@ path = "src/main.rs"
 
 [features]
 default = ["rag"]
-# tzip-RAG foundation (increment 1): `tzip chunk` and `tzip resolve`
-# subcommands. On by default — foundation primitives for RAG and
+# tzip-RAG foundation (increment 1+): `tzip chunk`, `tzip resolve`,
+# `tzip embed`. On by default — foundation primitives for RAG and
 # knowledge-graph layers on top of tzip archives. Adds the `tzip-rag`
 # crate as a dependency plus serde_json for JSONL emission.
 rag = ["dep:tzip-rag", "dep:chrono"]
+# Increment 2 sub-feature: local embeddings via candle + BGE-small-en-v1.5.
+# Not default-on — pulls in candle + tokenizers + hf-hub + ~130 MB
+# model weights on first use. Users who want local inference opt in
+# explicitly; everyone else gets the mock + HTTP-API embedders for free.
+rag-local-embed = ["rag", "tzip-rag/local-embed"]
+# Increment 2 sub-feature: write an external LanceDB dataset alongside
+# the archive for fast ANN at query time. The canonical
+# `.tzip/vectors.v1.parquet` sidecar ships regardless; this adds the
+# convenience store at `<archive>.lance/`.
+rag-lancedb = ["rag", "tzip-rag/lancedb"]
 # Enable the io_uring-backed file-body reader on Linux (`--io-uring`).
 # Async submission-queue reads at high queue depth let a single reader
 # thread saturate NVMe. Pairs with the FIEMAP extent-order reader
@@ -227,6 +237,8 @@ zip = "0.6"
 # tzip library path, so they pull the same crates tzip uses at runtime.
 sha2 = "0.10"
 md-5 = "0.10"
+# Blocking HTTP mock for the rag_embed API-backend test.
+mockito = "1"
 
 [build-dependencies]
 cc = "1"
@@ -358,6 +370,10 @@ required-features = ["rag"]
 [[test]]
 name = "rag_resolve"
 path = "tests/cmd/rag/resolve.rs"
+required-features = ["rag"]
+[[test]]
+name = "rag_embed"
+path = "tests/cmd/rag/embed.rs"
 required-features = ["rag"]
 [[test]]
 name = "crash_matrix"

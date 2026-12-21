@@ -356,32 +356,12 @@ fn graphrag_ingest_missing_llm_model() {
     );
 }
 
-/// S3 archive URL → bail with a clear "not supported in this
-/// increment" error, same shape as `tzip chunk --with-manifest`.
-#[test]
-fn graphrag_ingest_rejects_remote_archive() {
-    let tmp = tempfile::tempdir().unwrap();
-    let cwd = tmp.path();
-
-    let (ok, _, err) = run(
-        cwd,
-        &[
-            "graphrag",
-            "ingest",
-            "s3://bucket/key.zip",
-            "--llm-url",
-            "http://x",
-            "--llm-model",
-            "m",
-            "--quiet",
-        ],
-    );
-    assert!(!ok);
-    assert!(
-        err.contains("remote archives") && err.contains("not supported"),
-        "err rejects remote: {err}"
-    );
-}
+// #265 dropped the hard rejection — `tzip graphrag ingest` on s3://
+// and http(s):// now dispatches through
+// `update_remote_sidecar::inject_sidecar_via_update`. Exercised by
+// the mock-s3 integration test in
+// tests/remote/mount_s3_rag_with_manifest.rs rather than from here
+// (this test target has no mock_s3 harness in scope).
 
 /// Regression for [#271](https://github.com/twitzelbos/tzip/issues/271):
 /// `--with-manifest` across chunk → embed → graphrag ingest MUST

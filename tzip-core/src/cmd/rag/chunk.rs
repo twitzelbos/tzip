@@ -32,7 +32,6 @@ use tzip_rag::{
     ChunkInput,
 };
 
-use crate::options::Options;
 use crate::reader;
 use crate::walker;
 
@@ -320,23 +319,16 @@ fn emit_jsonl(output: &Option<PathBuf>, header: &RunHeader, chunks: &[Chunk]) ->
 }
 
 /// Stage the JSONL as `.tzip/chunks.v1.jsonl` and invoke
-/// `update::run_update` so it lands as a real entry in the archive.
-/// Local paths only — remote update (s3://, http://) is deferred
-/// until the design doc decides how re-emission interacts with
-/// server-side atomicity (not an increment-1 problem).
+/// `update_remote_sidecar::inject_sidecar_via_update` so it lands as
+/// a real entry in the archive. Dispatches across local / `s3://` /
+/// `http(s)://` by URL scheme — #265 broadened this past the
+/// local-only increment-1 path.
 fn inject_sidecar_into_archive(
     archive: &str,
     header: &RunHeader,
     chunks: &[Chunk],
     quiet: bool,
 ) -> Result<()> {
-    if archive.starts_with("s3://") || archive.starts_with("http://") || archive.starts_with("https://") {
-        bail!(
-            "tzip chunk --with-manifest: remote archives ({archive}) are not supported in \
-             increment 1; download the archive first, then re-upload after chunking"
-        );
-    }
-    let archive_path = PathBuf::from(archive);
     let stage = tempfile::tempdir().context("stage --with-manifest sidecar")?;
     let sidecar_dir = stage.path().join(".tzip");
     fs::create_dir_all(&sidecar_dir)?;
@@ -351,79 +343,14 @@ fn inject_sidecar_into_archive(
         }
         w.flush()?;
     }
-    let opts = chunks_update_options(archive_path, stage.path().to_path_buf(), quiet)?;
-    // Force the walker's archive prefix to empty so `<stage>/.tzip/chunks.v1.jsonl`
-    // lands as `.tzip/chunks.v1.jsonl` in the archive (not `<tempdir-basename>/.tzip/…`).
-    // Same mechanism `tzip mount`'s commit path uses.
-    crate::walker::with_empty_archive_prefix(|| crate::update::run_update(opts))
-        .context("inject .tzip/chunks.v1.jsonl via update")?;
-    Ok(())
-}
-
-/// Minimal update Options for sidecar injection. Keeps the rest of
-/// the pipeline knobs at their defaults; `update + basename_only`
-/// mean the staging-dir root becomes the archive-prefix, so a file
-/// at `<stage>/.tzip/chunks.v1.jsonl` lands as `.tzip/chunks.v1.jsonl`
-/// in the archive.
-fn chunks_update_options(
-    archive: PathBuf,
-    staging: PathBuf,
-    quiet: bool,
-) -> Result<Options> {
-    let cpu_jobs = num_cpus::get_physical().max(1);
-    Ok(Options {
+    crate::update_remote_sidecar::inject_sidecar_via_update(
         archive,
-        paths: vec![staging],
-        method: crate::method::Method::Deflate,
-        level: 6,
-        cpu_jobs,
-        read_jobs: 2,
-        walk_jobs: cpu_jobs.clamp(1, 4),
-        password: None,
-        sort: false,
-        exclude: vec![],
+        stage.path(),
+        &[CHUNKS_SIDECAR_NAME],
         quiet,
-        verbose: false,
-        keep_cache: false,
-        streaming: false,
-        solid: false,
-        tui: false,
-        classic_walk: false,
-        dispatch_io: false,
-        usb_info: false,
-        warn_contention: false,
-        #[cfg(any(
-            all(feature = "raw-apfs", target_os = "macos"),
-            target_os = "linux"
-        ))]
-        raw_block: false,
-        #[cfg(all(feature = "raw-apfs", any(target_os = "macos", target_os = "linux")))]
-        apfs_device: None,
-        #[cfg(all(feature = "io-uring", target_os = "linux"))]
-        io_uring: false,
-        basename_only: true,
-        user_flags: crate::options::UserSetFlags::default(),
-        update: true,
-        delete: vec![],
-        resume_upload_id: None,
-        verify_resume: false,
-        atomic: true,
-        write_md5: false,
-        write_sha256: false,
-        index_names: false,
-        index_terms: vec![],
-        facet: vec![],
-        write_columnar: None,
-        strict_columnar: false,
-        pdf_recompress: false,
-        pdf_metadata: false,
-        content_addressed: false,
-        pdf_fulltext: false,
-        recipients: vec![],
-        pqc_recipient_overrides: std::collections::HashMap::new(),
-        rewrap: false,
-        pqc_rewrap_identities: vec![],
-    })
+    )
+    .with_context(|| format!("inject {CHUNKS_SIDECAR_NAME} into {archive}"))?;
+    Ok(())
 }
 
 /// Build the `ArchiveRef` + (optional) pre-SHA for a given archive

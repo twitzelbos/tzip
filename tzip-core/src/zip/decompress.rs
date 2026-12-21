@@ -247,11 +247,10 @@ fn decompress_deflate<R: Read, W: Write>(
     let mut input: Vec<u8> = Vec::new();
     src.read_to_end(&mut input)
         .context("read deflate body into one-shot buffer")?;
-    let mut out: Vec<u8> = Vec::with_capacity(uncomp_size as usize);
-    // SAFETY: libdeflater writes exactly `n` bytes; we truncate to
-    // `n` before exposing the buffer. `u8` has no drop, so leaving
-    // the tail uninitialized can't cause UB on an early return.
-    unsafe { out.set_len(uncomp_size as usize); }
+    // Zero-init rather than `set_len` on uninit capacity — reading
+    // from an uninitialized `&mut [u8]` is UB even for `u8`, and the
+    // zero-init cost is dominated by the decompression work itself.
+    let mut out: Vec<u8> = vec![0u8; uncomp_size as usize];
     let mut dec = libdeflater::Decompressor::new();
     let n = dec
         .deflate_decompress(&input, &mut out)

@@ -1675,7 +1675,9 @@ End-to-end walkthroughs:
 [rag-foundation.md](docs/scenarios/rag-foundation.md) (chunk/resolve),
 [rag-embeddings.md](docs/scenarios/rag-embeddings.md) (embed),
 [rag-graphrag-ingest.md](docs/scenarios/rag-graphrag-ingest.md) (graph),
-[rag-hybrid-query.md](docs/scenarios/rag-hybrid-query.md) (ask).
+[rag-hybrid-query.md](docs/scenarios/rag-hybrid-query.md) (ask),
+[rag-incremental-reindex.md](docs/scenarios/rag-incremental-reindex.md)
+(re-index only what changed).
 
 ```bash
 tzip chunk archive.zip --with-manifest
@@ -1687,12 +1689,21 @@ tzip graphrag ingest archive.zip \
     --llm-url https://api.openai.com/v1 --llm-model gpt-4o-mini
 tzip ask archive.zip "what did Alice write about memory safety"
 tzip resolve 'tzip://ca:<sha>#entry=doc.txt&bytes=120-240' --archive archive.zip
+
+# Increment 5: --incremental on all three write paths.
+# Idempotent re-runs cost zero LLM credits; drift bails with a clear
+# "re-run without --incremental" message on graphrag.
+tzip chunk    archive.zip --with-manifest --incremental
+tzip embed    archive.zip --with-manifest --incremental
+tzip graphrag ingest archive.zip --incremental \
+    --llm-url https://api.openai.com/v1 --llm-model gpt-4o-mini
 ```
 
 All five subcommands live behind the default-on `rag` feature; the
 pure-algorithms crate is `tzip-rag/` (workspace member, no tzip-core
-dependency). Increment 5 (incremental re-index via per-chunk SHA
-diff) is still downstream and is tracked in the
+dependency). The chunk-set diff primitive is in
+`tzip_rag::incremental`; the design and the fast-path semantics for
+each `--incremental` flag are documented in the
 [design doc](docs/design/tzip-rag-foundation.md).
 
 ---

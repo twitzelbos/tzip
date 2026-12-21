@@ -318,6 +318,34 @@ work: identical text → identical `id` → the diff is tight. For a
 corpus where 5% of PDFs changed, re-embedding / re-extracting
 touches ~5% of chunks, not 100%.
 
+**Shipped in increment 5**:
+- `tzip chunk --incremental` writes an `incremental_delta` block on
+  the sidecar header: `{added, removed, unchanged, removed_ids}`.
+  The chunk-set diff primitive lives in `tzip-rag::incremental::diff`
+  and is keyed on the SHA-256 chunk id defined in §4.
+- `tzip embed --incremental` reads the archive's existing
+  `.tzip/vectors.v1.parquet`, carries forward embeddings for chunks
+  whose id is still present, encodes only new chunks, drops stale
+  rows. Bails if the current embedder's `model()` identifier doesn't
+  match the sidecar's `tzip.model` KV metadata — switching models
+  invalidates cosine-comparison semantics across rows and must
+  rebuild.
+- `tzip graphrag ingest --incremental` ships the **noop fast-path**:
+  it reads the prior `.tzip/graphrag/documents.v1.parquet`'s
+  `title` column (= chunk ids) and, when the current chunk set is
+  byte-identical to the prior, skips the LLM invocation entirely.
+  Any chunk-set drift (adds or removes) bails with a clear message
+  directing the operator to re-run without `--incremental`. A
+  schema-aware merge of entities/relationships/communities on
+  partial drift is a tracked follow-up; the noop path is the primary
+  operator win, making idempotent CI re-runs cost zero LLM credits.
+- Follow-up: the current `tzip u`-based sidecar injection used by
+  `--with-manifest` on chunk, embed, and graphrag has a sync
+  side-effect that drops other `.tzip/` sidecars during each
+  injection. The RAG test suite works around this by re-injecting
+  cached sidecars through plain `tzip u`; a future increment should
+  teach the injection layer to preserve the full `.tzip/` subtree.
+
 ## 7. What's NOT in scope for this doc
 
 - Specific vector DB choice beyond "LanceDB is the increment-2 default";

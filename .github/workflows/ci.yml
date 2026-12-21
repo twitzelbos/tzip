@@ -128,6 +128,10 @@ jobs:
       # the matrix burns CI minutes without catching anything the
       # Linux job wouldn't. `--features rag` matches the dev build so
       # RAG-only paths are linted too.
+      - name: Install clippy component (idempotent)
+        if: matrix.os == 'ubuntu-latest'
+        run: rustup component add clippy
+
       - name: cargo clippy (-D warnings)
         if: matrix.os == 'ubuntu-latest'
         run: cargo clippy --workspace --all-targets --features rag -- -D warnings

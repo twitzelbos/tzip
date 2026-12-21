@@ -159,7 +159,7 @@ fn pdf_metadata_flows_into_columnar_sidecar_queryable_via_duckdb() {
     let out = Command::new(tzip_bin())
         .current_dir(tmp.path())
         .args([
-            "query",
+            "sql",
             "--format",
             "csv",
             "-s",
@@ -216,7 +216,7 @@ fn non_pdf_entries_are_skipped_by_pdf_metadata() {
     let out = Command::new(tzip_bin())
         .current_dir(tmp.path())
         .args([
-            "query",
+            "sql",
             "--format",
             "csv",
             "-s",

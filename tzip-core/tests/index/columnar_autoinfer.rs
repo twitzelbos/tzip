@@ -162,7 +162,7 @@ fn inferred_schema_queries_correctly_via_duckdb() {
     let out = run(
         tmp.path(),
         &[
-            "query",
+            "sql",
             "--format",
             "csv",
             "-s",
@@ -212,7 +212,7 @@ fn infer_widens_int_to_float_in_pipeline() {
     let out = run(
         tmp.path(),
         &[
-            "query",
+            "sql",
             "--format",
             "csv",
             "-s",

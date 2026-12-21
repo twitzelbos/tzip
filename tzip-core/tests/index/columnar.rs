@@ -136,7 +136,7 @@ fn query_rejects_archive_without_sidecar() {
     );
     let out = Command::new(tzip_bin())
         .current_dir(tmp.path())
-        .args(&["query", "-s", "SELECT 1", "nocols.zip"])
+        .args(&["sql", "-s", "SELECT 1", "nocols.zip"])
         .output()
         .expect("run tzip query");
     assert!(!out.status.success(), "query should have failed");
@@ -208,7 +208,7 @@ fn query_runs_sql_via_duckdb() {
     let out = run(
         tmp.path(),
         &[
-            "query",
+            "sql",
             "--format",
             "csv",
             "-s",
@@ -313,7 +313,7 @@ fn query_row_group_prune_narrows_scan_and_returns_correct_results() {
     let out = Command::new(tzip_bin())
         .current_dir(tmp.path())
         .args([
-            "query",
+            "sql",
             "--format",
             "csv",
             "-s",
@@ -414,7 +414,7 @@ fn query_supports_date_bucketing() {
     let out = run(
         tmp.path(),
         &[
-            "query",
+            "sql",
             "--format",
             "csv",
             "-s",

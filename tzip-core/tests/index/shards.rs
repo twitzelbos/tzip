@@ -223,7 +223,7 @@ fn query_unions_shards_via_duckdb() {
     let out = run(
         tmp.path(),
         &[
-            "query",
+            "sql",
             "--format",
             "csv",
             "-s",
@@ -263,7 +263,7 @@ fn query_reports_missing_sidecar_from_any_shard() {
     let out = Command::new(tzip_bin())
         .current_dir(tmp.path())
         .args(&[
-            "query",
+            "sql",
             "-s",
             "SELECT COUNT(*) FROM tzip",
             good.to_str().unwrap(),

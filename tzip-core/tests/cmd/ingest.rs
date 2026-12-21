@@ -79,7 +79,7 @@ fn ingest_creates_archive_with_queryable_metadata() {
     let q = run(
         tmp.path(),
         &[
-            "query",
+            "sql",
             "--format",
             "csv",
             "-s",

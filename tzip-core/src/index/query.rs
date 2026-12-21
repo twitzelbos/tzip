@@ -336,7 +336,7 @@ fn run_duckdb(parquet_paths: &[&Path], sql: &str, format: QueryFormat) -> Result
     let mut quoted = String::new();
     for (i, p) in parquet_paths.iter().enumerate() {
         if i > 0 {
-            quoted.push_str(",");
+            quoted.push(',');
         }
         let s = p
             .to_str()

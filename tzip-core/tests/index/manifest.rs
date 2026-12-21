@@ -215,10 +215,10 @@ fn create_emits_v2_manifest_with_per_segment_records() {
         .iter()
         .map(|s| s["name"].as_str().unwrap_or(""))
         .collect();
-    assert!(names.iter().any(|n| *n == ".tzip/terms.v1"),
+    assert!(names.contains(&".tzip/terms.v1"),
         "terms segment missing from v2: {names:?}");
     assert!(
-        names.iter().any(|n| *n == ".tzip/facets.v1/status_code"),
+        names.contains(&".tzip/facets.v1/status_code"),
         "facet segment missing from v2: {names:?}"
     );
     for seg in segments {

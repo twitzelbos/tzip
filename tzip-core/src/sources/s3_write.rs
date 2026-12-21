@@ -713,14 +713,13 @@ fn parse_list_parts_response(xml: &str) -> Result<Vec<CompletedPart>> {
                     b"ETag" => {
                         cur_etag = Some(text);
                     }
-                    b"IsTruncated" => {
-                        if text.trim().eq_ignore_ascii_case("true") {
+                    b"IsTruncated"
+                        if text.trim().eq_ignore_ascii_case("true") => {
                             bail!(
                                 "ListParts: response is truncated (>1000 parts). \
                                  Resuming truncated uploads is not supported in v1."
                             );
                         }
-                    }
                     _ => {}
                 }
             }

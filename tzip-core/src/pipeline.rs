@@ -657,7 +657,7 @@ pub fn run(opts: Options) -> Result<()> {
             // tuples — WorkItem contents are moved, not cloned.
             let total = items.len();
             if total > 0 {
-                let per = (total + n - 1) / n;
+                let per = total.div_ceil(n);
                 let mut remaining = items;
                 for _ in 0..n {
                     if remaining.is_empty() {
@@ -1425,12 +1425,11 @@ fn auto_tune(mut opts: Options) -> Options {
                     }
                 }
             }
-        } else if ntfs_on_mac {
-            if !opts.user_flags.keep_cache && !opts.keep_cache {
+        } else if ntfs_on_mac
+            && !opts.user_flags.keep_cache && !opts.keep_cache {
                 opts.keep_cache = true;
                 changes.push("keep_cache=on".into());
             }
-        }
 
         if !changes.is_empty() && !opts.quiet {
             let reason = if apfs_on_usb { "APFS-on-USB" } else { "NTFS-on-macOS" };

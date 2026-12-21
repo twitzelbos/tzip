@@ -203,7 +203,7 @@ pub fn run(args: ChunkArgs) -> Result<()> {
         chunk_size: args.chunk_size,
         chunk_overlap: args.chunk_overlap,
         pdf_pages: args.pdf_pages,
-        #[cfg(feature = "code-semantic")]
+        #[cfg(feature = "rag-code-semantic")]
         code_semantic: false,
     };
 
@@ -378,7 +378,7 @@ fn chunks_update_options(
         level: 6,
         cpu_jobs,
         read_jobs: 2,
-        walk_jobs: cpu_jobs.min(4).max(1),
+        walk_jobs: cpu_jobs.clamp(1, 4),
         password: None,
         sort: false,
         exclude: vec![],

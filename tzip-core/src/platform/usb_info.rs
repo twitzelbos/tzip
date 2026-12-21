@@ -327,11 +327,10 @@ fn find_usb_device(media_name: Option<&str>) -> Result<Option<UsbLinkInfo>> {
     let mut blocks: Vec<Vec<&str>> = Vec::new();
     let mut current: Vec<&str> = Vec::new();
     for line in text.lines() {
-        if line.contains("+-o ") {
-            if !current.is_empty() {
+        if line.contains("+-o ")
+            && !current.is_empty() {
                 blocks.push(std::mem::take(&mut current));
             }
-        }
         current.push(line);
     }
     if !current.is_empty() {

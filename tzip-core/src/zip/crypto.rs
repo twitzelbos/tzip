@@ -74,7 +74,7 @@ pub struct AesPayload {
 ///
 /// This is one allocation (the input `buf` itself) instead of the previous
 /// three (allocate plaintext copy, encrypt, then allocate output envelope).
-pub fn encrypt_ae2_in_place(password: &str, buf: &mut Vec<u8>, plaintext_len: usize) -> Result<()> {
+pub fn encrypt_ae2_in_place(password: &str, buf: &mut [u8], plaintext_len: usize) -> Result<()> {
     if password.is_empty() {
         bail!("empty password");
     }

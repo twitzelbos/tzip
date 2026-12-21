@@ -377,10 +377,12 @@ fn parse_query(url: &str) -> HashMap<String, String> {
     out
 }
 
-/// Resolved request target.
+/// Resolved request target. `Entry` is boxed because `ReadEntry` is
+/// ~224 bytes while the other variants are unit — one request, one
+/// alloc, keeps `Target` word-sized on the request path.
 enum Target {
     Archive,
-    Entry(ReadEntry),
+    Entry(Box<ReadEntry>),
     NotFound,
 }
 
@@ -430,7 +432,7 @@ impl ServeState {
             return Ok(Target::NotFound); // directory marker, no body
         }
         arch.lfh_total_size_of(idx)?;
-        Ok(Target::Entry(arch.entry(idx).clone()))
+        Ok(Target::Entry(Box::new(arch.entry(idx).clone())))
     }
 
     fn handle(&self, mut req: tiny_http::Request) {
@@ -602,11 +604,7 @@ impl ServeState {
 
         let after = if let Some(rest) = raw_path.strip_prefix(&format!("{}/_entries/", self.basename)) {
             rest
-        } else if let Some(rest) = raw_path.strip_prefix("_entries/") {
-            rest
-        } else {
-            return None;
-        };
+        } else { raw_path.strip_prefix("_entries/")? };
         let name = match percent_decode(after) {
             Some(n) if !n.is_empty() => n,
             _ => {
@@ -762,7 +760,7 @@ impl ServeState {
             level: 6,
             cpu_jobs,
             read_jobs: 2,
-            walk_jobs: cpu_jobs.min(4).max(1),
+            walk_jobs: cpu_jobs.clamp(1, 4),
             password: self.password.clone(),
             sort: false,
             exclude: vec![],
@@ -1041,7 +1039,7 @@ impl ServeState {
                     Ok(plan) => plan,
                     Err(early) => return Ok(early),
                 };
-                self.serve_entry(file, re, plan, &etag, req.method() == &Method::Head)
+                self.serve_entry(file, *re, plan, &etag, req.method() == &Method::Head)
             }
         }
     }

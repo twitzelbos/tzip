@@ -55,6 +55,7 @@ pub struct SignedRequest {
 ///   literal string `"UNSIGNED-PAYLOAD"`. S3 PUT / POST accept the
 ///   latter over HTTPS.
 /// - `now`: injected for deterministic tests.
+#[allow(clippy::too_many_arguments)] // SigV4 by definition takes the full request descriptor; `now` is explicit so tests can inject a fixed timestamp.
 pub fn sign_request(
     method: &str,
     creds: &SigV4Credentials,
@@ -202,9 +203,9 @@ pub fn encode_key(key: &str) -> String {
 }
 
 fn is_unreserved(b: u8) -> bool {
-    (b'A'..=b'Z').contains(&b)
-        || (b'a'..=b'z').contains(&b)
-        || (b'0'..=b'9').contains(&b)
+    b.is_ascii_uppercase()
+        || b.is_ascii_lowercase()
+        || b.is_ascii_digit()
         || b == b'-'
         || b == b'_'
         || b == b'.'

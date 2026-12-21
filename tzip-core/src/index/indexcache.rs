@@ -118,7 +118,7 @@ impl ArchiveId {
     pub fn derive(url: &str, fingerprint: &str) -> Self {
         let mut h = Sha256::new();
         h.update(url.as_bytes());
-        h.update(&[0u8]);
+        h.update([0u8]);
         h.update(fingerprint.as_bytes());
         let d = h.finalize();
         let mut out = [0u8; 32];
@@ -541,10 +541,7 @@ pub fn cache_spec_from_flags_with_ram(
 ) -> Option<IndexCacheSpec> {
     let dir = match dir {
         None => return None,
-        Some(p) if p.as_os_str().is_empty() => match IndexCache::default_dir() {
-            Some(d) => d,
-            None => return None,
-        },
+        Some(p) if p.as_os_str().is_empty() => IndexCache::default_dir()?,
         Some(p) => p,
     };
     let ram_max_bytes = match ram_mb {

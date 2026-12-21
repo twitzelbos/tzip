@@ -34,7 +34,7 @@ pub fn resolve_password(
     }
     match password {
         None => Ok(None),
-        Some(s) if s == "-" => {
+        Some("-") => {
             let pw = rpassword::prompt_password("Password: ").context("read password")?;
             if pw.is_empty() {
                 bail!("empty password");

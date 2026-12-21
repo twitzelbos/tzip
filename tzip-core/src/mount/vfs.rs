@@ -346,6 +346,7 @@ impl VirtualFs {
     /// public-key resolution, and by `commit` to look up which
     /// recipients each dirty entry's original slot wrapped for.
     /// Empty entries are omitted.
+    #[allow(dead_code)] // Public accessor planned for FUSE adapter wiring (#242); kept so the mount host can resolve recipient fingerprints before commit.
     pub(crate) fn pqc_entry_fingerprints(&self) -> &HashMap<usize, Vec<[u8; 16]>> {
         &self.entry_fingerprints
     }
@@ -833,7 +834,7 @@ impl VirtualFs {
             .ok_or_else(|| anyhow::anyhow!("ENOENT or ENOTDIR for {:?}", String::from_utf8_lossy(name)))?;
         let (_, ino, _) = siblings[pos].clone();
         // Non-empty check.
-        if st.children.get(&ino).map_or(false, |c| !c.is_empty()) {
+        if st.children.get(&ino).is_some_and(|c| !c.is_empty()) {
             anyhow::bail!("ENOTEMPTY: {:?}", String::from_utf8_lossy(name));
         }
         st.children.get_mut(&parent).unwrap().remove(pos);
@@ -1391,7 +1392,7 @@ impl VirtualFs {
             level: 6,
             cpu_jobs,
             read_jobs: 2,
-            walk_jobs: cpu_jobs.min(4).max(1),
+            walk_jobs: cpu_jobs.clamp(1, 4),
             password: self.password.clone(),
             sort: false,
             exclude: vec![],
@@ -1530,6 +1531,7 @@ fn extract_entry_fingerprints(archive: &Archive) -> HashMap<usize, Vec<[u8; 16]>
     out
 }
 
+#[allow(clippy::type_complexity)] // (nodes, children-by-parent) is the in-place tree shape consumed one caller down.
 fn build_tree(archive: &Archive) -> (Vec<Node>, HashMap<Inode, Vec<(Vec<u8>, Inode, NodeKind)>>) {
     let mut nodes: Vec<Node> = Vec::new();
     let mut children: HashMap<Inode, Vec<(Vec<u8>, Inode, NodeKind)>> = HashMap::new();
@@ -1558,7 +1560,9 @@ fn build_tree(archive: &Archive) -> (Vec<Node>, HashMap<Inode, Vec<(Vec<u8>, Ino
             let dir_key = running.clone().into_bytes();
             if is_last {
                 if is_dir_marker {
-                    if dir_by_path.get(&dir_key).is_none() {
+                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                        dir_by_path.entry(dir_key)
+                    {
                         let ino = nodes.len() as Inode + 1;
                         nodes.push(Node::Dir {
                             mtime_unix: dos_to_unix(entry.mtime),
@@ -1570,7 +1574,7 @@ fn build_tree(archive: &Archive) -> (Vec<Node>, HashMap<Inode, Vec<(Vec<u8>, Ino
                             .get_mut(&parent_ino)
                             .unwrap()
                             .push((part.as_bytes().to_vec(), ino, NodeKind::Dir));
-                        dir_by_path.insert(dir_key, ino);
+                        slot.insert(ino);
                     }
                 } else {
                     let ino = nodes.len() as Inode + 1;

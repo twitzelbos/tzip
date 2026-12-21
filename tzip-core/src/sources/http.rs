@@ -250,21 +250,19 @@ impl HttpSource {
                         &format!("HTTP Range GET {}", range),
                     ) {
                         RetryDecision::Retry(sleep) => {
-                            last_err = Some(io::Error::new(
-                                io::ErrorKind::Other,
+                            last_err = Some(io::Error::other(
                                 format!("unexpected status {} for Range GET", status),
                             ));
                             std::thread::sleep(sleep);
                             continue;
                         }
                         RetryDecision::Terminal(msg) => {
-                            return Err(io::Error::new(io::ErrorKind::Other, msg));
+                            return Err(io::Error::other(msg));
                         }
                     }
                 }
                 Err(ureq::Error::Status(412, _)) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Other,
+                    return Err(io::Error::other(
                         format!(
                             "{} (fingerprint {} no longer matches on {})",
                             SNAPSHOT_CHANGED_MARKER,
@@ -286,15 +284,14 @@ impl HttpSource {
                         &format!("HTTP Range GET {}", range),
                     ) {
                         RetryDecision::Retry(sleep) => {
-                            last_err = Some(io::Error::new(
-                                io::ErrorKind::Other,
+                            last_err = Some(io::Error::other(
                                 format!("unexpected status {} for Range GET", status),
                             ));
                             std::thread::sleep(sleep);
                             continue;
                         }
                         RetryDecision::Terminal(msg) => {
-                            return Err(io::Error::new(io::ErrorKind::Other, msg));
+                            return Err(io::Error::other(msg));
                         }
                     }
                 }
@@ -307,7 +304,7 @@ impl HttpSource {
             }
         }
         Err(last_err.unwrap_or_else(|| {
-            io::Error::new(io::ErrorKind::Other, "HTTP Range GET failed after retries")
+            io::Error::other("HTTP Range GET failed after retries")
         }))
     }
 }
@@ -594,5 +591,5 @@ fn pick_fingerprint(resp: &ureq::Response) -> Option<String> {
 }
 
 fn ureq_to_io(e: ureq::Error) -> io::Error {
-    io::Error::new(io::ErrorKind::Other, e)
+    io::Error::other(e)
 }

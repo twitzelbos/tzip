@@ -155,10 +155,7 @@ impl Blob {
 /// a malformed blob never aborts the open (we re-fetch instead).
 pub fn load(cache: &IndexCache, id: &ArchiveId) -> Option<Blob> {
     let raw = cache.get(id, CDR_CACHE_KEY)?;
-    match Blob::decode(&raw) {
-        Ok(b) => Some(b),
-        Err(_) => None,
-    }
+    Blob::decode(&raw).ok()
 }
 
 /// Convenience wrapper around `IndexCache::put`. Soft-fails:

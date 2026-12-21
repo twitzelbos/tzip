@@ -9,8 +9,10 @@
 //!   2. `AWS_PROFILE` → `~/.aws/credentials` INI section
 //!      (`aws_access_key_id` / `aws_secret_access_key` /
 //!      `aws_session_token`).
+//!
 //! Region: `AWS_REGION` → `AWS_DEFAULT_REGION` → `~/.aws/config` for the
 //! chosen profile → fallback `us-east-1`.
+//!
 //! Endpoint override: `AWS_ENDPOINT_URL` for MinIO / LocalStack.
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -351,7 +353,7 @@ impl S3Source {
             }
             let signed = match self.sign(&extras) {
                 Ok(s) => s,
-                Err(e) => return Err(io::Error::new(io::ErrorKind::Other, e)),
+                Err(e) => return Err(io::Error::other(e)),
             };
             let mut req = self.agent.get(&signed.url);
             for (k, v) in &signed.headers {
@@ -385,8 +387,7 @@ impl S3Source {
                         &format!("S3 Range GET {}", range),
                     ) {
                         RetryDecision::Retry(sleep) => {
-                            last_err = Some(io::Error::new(
-                                io::ErrorKind::Other,
+                            last_err = Some(io::Error::other(
                                 format!("S3 Range GET returned status {}", status),
                             ));
                             std::thread::sleep(sleep);
@@ -396,8 +397,7 @@ impl S3Source {
                             if status == 412 {
                                 // Preserve the long-form snapshot-changed
                                 // error shape existing callers match on.
-                                return Err(io::Error::new(
-                                    io::ErrorKind::Other,
+                                return Err(io::Error::other(
                                     format!(
                                         "{} (ETag {} no longer matches on {})",
                                         SNAPSHOT_CHANGED_MARKER,
@@ -406,15 +406,14 @@ impl S3Source {
                                     ),
                                 ));
                             }
-                            return Err(io::Error::new(io::ErrorKind::Other, msg));
+                            return Err(io::Error::other(msg));
                         }
                     }
                 }
                 Err(ureq::Error::Status(412, _)) => {
                     // Snapshot-changed shortcut — ureq already peeled the
                     // 412 off before we got to see the response headers.
-                    return Err(io::Error::new(
-                        io::ErrorKind::Other,
+                    return Err(io::Error::other(
                         format!(
                             "{} (ETag {} no longer matches on {})",
                             SNAPSHOT_CHANGED_MARKER,
@@ -436,15 +435,14 @@ impl S3Source {
                         &format!("S3 Range GET {}", range),
                     ) {
                         RetryDecision::Retry(sleep) => {
-                            last_err = Some(io::Error::new(
-                                io::ErrorKind::Other,
+                            last_err = Some(io::Error::other(
                                 format!("S3 Range GET returned status {}", status),
                             ));
                             std::thread::sleep(sleep);
                             continue;
                         }
                         RetryDecision::Terminal(msg) => {
-                            return Err(io::Error::new(io::ErrorKind::Other, msg));
+                            return Err(io::Error::other(msg));
                         }
                     }
                 }
@@ -452,7 +450,7 @@ impl S3Source {
                     // Transport error — connection reset, DNS flake,
                     // timeout. Always retryable until we run out of
                     // attempts.
-                    last_err = Some(io::Error::new(io::ErrorKind::Other, e));
+                    last_err = Some(io::Error::other(e));
                     if is_last {
                         break;
                     }
@@ -460,7 +458,7 @@ impl S3Source {
             }
         }
         Err(last_err.unwrap_or_else(|| {
-            io::Error::new(io::ErrorKind::Other, "S3 Range GET failed after retries")
+            io::Error::other("S3 Range GET failed after retries")
         }))
     }
 }

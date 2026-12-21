@@ -9,11 +9,13 @@
 //! directory. This module writes exactly that.
 //!
 //! Implementation: direct archive rewrite via
-//! [`ZipWriter::carry_existing_entry`] for every existing entry
-//! + one [`ZipWriter::write_entry`] for the new marker. Atomic
-//! rename seals it. For small-to-medium archives the cost is
-//! comparable to a full `tzip u`; big-archive callers will want
-//! Phase 5c's resumable marker injection (out of scope here).
+//! [`ZipWriter::carry_existing_entry`] for every existing entry,
+//! plus one [`ZipWriter::write_entry`] for the new marker.
+//! Atomic rename seals it.
+//!
+//! For small-to-medium archives the cost is comparable to a full
+//! `tzip u`; big-archive callers will want Phase 5c's resumable
+//! marker injection (out of scope here).
 
 use anyhow::{anyhow, Context, Result};
 use std::fs::File;

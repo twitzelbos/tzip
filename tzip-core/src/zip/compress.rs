@@ -84,6 +84,12 @@ impl Scratch {
     }
 }
 
+impl Default for Scratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Compress `input` into a fresh `Vec` reusing `scratch.out` as a growing arena.
 ///
 /// The returned `CompressOut.data` steals the scratch buffer; the caller
@@ -148,7 +154,7 @@ fn ppmd(input: &[u8], level: u32) -> Result<Vec<u8>> {
     // alone — but 7-Zip's PPMd decoder validates the stream to its
     // end and errors without the marker, so we always emit it. Costs
     // a handful of bytes per entry.
-    let enc = Ppmd8Encoder::new(out, order, (mem_mb as u32) * 1024 * 1024, restore)
+    let enc = Ppmd8Encoder::new(out, order, mem_mb * 1024 * 1024, restore)
         .map_err(|e| anyhow!("ppmd encoder init (order={order}, mem={mem_mb}MB): {e:?}"))?;
     let mut enc = enc;
     use std::io::Write as _;
@@ -204,7 +210,7 @@ pub const PARALLEL_DEFLATE_THRESHOLD: u64 = 8 * 1024 * 1024;
 pub fn compress_parallel_deflate(input: &[u8], level: u32) -> Result<CompressOut> {
     use flate2::{Compress, Compression, FlushCompress};
 
-    const CHUNK: usize = 1 * 1024 * 1024;
+    const CHUNK: usize = 1024 * 1024;
     let level = level.clamp(0, 9);
     let chunks: Vec<&[u8]> = input.chunks(CHUNK).collect();
     let n_chunks = chunks.len();

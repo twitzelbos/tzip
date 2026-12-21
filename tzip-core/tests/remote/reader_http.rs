@@ -503,7 +503,7 @@ fn http_retry_gives_up_after_max_attempts() {
     // not hung forever.
     let gets = server.range_get_count();
     assert!(
-        gets >= 2 && gets <= 10,
+        (2..=10).contains(&gets),
         "expected a bounded number of retries, not infinite; got {}",
         gets
     );

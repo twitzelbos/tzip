@@ -166,25 +166,25 @@ pub(crate) fn next_segment_numbers(
     for e in existing {
         let n = &e.name;
         if n == crate::nameidx::INDEX_ENTRY_NAME {
-            name_max = name_max.max(0);
+            // Unsegmented sentinel — already counted at seg 0.
         } else if let Some(rest) = n.strip_prefix(".tzip/names.v1.seg") {
             if let Ok(k) = rest.parse::<u32>() {
                 name_max = name_max.max(k);
             }
         } else if n == crate::termidx::INDEX_ENTRY_NAME {
-            term_max = term_max.max(0);
+            // Unsegmented sentinel — already counted at seg 0.
         } else if let Some(rest) = n.strip_prefix(".tzip/terms.v1.seg") {
             if let Ok(k) = rest.parse::<u32>() {
                 term_max = term_max.max(k);
             }
         } else if n == crate::columnar::INDEX_ENTRY_NAME {
-            columnar_max = columnar_max.max(0);
+            // Unsegmented sentinel — already counted at seg 0.
         } else if let Some(rest) = n.strip_prefix(&columnar_seg_prefix) {
             if let Ok(k) = rest.parse::<u32>() {
                 columnar_max = columnar_max.max(k);
             }
         } else if n == pdf_pages_base {
-            pdf_pages_max = pdf_pages_max.max(0);
+            // Unsegmented sentinel — already counted at seg 0.
         } else if let Some(rest) = n.strip_prefix(&pdf_pages_seg_prefix) {
             if let Ok(k) = rest.parse::<u32>() {
                 pdf_pages_max = pdf_pages_max.max(k);
@@ -225,6 +225,7 @@ pub(crate) fn next_segment_numbers(
 /// (`base_idx + k` for the `k`-th name in `seg.names`), so lookups
 /// against the finished archive resolve to the right entry
 /// regardless of how many segments precede this one.
+#[allow(clippy::too_many_arguments)] // Each segment-counter is a distinct CDR-position input; bundling into a struct would just rename the fields.
 pub(crate) fn write_index_segment_entries<W: Write + Seek>(
     zw: &mut ZipWriter<W>,
     seg: &mut IndexSegment,
@@ -1201,6 +1202,9 @@ fn populate_lfh_size(arch: &mut Archive, re: &mut ReadEntry, want_name: String) 
 
 // ── Encoder helpers ────────────────────────────────────────────────────────
 
+// Dedup tuple carries the (map, &mut savings_counter) pair that's
+// inlined at the single call site; a named alias would obscure it.
+#[allow(clippy::type_complexity)]
 pub(crate) fn encode_items_into_writer<W: Write + Seek>(
     opts: &Options,
     items: Vec<WorkItem>,

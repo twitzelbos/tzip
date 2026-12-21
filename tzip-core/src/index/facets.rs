@@ -110,7 +110,7 @@ impl FieldPath {
     /// leaf as owned bytes. Nested non-scalar nodes, missing paths,
     /// or null values return `None` → the builder tallies a
     /// `__missing__` bucket.
-    pub fn lookup<'a>(&self, value: &'a serde_json::Value) -> Option<Vec<u8>> {
+    pub fn lookup(&self, value: &serde_json::Value) -> Option<Vec<u8>> {
         let mut cur = value;
         for seg in &self.0 {
             cur = cur.get(seg)?;

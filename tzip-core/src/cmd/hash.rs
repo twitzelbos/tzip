@@ -172,7 +172,6 @@ pub fn run(args: HashArgs) -> Result<()> {
     let algo = args.algo;
     let json = args.json;
     let verbose = args.verbose;
-    let password = password;
     let spec = args.archive.clone();
     let hashed = AtomicUsize::new(0);
 

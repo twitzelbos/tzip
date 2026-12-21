@@ -165,7 +165,7 @@ fn bare_write_columnar_errors_when_no_base_sidecar() {
     make_corpus(tmp.path(), "b", 3, 500);
     let out = Command::new(tzip_bin())
         .current_dir(tmp.path())
-        .args(&[
+        .args([
             "u",
             "out.zip",
             "b/logs",

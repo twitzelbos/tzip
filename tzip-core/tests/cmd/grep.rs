@@ -351,9 +351,9 @@ fn grep_streaming_match_spans_chunk_boundary() {
     }
     // Inject the pattern inside one long line (no newline for a while).
     let mut long_line: Vec<u8> = b"START".to_vec();
-    long_line.extend(std::iter::repeat(b'a').take(120 * 1024));
+    long_line.extend(std::iter::repeat_n(b'a', 120 * 1024));
     long_line.extend_from_slice(b"NEEDLE");
-    long_line.extend(std::iter::repeat(b'a').take(120 * 1024));
+    long_line.extend(std::iter::repeat_n(b'a', 120 * 1024));
     long_line.push(b'\n');
     body.extend_from_slice(&long_line);
     body.extend_from_slice(b"tail\n");
@@ -792,9 +792,7 @@ fn grep_json_report_trailer_on_incomplete_run() {
         &[],
     );
     let last = stdout
-        .lines()
-        .filter(|l| !l.is_empty())
-        .last()
+        .lines().rfind(|l| !l.is_empty())
         .unwrap_or("");
     assert!(
         last.starts_with(r#"{"report":"#) && last.contains("\"complete\":false"),

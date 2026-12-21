@@ -1,3 +1,9 @@
+// Doc comments in this file use arrow-aligned bullet continuations
+// (`→ action` lines under `* condition` items) to describe the part-
+// sizing rules; the extra indent is deliberate and reads much better
+// than clippy's collapsed 4-space form.
+#![allow(clippy::doc_overindented_list_items)]
+
 //! `tzip u` append + delete modes for `s3://` archives — issues #68, #112.
 //!
 //! The local append path truncates at the old `cd_offset`, writes
@@ -822,14 +828,14 @@ fn multipart_append(
                         eprintln!(
                             "tzip: part #{} already uploaded (resume) — verified {} MiB tail",
                             part_number,
-                            (this_part + 1024 * 1024 - 1) / (1024 * 1024)
+                            this_part.div_ceil(1024 * 1024)
                         );
                     }
                 } else if !quiet {
                     eprintln!(
                         "tzip: part #{} already uploaded (resume) — skipping {} MiB tail",
                         part_number,
-                        (this_part + 1024 * 1024 - 1) / (1024 * 1024)
+                        this_part.div_ceil(1024 * 1024)
                     );
                 }
                 parts.push(CompletedPart {
@@ -841,7 +847,7 @@ fn multipart_append(
                     eprintln!(
                         "tzip: upload-part     #{}  {} MiB (new tail)",
                         part_number,
-                        (this_part + 1024 * 1024 - 1) / (1024 * 1024)
+                        this_part.div_ceil(1024 * 1024)
                     );
                 }
                 let etag = target.upload_part_from_file(
@@ -997,6 +1003,7 @@ fn verify_tail_part_md5(
 /// The CAS story is identical to `multipart_append`: `If-Match` on
 /// `CompleteMultipartUpload` guarantees the live object only
 /// swaps if its ETag still matches what we opened.
+#[allow(clippy::too_many_arguments)] // S3 append path: each arg is a distinct piece of CAS context (target, url, etag, offset, backend, size, temp, tail, quiet).
 fn multipart_append_small_prefix(
     target: &S3Target,
     object_url: &str,
@@ -1059,7 +1066,7 @@ fn multipart_append_small_prefix(
             eprintln!(
                 "tzip: upload-part     #{}  {} MiB (prefix {} + tail {} bytes)",
                 part_number,
-                (part1.len() as u64 + 1024 * 1024 - 1) / (1024 * 1024),
+                (part1.len() as u64).div_ceil(1024 * 1024),
                 cd_offset,
                 tail_for_part1,
             );
@@ -1084,7 +1091,7 @@ fn multipart_append_small_prefix(
                 eprintln!(
                     "tzip: upload-part     #{}  {} MiB (new tail)",
                     part_number,
-                    (this_part + 1024 * 1024 - 1) / (1024 * 1024)
+                    this_part.div_ceil(1024 * 1024)
                 );
             }
             let etag = target.upload_part_from_file(
@@ -1141,6 +1148,7 @@ fn multipart_append_small_prefix(
 /// tail, send one `PutObject` with `If-Match` for the same CAS
 /// semantics. For larger combined bodies see
 /// `multipart_append_small_prefix` (issue #112).
+#[allow(clippy::too_many_arguments)] // Mirrors `multipart_append_small_prefix` but writes via `PutObject`; keep the signature parallel for comparison.
 fn single_put_fallback(
     target: &S3Target,
     object_url: &str,
@@ -1549,7 +1557,7 @@ fn multipart_rebuild_with_deletes(
                 eprintln!(
                     "tzip: upload-part     #{}  {} MiB ({})",
                     *part_number,
-                    (n as u64 + 1024 * 1024 - 1) / (1024 * 1024),
+                    (n as u64).div_ceil(1024 * 1024),
                     label,
                 );
             }

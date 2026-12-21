@@ -97,9 +97,9 @@ pub fn run(opts: JqOpts) -> Result<()> {
         for idx in 0..arch.len() {
             let keep = {
                 let e = arch.entry(idx);
-                if e.name.starts_with(".tzip/") {
-                    false
-                } else if e.name.ends_with('/') && e.uncomp_size == 0 {
+                if e.name.starts_with(".tzip/")
+                    || (e.name.ends_with('/') && e.uncomp_size == 0)
+                {
                     false
                 } else {
                     matches_include(&e.name, &include)
@@ -182,7 +182,6 @@ fn run_archive_parallel(
             let raw_output = opts.raw_output;
             let verbose = opts.verbose;
             let out = &out;
-            let total_scanned = total_scanned;
             let report = report.clone();
             let worker_hint = worker_hint.clone();
             let handle = scope.spawn(move || -> Result<()> {

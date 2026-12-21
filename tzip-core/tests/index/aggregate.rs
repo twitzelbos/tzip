@@ -175,7 +175,7 @@ fn aggregate_without_facet_errors_clearly() {
     run(tmp.path(), &["create", "out.zip", "logs", "-m", "deflate", "-q"]);
     let bogus = Command::new(tzip_bin())
         .current_dir(tmp.path())
-        .args(&["aggregate", "--by", "status_code", "out.zip"])
+        .args(["aggregate", "--by", "status_code", "out.zip"])
         .output()
         .unwrap();
     assert!(!bogus.status.success(), "aggregate on an un-faceted archive must fail cleanly");
@@ -339,9 +339,7 @@ fn aggregate_json_emits_trailing_report_when_incomplete() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     let last = stdout
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .last()
+        .lines().rfind(|l| !l.trim().is_empty())
         .unwrap_or_default();
     assert!(
         last.starts_with("{\"report\":"),

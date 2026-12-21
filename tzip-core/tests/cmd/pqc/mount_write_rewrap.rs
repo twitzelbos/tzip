@@ -75,7 +75,7 @@ fn keygen_recipient(dir: &Path, prefix: &str) -> (PathBuf, PathBuf) {
 
 fn cat_body_identity(archive: &Path, name: &str, identity: &Path) -> Vec<u8> {
     let out = Command::new(tzip_bin())
-        .args(&[
+        .args([
             "cat",
             "--identity",
             identity.to_str().unwrap(),

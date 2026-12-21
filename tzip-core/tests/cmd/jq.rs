@@ -94,7 +94,7 @@ fn raw_output_strips_string_quotes() {
     let text = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<&str> = text.lines().collect();
     assert!(
-        lines.iter().any(|l| *l == "alice"),
+        lines.contains(&"alice"),
         "raw output should include bare `alice`: {:?}",
         lines
     );
@@ -299,7 +299,7 @@ fn bad_filter_errors_out_cleanly() {
     );
     let out = Command::new(tzip_bin())
         .current_dir(tmp.path())
-        .args(&["jq", "{ this is not valid jq", "out.zip"])
+        .args(["jq", "{ this is not valid jq", "out.zip"])
         .output()
         .expect("run tzip");
     assert!(!out.status.success(), "bad filter should fail");

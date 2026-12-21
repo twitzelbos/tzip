@@ -90,7 +90,7 @@ fn tail_added_returns_last_n_by_cdr_position() {
     let expected: Vec<&String> = all_names.iter().rev().take(3).collect();
     for name in &got {
         assert!(
-            expected.iter().any(|e| *e == name),
+            expected.contains(&name),
             "tail returned {} but it wasn't in the last 3 CDR entries {:?}",
             name,
             expected

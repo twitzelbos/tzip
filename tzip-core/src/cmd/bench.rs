@@ -179,11 +179,12 @@ fn generate_synthetic_corpus(root: &Path, quick: bool) -> Result<u64> {
     let mut rng = SplitMix64::new(0xA5A5_5A5A_1234_5678);
     let mut total: u64 = 0;
 
+    #[allow(clippy::type_complexity)] // Three homogeneous slice-of-(count,size) tuples read once below.
     let (text_spec, binary_spec, json_spec): (&[(usize, usize)], &[(usize, usize)], &[(usize, usize)]) =
         if quick {
             (
                 &[(8, 4 * 1024), (4, 64 * 1024), (1, 512 * 1024)],
-                &[(2, 256 * 1024), (1, 1 * 1024 * 1024)],
+                &[(2, 256 * 1024), (1, 1024 * 1024)],
                 &[(16, 2 * 1024)],
             )
         } else {
@@ -779,7 +780,7 @@ fn emit_table(results: &[BenchResult]) {
         for r in rows {
             let size = r
                 .output_size
-                .map(|s| format_bytes(s))
+                .map(format_bytes)
                 .unwrap_or_default();
             let ratio = r
                 .ratio

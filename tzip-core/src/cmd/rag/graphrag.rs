@@ -116,6 +116,18 @@ pub struct GraphragIngestArgs {
     /// visibility into a long-running LLM pipeline).
     #[arg(short = 'q', long)]
     pub quiet: bool,
+
+    /// Skip the LLM-driven ingest when the archive's current chunks
+    /// set exactly matches the chunks that fed the prior
+    /// `tzip graphrag ingest` run (determined via
+    /// `.tzip/graphrag/documents.v1.parquet`). On any chunk-set
+    /// delta, bail with a clear message — merging into existing
+    /// entities/relationships/communities requires a schema-aware
+    /// merge the current increment doesn't yet implement. When no
+    /// prior sidecar exists, falls through to a full ingest with a
+    /// `no prior sidecar` note.
+    #[arg(long)]
+    pub incremental: bool,
 }
 
 /// Entry point — dispatches on the subsubcommand.
@@ -174,6 +186,44 @@ fn run_ingest(args: GraphragIngestArgs) -> Result<()> {
             chunks.len(),
             args.archive
         );
+    }
+
+    if args.incremental {
+        match read_prior_graphrag_chunk_ids(&args.archive, &args.identity)? {
+            None => {
+                if !args.quiet {
+                    eprintln!(
+                        "tzip graphrag --incremental: no prior graphrag sidecar in {}; \
+                         running full ingest",
+                        args.archive
+                    );
+                }
+                // fall through to the full-ingest path below
+            }
+            Some(prior_ids) => {
+                let current_ids: std::collections::HashSet<String> =
+                    chunks.iter().map(|c| c.chunk_id.clone()).collect();
+                let added = current_ids.difference(&prior_ids).count();
+                let removed = prior_ids.difference(&current_ids).count();
+                if added == 0 && removed == 0 {
+                    if !args.quiet {
+                        eprintln!(
+                            "tzip graphrag --incremental: no chunk-set changes \
+                             ({} chunks match prior run); skipping LLM calls",
+                            current_ids.len()
+                        );
+                    }
+                    return Ok(());
+                }
+                bail!(
+                    "tzip graphrag --incremental: chunk-set drift detected \
+                     (added={added}, removed={removed}). Merging into existing \
+                     entities/relationships/communities requires a schema-aware \
+                     merge that is not yet implemented. Re-run without \
+                     --incremental to rebuild the graphrag sidecars from scratch."
+                );
+            }
+        }
     }
 
     // Stage the pipeline: write per-chunk .txt inputs + settings.yaml
@@ -458,3 +508,41 @@ fn graphrag_update_options(
 }
 
 use crate::options::Options;
+
+/// Read the chunk_ids column from the archive's prior
+/// `.tzip/graphrag/documents.v1.parquet`. Returns `Ok(None)` when no
+/// such sidecar exists (first-time incremental run). The documents
+/// parquet's `title` column was staged as `<chunk_id>.txt`, which
+/// `read_chunk_ids_from_documents_bytes` strips.
+fn read_prior_graphrag_chunk_ids(
+    archive: &str,
+    identity: &[PathBuf],
+) -> Result<Option<std::collections::HashSet<String>>> {
+    use crate::reader;
+
+    let opened = reader::open_archive(archive)
+        .with_context(|| format!("tzip graphrag --incremental: open archive {archive}"))?;
+    let mut arch = opened.into_archive();
+
+    let sidecar = ".tzip/graphrag/documents.v1.parquet";
+    let idx = match arch.iter_entries().position(|e| e.name == sidecar) {
+        Some(i) => i,
+        None => return Ok(None),
+    };
+
+    let identities: Vec<crate::pqc::HybridIdentity> = identity
+        .iter()
+        .map(|p| crate::pqc::read_hybrid_priv_file(p))
+        .collect::<Result<_>>()
+        .context("tzip graphrag --incremental: load --identity key(s)")?;
+    let identities_opt: Option<&[crate::pqc::HybridIdentity]> =
+        if identities.is_empty() { None } else { Some(&identities) };
+
+    let mut bytes: Vec<u8> = Vec::new();
+    arch.stream_entry_to_with_identities(idx, None, identities_opt, &mut bytes)
+        .context("tzip graphrag --incremental: decompress prior documents sidecar")?;
+
+    let ids = tzip_rag::graphrag::read_chunk_ids_from_documents_bytes(&bytes)
+        .context("tzip graphrag --incremental: parse prior documents parquet")?;
+    Ok(Some(ids))
+}

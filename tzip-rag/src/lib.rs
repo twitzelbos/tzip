@@ -26,8 +26,10 @@ pub mod embed;
 pub mod store;
 pub mod graphrag;
 pub mod query;
+pub mod incremental;
 
 pub use uri::{ArchiveRef, TzipUri, UriError};
+pub use incremental::{diff, ChunkDelta, ChunkId};
 pub use chunk::{
     chunk_entry, finalize_chunks, pick_format, Chunk, ChunkConfig, ChunkFormat, ChunkInput,
     ChunkMeta, RawChunk,

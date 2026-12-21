@@ -35,7 +35,7 @@ use std::path::PathBuf;
 
 use tzip_rag::{
     write_vectors_parquet, ApiEmbedder, Chunk, Embedder, Embedding, MockEmbedder, TzipUri,
-    VectorsParquetMeta,
+    VectorIndex, VectorsParquetMeta,
 };
 
 use crate::chunk_cmd::{ChunkArgs, ChunkFormatArg};
@@ -118,6 +118,15 @@ pub struct EmbedArgs {
     /// Quiet: suppress stderr progress / summary.
     #[arg(short = 'q', long)]
     pub quiet: bool,
+
+    /// Incremental mode: read the archive's existing
+    /// `.tzip/vectors.v1.parquet`, reuse embeddings whose chunk_id is
+    /// still in the current chunk set, encode only new chunks, drop
+    /// rows for deleted chunks. Fails if the embedder model doesn't
+    /// match the existing sidecar's `tzip.model` metadata (rebuild
+    /// without `--incremental` to switch models).
+    #[arg(long)]
+    pub incremental: bool,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -155,8 +164,12 @@ pub fn run(args: EmbedArgs) -> Result<()> {
         return Ok(());
     }
 
-    // Embed in batches, preserving chunk order.
-    let embeddings = embed_all(embedder.as_ref(), &chunks, args.batch_size, args.quiet)?;
+    // Incremental: carry forward unchanged embeddings; encode only new chunks.
+    let embeddings = if args.incremental {
+        embed_incremental(&args, embedder.as_ref(), &chunks)?
+    } else {
+        embed_all(embedder.as_ref(), &chunks, args.batch_size, args.quiet)?
+    };
 
     let meta = VectorsParquetMeta {
         archive_sha256: archive_sha.clone().unwrap_or_default(),
@@ -239,6 +252,7 @@ fn inline_chunk(args: &EmbedArgs) -> Result<(Option<String>, Vec<Chunk>)> {
         with_manifest: false,
         identity: args.identity.clone(),
         quiet: true,
+        incremental: false,
     };
 
     chunk::run(chunk_args).context("tzip embed: inline chunking failed")?;
@@ -330,6 +344,145 @@ fn embed_all(
         }
     }
     Ok(out)
+}
+
+/// Incremental embed path. Reads the archive's current
+/// `.tzip/vectors.v1.parquet` (empty set if absent), carries vectors
+/// whose chunk_id is still in `chunks`, encodes only new chunks,
+/// drops stale rows. Preserves chunk order from `chunks`.
+fn embed_incremental(
+    args: &EmbedArgs,
+    embedder: &dyn Embedder,
+    chunks: &[Chunk],
+) -> Result<Vec<Embedding>> {
+    use std::collections::HashMap;
+
+    // Load the prior sidecar from inside the archive. Absent sidecar
+    // is legitimate first-time-incremental and means everything is new.
+    let prior = read_existing_vectors_sidecar(&args.archive, &args.identity)?;
+
+    // Model-match check: incremental assumes caller intends to continue
+    // with the same embedder. Switching models mid-stream would leave
+    // a mixed sidecar where cosine comparison across rows is
+    // meaningless.
+    if let Some(p) = &prior {
+        if p.model != embedder.model() {
+            bail!(
+                "tzip embed --incremental: existing sidecar was built with model '{}' \
+                 but current embedder is '{}'. Re-run without --incremental to rebuild.",
+                p.model,
+                embedder.model()
+            );
+        }
+    }
+
+    // Build a map chunk_id → (source_uri, vector) from the prior sidecar.
+    let prior_map: HashMap<String, (String, Vec<f32>)> = match &prior {
+        Some(p) => {
+            let mut m = HashMap::with_capacity(p.len());
+            for i in 0..p.len() {
+                let row = p.row(i);
+                m.insert(
+                    row.chunk_id.clone(),
+                    (row.source_uri.clone(), p.vector(i).to_vec()),
+                );
+            }
+            m
+        }
+        None => HashMap::new(),
+    };
+
+    // Split current chunks into (reused, to_encode) preserving order.
+    let model = embedder.model().to_string();
+    let mut reused: Vec<Embedding> = Vec::new();
+    let mut to_encode: Vec<&Chunk> = Vec::new();
+    let mut order: Vec<EmbedOrigin> = Vec::with_capacity(chunks.len());
+    for c in chunks {
+        if let Some((prior_uri, vec)) = prior_map.get(&c.id) {
+            // Carry forward. Use the current chunk's source URI so
+            // provenance reflects the current archive SHA; the vector
+            // is the embedding (doesn't depend on URI).
+            let _ = prior_uri;
+            let source = TzipUri::parse(&c.source)
+                .with_context(|| format!("tzip embed --incremental: parse source URI '{}'", c.source))?;
+            reused.push(Embedding {
+                chunk_id: c.id.clone(),
+                source,
+                vector: vec.clone(),
+                model: model.clone(),
+            });
+            order.push(EmbedOrigin::Reused(reused.len() - 1));
+        } else {
+            to_encode.push(c);
+            order.push(EmbedOrigin::New(to_encode.len() - 1));
+        }
+    }
+
+    let n_reused = reused.len();
+    let n_new = to_encode.len();
+    let n_dropped = prior_map
+        .keys()
+        .filter(|k| !chunks.iter().any(|c| &c.id == *k))
+        .count();
+
+    // Encode new chunks in the usual batched way.
+    let encoded = if to_encode.is_empty() {
+        Vec::new()
+    } else {
+        let encode_input: Vec<Chunk> = to_encode.iter().map(|c| (*c).clone()).collect();
+        embed_all(embedder, &encode_input, args.batch_size, args.quiet)?
+    };
+
+    // Stitch reused + encoded back into chunk order via the `order` map.
+    let mut out: Vec<Embedding> = Vec::with_capacity(chunks.len());
+    for o in &order {
+        match o {
+            EmbedOrigin::Reused(i) => out.push(reused[*i].clone()),
+            EmbedOrigin::New(i) => out.push(encoded[*i].clone()),
+        }
+    }
+
+    if !args.quiet {
+        eprintln!(
+            "tzip embed --incremental: reused {} embeddings, encoded {} new, dropped {} stale",
+            n_reused, n_new, n_dropped
+        );
+    }
+
+    Ok(out)
+}
+
+enum EmbedOrigin {
+    Reused(usize),
+    New(usize),
+}
+
+/// Read the archive's existing `.tzip/vectors.v1.parquet`, if any.
+/// Returns `None` when the sidecar is absent (fresh archive).
+fn read_existing_vectors_sidecar(
+    archive: &str,
+    identity: &[PathBuf],
+) -> Result<Option<VectorIndex>> {
+    let opened = crate::reader::open_archive(archive)
+        .with_context(|| format!("tzip embed --incremental: open {archive}"))?;
+    let mut arch = opened.into_archive();
+    let idx = match arch.iter_entries().position(|e| e.name == VECTORS_SIDECAR_NAME) {
+        Some(i) => i,
+        None => return Ok(None),
+    };
+    let identities: Vec<crate::pqc::HybridIdentity> = identity
+        .iter()
+        .map(|p| crate::pqc::read_hybrid_priv_file(p))
+        .collect::<Result<_>>()
+        .context("tzip embed --incremental: load --identity key(s)")?;
+    let identities_opt: Option<&[crate::pqc::HybridIdentity]> =
+        if identities.is_empty() { None } else { Some(&identities) };
+    let mut body: Vec<u8> = Vec::new();
+    arch.stream_entry_to_with_identities(idx, None, identities_opt, &mut body)
+        .context("tzip embed --incremental: decompress prior sidecar")?;
+    let index = VectorIndex::load_bytes(body)
+        .context("tzip embed --incremental: parse prior sidecar as parquet")?;
+    Ok(Some(index))
 }
 
 fn write_to_file(

@@ -382,3 +382,157 @@ fn graphrag_ingest_rejects_remote_archive() {
         "err rejects remote: {err}"
     );
 }
+
+/// Helper: extract the chunks sidecar from the archive to a local
+/// file at `.tzip/chunks.v1.jsonl` (relative to cwd). Used to work
+/// around the current `--with-manifest` sync side-effect that drops
+/// pre-existing `.tzip/` sidecars across successive injections.
+fn save_chunks_sidecar_locally(cwd: &Path, archive: &str) {
+    fs::create_dir_all(cwd.join(".tzip")).unwrap();
+    let out = Command::new(tzip_bin())
+        .current_dir(cwd)
+        .args(["cat", archive, ".tzip/chunks.v1.jsonl"])
+        .output()
+        .expect("cat chunks sidecar");
+    assert!(out.status.success(), "cat chunks: {:?}", out.stderr);
+    fs::write(cwd.join(".tzip/chunks.v1.jsonl"), out.stdout).unwrap();
+}
+
+/// `tzip graphrag ingest --incremental` on an archive whose chunks
+/// haven't changed since the prior ingest should skip the LLM
+/// invocation entirely and emit the "no chunk-set changes" line.
+#[test]
+fn graphrag_incremental_noop_skips_subprocess() {
+    if !pyarrow_available() {
+        eprintln!("skipping: pyarrow not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    fs::write(cwd.join("a.txt"), "Alice met Bob at the library.\n").unwrap();
+    fs::write(cwd.join("b.txt"), "Charlie read a book.\n").unwrap();
+
+    let (ok, _, err) = run(cwd, &["create", "out.zip", "a.txt", "b.txt", "-m", "store", "-q"]);
+    assert!(ok, "create: {err}");
+    let (ok, _, err) = run(cwd, &["chunk", "out.zip", "--with-manifest", "--quiet"]);
+    assert!(ok, "chunk: {err}");
+
+    // Cache the chunks sidecar locally — baseline graphrag ingest's
+    // `tzip u`-based injection drops it from the archive.
+    save_chunks_sidecar_locally(cwd, "out.zip");
+
+    let stub = cwd.join("graphrag-stub.py");
+    write_graphrag_stub(&stub);
+
+    let (ok, _, err) = run(
+        cwd,
+        &[
+            "graphrag", "ingest", "out.zip",
+            "--llm-url", "https://not-used.example.com/v1",
+            "--llm-model", "stub-model",
+            "--graphrag-bin", stub.to_str().unwrap(),
+            "--quiet",
+        ],
+    );
+    assert!(ok, "baseline ingest: {err}");
+
+    // Re-inject chunks sidecar (preserves graphrag sidecars).
+    let (ok, _, err) = run(cwd, &["u", "out.zip", ".tzip/chunks.v1.jsonl", "-q"]);
+    assert!(ok, "re-inject chunks sidecar: {err}");
+
+    // Replace stub with one that exits non-zero — proves the
+    // incremental path never calls it.
+    fs::write(&stub, "#!/bin/sh\necho stub-should-not-run >&2\nexit 7\n").unwrap();
+    let mut perm = fs::metadata(&stub).unwrap().permissions();
+    perm.set_mode(0o755);
+    fs::set_permissions(&stub, perm).unwrap();
+
+    let (ok, _, err) = run(
+        cwd,
+        &[
+            "graphrag", "ingest", "out.zip",
+            "--llm-url", "https://not-used.example.com/v1",
+            "--llm-model", "stub-model",
+            "--graphrag-bin", stub.to_str().unwrap(),
+            "--incremental",
+        ],
+    );
+    assert!(ok, "incremental no-op must succeed: {err}");
+    assert!(
+        err.contains("no chunk-set changes") && err.contains("skipping LLM calls"),
+        "stderr missing noop diagnostic: {err}"
+    );
+    assert!(
+        !err.contains("stub-should-not-run"),
+        "stub was invoked despite noop: {err}"
+    );
+}
+
+/// `tzip graphrag ingest --incremental` on an archive whose chunks
+/// set has drifted (new entry added) must bail with a clear
+/// chunk-set-drift message rather than attempting a merge.
+#[test]
+fn graphrag_incremental_drift_bails() {
+    if !pyarrow_available() {
+        eprintln!("skipping: pyarrow not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    fs::write(cwd.join("a.txt"), "Alice met Bob at the library.\n").unwrap();
+
+    let (ok, _, err) = run(cwd, &["create", "out.zip", "a.txt", "-m", "store", "-q"]);
+    assert!(ok, "create: {err}");
+    let (ok, _, err) = run(cwd, &["chunk", "out.zip", "--with-manifest", "--quiet"]);
+    assert!(ok, "chunk: {err}");
+
+    let stub = cwd.join("graphrag-stub.py");
+    write_graphrag_stub(&stub);
+
+    let (ok, _, err) = run(
+        cwd,
+        &[
+            "graphrag", "ingest", "out.zip",
+            "--llm-url", "https://not-used.example.com/v1",
+            "--llm-model", "stub-model",
+            "--graphrag-bin", stub.to_str().unwrap(),
+            "--quiet",
+        ],
+    );
+    assert!(ok, "baseline ingest: {err}");
+
+    // Add a new entry via `tzip u` (preserves graphrag sidecars).
+    fs::write(cwd.join("c.txt"), "Dave appeared in the plot.\n").unwrap();
+    let (ok, _, err) = run(cwd, &["u", "out.zip", "c.txt", "-q"]);
+    assert!(ok, "tzip u: {err}");
+
+    // Produce the current chunks sidecar to a local file (doesn't
+    // modify archive) — reflects {a,b,c} chunks post-c.txt. Then
+    // `tzip u` it into the archive at `.tzip/chunks.v1.jsonl` without
+    // using `--with-manifest`, so the graphrag sidecars stay put.
+    fs::create_dir_all(cwd.join(".tzip")).unwrap();
+    let (ok, _, err) = run(
+        cwd,
+        &["chunk", "out.zip", "-o", ".tzip/chunks.v1.jsonl", "-q"],
+    );
+    assert!(ok, "chunk to local file: {err}");
+    let (ok, _, err) = run(cwd, &["u", "out.zip", ".tzip/chunks.v1.jsonl", "-q"]);
+    assert!(ok, "tzip u chunks sidecar: {err}");
+
+    let (ok, _, err) = run(
+        cwd,
+        &[
+            "graphrag", "ingest", "out.zip",
+            "--llm-url", "https://not-used.example.com/v1",
+            "--llm-model", "stub-model",
+            "--graphrag-bin", stub.to_str().unwrap(),
+            "--incremental",
+        ],
+    );
+    assert!(!ok, "expected drift bail, got success: {err}");
+    assert!(
+        err.contains("chunk-set drift detected")
+            && err.contains("without --incremental"),
+        "stderr missing drift diagnostic: {err}"
+    );
+}

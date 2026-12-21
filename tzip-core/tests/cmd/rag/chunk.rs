@@ -144,3 +144,94 @@ fn chunk_is_deterministic_across_runs() {
     assert_eq!(lines_a[0]["schema"], lines_b[0]["schema"]);
     assert_eq!(lines_a[0]["archive_ref"], lines_b[0]["archive_ref"]);
 }
+
+/// `tzip chunk --with-manifest --incremental` on an archive whose
+/// chunks haven't changed should report added=0, removed=0,
+/// unchanged=N in the header's `incremental_delta` block.
+#[test]
+fn chunk_incremental_noop_reports_zero_delta() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    fs::write(cwd.join("a.txt"), b"content of a that gets chunked\n").unwrap();
+    fs::write(cwd.join("b.txt"), b"content of b for incremental test\n").unwrap();
+
+    let (ok, _, err) = run(cwd, &["create", "arch.zip", "a.txt", "b.txt", "-q"]);
+    assert!(ok, "create: {err}");
+
+    let (ok, _, err) = run(cwd, &["chunk", "arch.zip", "--with-manifest", "-q"]);
+    assert!(ok, "chunk 1: {err}");
+
+    // Re-run with --incremental against the unchanged archive.
+    let (ok, _stdout, err) = run(
+        cwd,
+        &["chunk", "arch.zip", "--with-manifest", "--incremental"],
+    );
+    assert!(ok, "chunk --incremental: {err}");
+    assert!(
+        err.contains("added=0 removed=0"),
+        "stderr missing zero-delta diagnostic: {err}"
+    );
+
+    // Cat the updated sidecar and verify the header carries an
+    // `incremental_delta` block with zero counts.
+    let (ok, cat_out, err) = run(cwd, &["cat", "arch.zip", ".tzip/chunks.v1.jsonl"]);
+    assert!(ok, "cat sidecar: {err}");
+    let lines = parse_jsonl(&cat_out);
+    let header = &lines[0];
+    let delta = &header["incremental_delta"];
+    assert!(!delta.is_null(), "header missing incremental_delta: {header}");
+    assert_eq!(delta["added"], 0);
+    assert_eq!(delta["removed"], 0);
+    assert!(delta["unchanged"].as_u64().unwrap() >= 2);
+}
+
+/// `tzip chunk --incremental` after an entry has been added to the
+/// archive should report that entry's chunk as newly added while
+/// pre-existing entries stay in `unchanged`.
+///
+/// NOTE: `tzip u --delete` rewalks the cwd and strips any archive
+/// entry whose name isn't present on disk, which includes `.tzip/`
+/// sidecars — so the removal flank of the delta can't be tested
+/// through the `tzip u` CLI without workaround. The `removed`
+/// bucket is independently covered by the chunk-set diff unit tests
+/// in `tzip-rag::incremental`.
+#[test]
+fn chunk_incremental_detects_added_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    fs::write(cwd.join("keep.txt"), b"this file stays identical across runs\n").unwrap();
+    fs::write(cwd.join("other.txt"), b"another file that also stays unchanged\n").unwrap();
+
+    let (ok, _, err) = run(cwd, &["create", "arch.zip", "keep.txt", "other.txt", "-q"]);
+    assert!(ok, "create: {err}");
+
+    let (ok, _, err) = run(cwd, &["chunk", "arch.zip", "--with-manifest", "-q"]);
+    assert!(ok, "chunk baseline: {err}");
+
+    // Add a new entry via `tzip u`; this preserves the sidecar.
+    fs::write(cwd.join("add.txt"), b"brand new chunk that wasn't in prior run\n").unwrap();
+    let (ok, _, err) = run(cwd, &["u", "arch.zip", "add.txt", "-q"]);
+    assert!(ok, "tzip u add: {err}");
+
+    let (ok, _stdout, err) = run(
+        cwd,
+        &["chunk", "arch.zip", "--with-manifest", "--incremental"],
+    );
+    assert!(ok, "chunk --incremental: {err}");
+    assert!(
+        err.contains("added=1") && err.contains("unchanged="),
+        "stderr missing expected delta: {err}"
+    );
+
+    let (ok, cat_out, err) = run(cwd, &["cat", "arch.zip", ".tzip/chunks.v1.jsonl"]);
+    assert!(ok, "cat sidecar: {err}");
+    let lines = parse_jsonl(&cat_out);
+    let delta = &lines[0]["incremental_delta"];
+    assert!(!delta.is_null(), "no incremental_delta: {}", lines[0]);
+    assert_eq!(delta["added"].as_u64().unwrap(), 1, "added mismatch: {delta}");
+    assert!(
+        delta["unchanged"].as_u64().unwrap() >= 2,
+        "expected unchanged>=2, got {delta}"
+    );
+    assert_eq!(delta["removed"].as_u64().unwrap(), 0, "removed should be 0: {delta}");
+}

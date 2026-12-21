@@ -274,6 +274,35 @@ fn column_as_string<'a>(
         .ok_or_else(|| anyhow!("{table}.{name} is not a utf8 string column"))
 }
 
+/// Read the chunk_ids that fed a prior `graphrag ingest` run out of
+/// its documents parquet. Used by `--incremental` to detect whether
+/// the archive's current chunks set has drifted from the one a prior
+/// graphrag run covered. The documents parquet's `title` column is
+/// the staged filename (`<chunk_id>.txt`); we strip the suffix.
+pub fn read_chunk_ids_from_documents_bytes(bytes: &[u8]) -> Result<std::collections::HashSet<String>> {
+    use arrow_array::Array;
+    use bytes::Bytes;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(bytes))
+        .context("open documents parquet")?
+        .build()
+        .context("build documents reader")?;
+
+    let mut out: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for batch in reader {
+        let batch = batch.context("read documents batch")?;
+        let title_arr = column_as_string(&batch, "title", "documents")?;
+        for i in 0..batch.num_rows() {
+            if title_arr.is_null(i) {
+                continue;
+            }
+            out.insert(title_arr.value(i).trim_end_matches(".txt").to_string());
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

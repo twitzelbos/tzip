@@ -239,6 +239,7 @@ fn inline_chunk(args: &EmbedArgs) -> Result<(Option<String>, Vec<Chunk>)> {
         with_manifest: false,
         identity: args.identity.clone(),
         quiet: true,
+        incremental: false,
     };
 
     chunk::run(chunk_args).context("tzip embed: inline chunking failed")?;

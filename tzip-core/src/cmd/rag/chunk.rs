@@ -92,6 +92,16 @@ pub struct ChunkArgs {
     /// Quiet: suppress stderr progress / summary line.
     #[arg(short = 'q', long)]
     pub quiet: bool,
+
+    /// Incremental mode: read the archive's existing `.tzip/chunks.v1.jsonl`
+    /// (if any), compare by chunk id, emit a delta header reporting
+    /// (added, removed, unchanged) counts to the output. The sidecar
+    /// itself always contains the full current chunk set — removed
+    /// chunks are naturally absent. Downstream `tzip embed --incremental`
+    /// and `tzip graphrag ingest --incremental` read the delta header
+    /// to decide what to reuse vs re-encode.
+    #[arg(long)]
+    pub incremental: bool,
 }
 
 /// clap mirror of `tzip_rag::ChunkFormat` — same shape, lives here so
@@ -127,6 +137,23 @@ pub struct RunHeader {
     pub source_archive_sha256: Option<String>,
     pub args: serde_json::Value,
     pub tzip_version: &'static str,
+    /// Set only when `--incremental` ran. Counts of chunks added /
+    /// removed / unchanged relative to the prior sidecar. Downstream
+    /// subcommands with `--incremental` read this to avoid repeating
+    /// the diff. Absent on full (non-incremental) runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incremental_delta: Option<IncrementalDeltaHeader>,
+}
+
+/// Compact delta summary for the run header. Full `removed` id list
+/// lets `embed --incremental` drop stale rows without re-diffing.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct IncrementalDeltaHeader {
+    pub added: usize,
+    pub removed: usize,
+    pub unchanged: usize,
+    /// Ids that were present in the prior sidecar but not in this run.
+    pub removed_ids: Vec<String>,
 }
 
 pub fn run(args: ChunkArgs) -> Result<()> {
@@ -209,6 +236,28 @@ pub fn run(args: ChunkArgs) -> Result<()> {
         all_chunks.extend(chunks);
     }
 
+    // Incremental diff against the prior sidecar, if any.
+    let incremental_delta = if args.incremental {
+        let prev = read_existing_chunks_sidecar(&mut arch, identities_opt)
+            .context("tzip chunk --incremental: read prior .tzip/chunks.v1.jsonl")?;
+        let delta = tzip_rag::diff(&prev, &all_chunks);
+        let (added, removed, unchanged) = delta.counts();
+        if !args.quiet {
+            eprintln!(
+                "tzip chunk --incremental: added={} removed={} unchanged={}",
+                added, removed, unchanged
+            );
+        }
+        Some(IncrementalDeltaHeader {
+            added,
+            removed,
+            unchanged,
+            removed_ids: delta.removed,
+        })
+    } else {
+        None
+    };
+
     // Build the run header.
     let header = RunHeader {
         schema: "tzip-chunks",
@@ -228,8 +277,10 @@ pub fn run(args: ChunkArgs) -> Result<()> {
             "exclude": args.exclude,
             "pdf_pages": args.pdf_pages,
             "with_manifest": args.with_manifest,
+            "incremental": args.incremental,
         }),
         tzip_version: env!("CARGO_PKG_VERSION"),
+        incremental_delta,
     };
 
     if args.with_manifest {
@@ -419,6 +470,37 @@ fn decompress_entry(
     arch.stream_entry_to_with_identities(idx, None, identities, &mut buf)
         .with_context(|| format!("decompress entry {idx}"))?;
     Ok(buf)
+}
+
+/// Read the archive's existing `.tzip/chunks.v1.jsonl` sidecar — the
+/// prior state `--incremental` diffs against. Absent sidecar returns
+/// an empty vec (first-time incremental run against a fresh archive
+/// is a legitimate case, treated as "everything added").
+pub(crate) fn read_existing_chunks_sidecar(
+    arch: &mut crate::zipreader::Archive,
+    identities: Option<&[crate::pqc::HybridIdentity]>,
+) -> Result<Vec<Chunk>> {
+    let idx = match arch.iter_entries().position(|e| e.name == CHUNKS_SIDECAR_NAME) {
+        Some(i) => i,
+        None => return Ok(Vec::new()),
+    };
+    let bytes = decompress_entry(arch, idx, identities)?;
+    let text = std::str::from_utf8(&bytes)
+        .context("prior chunks sidecar is not valid UTF-8")?;
+    let mut lines = text.lines();
+    // First line is the run header — skip (we don't need it for diffing).
+    let _ = lines.next();
+    let mut out = Vec::new();
+    for (lineno, line) in lines.enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let c: Chunk = serde_json::from_str(line).with_context(|| {
+            format!("parse chunk line {} of prior sidecar", lineno + 2)
+        })?;
+        out.push(c);
+    }
+    Ok(out)
 }
 
 /// PDF chunking path. When the `pdf-metadata` feature is on, we

@@ -849,6 +849,16 @@ fn run_update_append(
 
 // ── Rebuild mode ───────────────────────────────────────────────────────────
 
+/// `.tzip/*` sidecars that reference their rows by content (chunk id,
+/// entity name, BLAKE3 hash) rather than by CDR offset. These stay valid
+/// after a rebuild shifts entry offsets, so `run_update_rebuild` carries
+/// them through instead of dropping them alongside term/facet/columnar
+/// indices.
+fn is_rebuild_safe_rag_sidecar(name: &str) -> bool {
+    matches!(name, ".tzip/chunks.v1.jsonl" | ".tzip/vectors.v1.parquet")
+        || name.starts_with(".tzip/graphrag/")
+}
+
 fn run_update_rebuild(
     opts: &Options,
     mut arch: Archive,
@@ -880,6 +890,9 @@ fn run_update_rebuild(
     let mut dropped_stale_other = false;
     kept.retain(|e| {
         if !e.name.starts_with(".tzip/") {
+            return true;
+        }
+        if is_rebuild_safe_rag_sidecar(&e.name) {
             return true;
         }
         if e.name == crate::nameidx::INDEX_ENTRY_NAME

@@ -27,6 +27,12 @@ pub mod update_s3;
 pub mod update_http;
 #[path = "update/rewrap.rs"]
 pub mod update_rewrap;
+// #265: scheme-aware `--with-manifest` sidecar injection for
+// `tzip chunk/embed/graphrag ingest`. Factored out of the three
+// RAG cmd files so one dispatch body routes local / s3:// / http(s)://.
+#[cfg(feature = "rag")]
+#[path = "update/remote_sidecar.rs"]
+pub mod update_remote_sidecar;
 
 // ── OS / platform (`src/platform/mod.rs` is the base platform module) ─────
 pub mod platform;

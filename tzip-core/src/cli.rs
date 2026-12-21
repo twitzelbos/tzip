@@ -8,14 +8,14 @@ pub use crate::options::{resolve_password, Options, UserSetFlags};
 
 // Subcommand Args defined alongside their command modules per #234, to keep cli.rs under deslop-please's `long-file` cap.
 pub use crate::keygen::{KeygenArgs, KeyringArgs};
+pub use crate::query_cli::{QueryArgs, QueryFormatArg};
 pub use crate::sign::{SignArgs, SignOptions};
-pub use crate::sql_cli::{SqlArgs, SqlFormatArg};
 #[cfg(feature = "rag")]
 pub use crate::{chunk_cmd::{ChunkArgs, ChunkFormatArg}, embed_cmd::{EmbedArgs, EmbedderKindArg}, resolve_cmd::ResolveArgs};
 #[cfg(feature = "rag")]
 pub use crate::graphrag_cmd::{GraphragArgs, GraphragCmd, GraphragIngestArgs};
 #[cfg(feature = "rag")]
-pub use crate::query_cmd::{OutputFormatArg, QueryArgs, QueryModeArg};
+pub use crate::ask_cmd::{AskArgs, AskModeArg, OutputFormatArg};
 
 impl UserSetFlags {
     /// Call with the matches of the `create` or `u` subcommand.
@@ -102,11 +102,8 @@ pub enum Cmd {
     #[command(alias = "agg")]
     Aggregate(AggregateArgs),
 
-    /// SQL over the columnar sidecar via system `duckdb` (needed on
-    /// PATH). Renamed from `tzip query` to free that verb for the RAG
-    /// retrieval subcommand added in increment 4 — the two features
-    /// are unrelated and now have distinct names.
-    Sql(SqlArgs),
+    /// SQL over the columnar sidecar via system `duckdb` (needed on PATH).
+    Query(QueryArgs),
 
     /// Stream JSON entries through a jq filter. Default include glob:
     /// `*.json` + `*.jsonl`. Shard fan-out supported.
@@ -140,14 +137,14 @@ pub enum Cmd {
     /// #242: hybrid recipient public keys in the system keyring (macOS Keychain / Linux Secret Service / Windows Cred. Mgr.); backs writable PQC mount recipient resolution.
     Keyring(KeyringArgs),
 
-    /// RAG — chunk JSONL (#256), resolve (#256), embed (#258), graphrag ingest (#262), query (inc. 4).
+    /// RAG — chunk JSONL (#256), resolve (#256), embed (#258), graphrag ingest (#262), ask (inc. 4).
     #[cfg(feature = "rag")] Chunk(ChunkArgs),
     #[cfg(feature = "rag")] Resolve(ResolveArgs),
     #[cfg(feature = "rag")] Embed(EmbedArgs),
     #[cfg(feature = "rag")] Graphrag(GraphragArgs),
     /// Hybrid retrieval over the archive's RAG sidecars (vectors +
-    /// graphrag); returns ranked candidates with tzip:// citations.
-    #[cfg(feature = "rag")] Query(QueryArgs),
+    /// graphrag); returns ranked results with tzip:// citations.
+    #[cfg(feature = "rag")] Ask(AskArgs),
 }
 
 // ── Create ─────────────────────────────────────────────────────────────────
@@ -858,7 +855,7 @@ pub struct GrepArgs {
     #[arg(long, conflicts_with = "password")]
     pub password_file: Option<PathBuf>,
 
-    /// Phase-6 index cache dir; mirrors `tzip sql`'s flag. Repeat
+    /// Phase-6 index cache dir; mirrors `tzip query`'s flag. Repeat
     /// grep on the same remote archive skips the term-index fetch.
     #[arg(long, value_name = "DIR")]
     pub cache_dir: Option<PathBuf>,
@@ -1641,7 +1638,7 @@ pub struct AggregateArgs {
     #[arg(long)]
     pub json: bool,
 
-    /// Phase-6 index cache directory; mirrors `tzip sql`'s flag.
+    /// Phase-6 index cache directory; mirrors `tzip query`'s flag.
     /// Remote archives populate + consult this cache for repeat
     /// `aggregate` calls. Local archives ignore it.
     #[arg(long, value_name = "DIR")]
@@ -1715,7 +1712,7 @@ impl AggregateArgs {
 }
 
 // ── Query (SQL via DuckDB) ─────────────────────────────────────────────────
-// `SqlArgs` + `SqlFormatArg` + impl live in `src/index/sql_cli.rs`
+// `QueryArgs` + `QueryFormatArg` + impl live in `src/cmd/query_cli.rs`
 // per the #235/#251 pattern. Re-exported above.
 
 // ── Jq (streamed JSON filter) ──────────────────────────────────────────────
@@ -1760,7 +1757,7 @@ pub struct JqArgs {
     pub inner_jobs: usize,
 
     /// Keep index entries in the client-side on-disk LRU cache
-    /// under this directory. Same semantic as `tzip sql`.
+    /// under this directory. Same semantic as `tzip query`.
     #[arg(long, value_name = "DIR")]
     pub cache_dir: Option<PathBuf>,
 
@@ -1807,7 +1804,7 @@ impl JqArgs {
 }
 
 // `cache_spec_from_flags_with_ram` now lives in `crate::indexcache` so
-// both `cli` and `sql_cli` can call it without forming a module cycle.
+// both `cli` and `query_cli` can call it without forming a module cycle.
 use crate::indexcache::cache_spec_from_flags_with_ram;
 
 // ── Verify (#188 manifest-v2 check) ───────────────────────────────────────

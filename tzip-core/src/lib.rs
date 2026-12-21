@@ -82,13 +82,12 @@ pub mod nameidx;
 pub mod parquet_prune;
 #[path = "index/query.rs"]
 pub mod query;
-// Argv shim for `tzip sql` (formerly `tzip query`) lives next to its
-// runtime per the pattern in #235/#251 — keeps cli.rs under the
-// `long-file` ceiling. Housed under `src/index/` (not `src/cmd/`)
-// because `cmd/` is at the `wide-directory` ceiling. The runtime
-// itself (`crate::query`) kept its module name.
-#[path = "index/sql_cli.rs"]
-pub mod sql_cli;
+// Argv shim for `tzip query` lives next to its runtime per the pattern
+// in #235/#251 — keeps cli.rs under the `long-file` ceiling. Housed
+// under `src/index/` (not `src/cmd/`) because `cmd/` is at the
+// `wide-directory` ceiling.
+#[path = "index/query_cli.rs"]
+pub mod query_cli;
 #[path = "index/shards.rs"]
 pub mod shards;
 #[path = "index/termidx.rs"]
@@ -160,13 +159,13 @@ pub mod embed_cmd;
 #[cfg(feature = "rag")]
 #[path = "cmd/rag/graphrag.rs"]
 pub mod graphrag_cmd;
-// Increment 4: tzip query — hybrid retrieval over vectors + graphrag
-// sidecars; returns ranked candidates (not LLM-synthesised answers)
-// with tzip:// citations. The old SQL-over-DuckDB `tzip query`
-// subcommand was renamed `tzip sql` to free this verb for retrieval.
+// Increment 4: tzip ask — hybrid retrieval over vectors + graphrag
+// sidecars; returns ranked results with tzip:// citations. (Named
+// `ask` to avoid colliding with the existing `tzip query`
+// inverted-index subcommand.)
 #[cfg(feature = "rag")]
-#[path = "cmd/rag/query.rs"]
-pub mod query_cmd;
+#[path = "cmd/rag/ask.rs"]
+pub mod ask_cmd;
 
 // #181: reversible PDF-stream recompression. Behind
 // `--features pdf-preflate` because preflate-rs transitively pulls

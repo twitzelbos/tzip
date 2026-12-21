@@ -1,25 +1,24 @@
-# RAG — hybrid query over tzip archives (`tzip query`)
+# RAG — hybrid query over tzip archives (`tzip ask`)
 
-Query a tzip archive that carries both a vectors sidecar (increment 2)
-and GraphRAG sidecars (increment 3); get ranked candidates with full
-`tzip://` citations in one subcommand. Shipped in increment 4 of the
-RAG roadmap.
+Ask a question against a tzip archive that carries both a vectors
+sidecar (increment 2) and GraphRAG sidecars (increment 3); get ranked
+results with full `tzip://` citations in one subcommand. Shipped in
+increment 4 of the RAG roadmap.
 
-`tzip query` returns RANKED CANDIDATES, not LLM-synthesised answers —
-`tzip ask` is reserved for a future synthesise-with-LLM subcommand.
-The pre-existing `tzip query` subcommand (SQL over the columnar
-sidecar via DuckDB) was renamed `tzip sql` to free this verb for
-retrieval.
+The subcommand is called `tzip ask` — not `tzip query` — because the
+existing `tzip query` is the inverted-index lookup for the full-text
+search sidecar. `ask` also reads naturally next to the other RAG verbs:
+`chunk`, `embed`, `resolve`, `graphrag ingest`, `ask`.
 
 ## When to reach for this vs plain vector search
 
 - **Just vectors (`--mode vector`)**: the archive has
-  `.tzip/vectors.v1.parquet` only. `tzip query` scans cosine similarity
+  `.tzip/vectors.v1.parquet` only. `tzip ask` scans cosine similarity
   in memory and returns top-k. Right when you have a corpus under ~1M
   chunks and your questions are local ("which chunks look like this
   query?").
 - **Graph-boosted (`--mode hybrid`, default)**: the archive also carries
-  GraphRAG sidecars. `tzip query` scores vectors, then boosts any hit
+  GraphRAG sidecars. `tzip ask` scores vectors, then boosts any hit
   whose chunk is also surfaced by the knowledge graph's ego-net around
   entities named in the query. Right for queries with proper nouns or
   multi-hop phrasing ("what did Alice write about memory safety?").
@@ -53,7 +52,7 @@ tzip sign papers.zip --identity my-ml-dsa.priv
 
 ```sh
 # Default: hybrid mode, top-10, text output with ANSI colors in a TTY.
-tzip query papers.zip "what did Alice say about memory safety"
+tzip ask papers.zip "what did Alice say about memory safety"
 ```
 
 Output:
@@ -76,14 +75,14 @@ Output:
 JSONL output (every result on its own line, machine-readable):
 
 ```sh
-tzip query papers.zip "…" --format jsonl > hits.jsonl
+tzip ask papers.zip "…" --format jsonl > hits.jsonl
 jq -r '.source' hits.jsonl | head
 ```
 
 Pipe to `tzip resolve` to pull the exact bytes a hit cites:
 
 ```sh
-tzip query papers.zip "memory safety" --format jsonl --top-k 1 \
+tzip ask papers.zip "memory safety" --format jsonl --top-k 1 \
   | jq -r '.source' \
   | xargs -I{} tzip resolve "{}" --archive papers.zip
 ```
@@ -108,7 +107,7 @@ tzip query papers.zip "memory safety" --format jsonl --top-k 1 \
 
 ## Embedder matching
 
-`tzip query` reads `tzip.model` from the vectors sidecar's parquet file
+`tzip ask` reads `tzip.model` from the vectors sidecar's parquet file
 metadata and refuses to run when the embedder it was asked to use
 produces a different model string. Mismatched embedders silently
 return garbage — there's no way to detect it from the vectors alone,
@@ -123,11 +122,11 @@ model under a new alias).
 
 ## Signature verification
 
-`tzip query` verifies `.tzip/sig.v1` before touching sidecar bytes, using
+`tzip ask` verifies `.tzip/sig.v1` before touching sidecar bytes, using
 the same contract as `tzip resolve`:
 
 - Sentinel missing: tolerated (nothing to verify) unless you passed
-  `--signer`, in which case `tzip query` bails because the demand can't
+  `--signer`, in which case `tzip ask` bails because the demand can't
   be met.
 - Sentinel present: Merkle root MUST match the computed CDR root.
 - `--signer PATH`: at least one `.tzip/sig.v1` signature MUST verify
@@ -166,16 +165,16 @@ release notes and ADRs, embedded and graphrag-ingested:
 
 ```sh
 # Who proposed the RwLock scrutinee rule and when?
-tzip query releases.zip "RwLock scrutinee deadlock" --top-k 3
+tzip ask releases.zip "RwLock scrutinee deadlock" --top-k 3
 
 # Follow the citation to the exact paragraph:
-tzip query releases.zip "RwLock scrutinee deadlock" \
+tzip ask releases.zip "RwLock scrutinee deadlock" \
   --format jsonl --top-k 1 \
   | jq -r '.source' \
   | xargs -I{} tzip resolve "{}" --archive releases.zip --signer my-key.pub
 ```
 
-The result is auditable end-to-end: `tzip query` verified the Merkle
+The result is auditable end-to-end: `tzip ask` verified the Merkle
 root before reading any sidecar, picked the top hit by vector +
 graph score, and `tzip resolve` re-verified the signature and
 pulled the exact byte range the citation points at.

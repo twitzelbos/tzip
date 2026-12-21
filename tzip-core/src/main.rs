@@ -93,7 +93,7 @@ fn main() -> Result<()> {
         }
         cli::Cmd::Hash(args) => hash::run(args),
         cli::Cmd::Aggregate(args) => aggregate::run(args.into_options()?),
-        cli::Cmd::Sql(args) => query::run(args.into_options()?),
+        cli::Cmd::Query(args) => query::run(args.into_options()?),
         cli::Cmd::Jq(args) => jq::run(args.into_options()?),
         cli::Cmd::Verify(args) => {
             // 0 = OK, 1 = disagreement — surface via exit status
@@ -127,7 +127,7 @@ fn main() -> Result<()> {
         #[cfg(feature = "rag")]
         cli::Cmd::Graphrag(args) => tzip::graphrag_cmd::run(args),
         #[cfg(feature = "rag")]
-        cli::Cmd::Query(args) => tzip::query_cmd::run(args),
+        cli::Cmd::Ask(args) => tzip::ask_cmd::run(args),
     }
 }
 

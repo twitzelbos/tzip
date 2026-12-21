@@ -32,7 +32,10 @@ pub mod rewrite;
 
 pub use stage::{stage, StageConfig};
 pub use run::{resolve_graphrag_bin, run_index};
-pub use rewrite::{load_chunks_manifest, rewrite_artifacts, ChunksHeader, ChunkRef, RewrittenArtifact};
+pub use rewrite::{
+    load_chunks_manifest, read_chunk_ids_from_documents_bytes, rewrite_artifacts, ChunkRef,
+    ChunksHeader, RewrittenArtifact,
+};
 
 /// Fixed order of final tables we pick up out of `<staging>/output/`.
 /// Matches upstream GraphRAG v3.3's standard workflow outputs.

@@ -148,6 +148,11 @@ pub mod resolve_cmd;
 #[cfg(feature = "rag")]
 #[path = "cmd/rag/embed.rs"]
 pub mod embed_cmd;
+// Increment 3: tzip graphrag (ingest) — Python GraphRAG bolt-on.
+// Same shape as the other rag_ cmd modules.
+#[cfg(feature = "rag")]
+#[path = "cmd/rag/graphrag.rs"]
+pub mod graphrag_cmd;
 
 // #181: reversible PDF-stream recompression. Behind
 // `--features pdf-preflate` because preflate-rs transitively pulls

@@ -350,7 +350,7 @@ fn fs_info_from_statfs(sfs: &libc::statfs) -> FsInfo {
     // ones so `--verbose` diagnostics are legible; fall back to the hex magic
     // for anything unrecognized. These are the filesystems the extent-order
     // reader cares about (FIEMAP support) plus the ones where it's a no-op.
-    let fs_type = linux_fs_name(sfs.f_type as i64);
+    let fs_type = linux_fs_name(sfs.f_type);
     FsInfo {
         fs_type,
         iosize: sfs.f_bsize as u32,

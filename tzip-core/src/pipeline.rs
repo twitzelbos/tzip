@@ -1324,7 +1324,7 @@ fn auto_tune(mut opts: Options) -> Options {
                 changes.join(", ")
             );
         }
-        return opts;
+        opts
     }
 
     #[cfg(all(not(target_os = "macos"), not(target_os = "linux")))]

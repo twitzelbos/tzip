@@ -193,3 +193,123 @@ fn embed_api_backend_roundtrip() {
 
     mock.assert();
 }
+
+/// `tzip embed --with-manifest --incremental` after adding a new
+/// archive entry should: reuse the embeddings for pre-existing
+/// chunks, encode only the new chunks, drop nothing. Verified via
+/// the stderr diagnostic that reports the three counts.
+#[test]
+fn embed_incremental_reuses_existing_vectors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    fs::write(cwd.join("one.txt"), "first file stays identical\n").unwrap();
+    fs::write(cwd.join("two.txt"), "second file also stays identical\n").unwrap();
+
+    let (ok, _, err) = run(
+        cwd,
+        &["create", "arch.zip", "one.txt", "two.txt", "-m", "store", "-q"],
+    );
+    assert!(ok, "create: {err}");
+
+    // Baseline embed (inline chunking). NB: `--with-manifest` on both
+    // chunk and embed does a sync-style archive rewrite that drops
+    // other `.tzip/` sidecars not currently being injected, so we rely
+    // on embed's inline chunker rather than seeding a separate
+    // `.tzip/chunks.v1.jsonl` first — the inline path is the one
+    // operators use for the common case anyway.
+    let (ok, _, err) = run(cwd, &["embed", "arch.zip", "--with-manifest", "-q"]);
+    assert!(ok, "embed baseline: {err}");
+
+    // Add a new entry via `tzip u` — this preserves vectors.v1.parquet.
+    fs::write(cwd.join("three.txt"), "third file is brand new\n").unwrap();
+    let (ok, _, err) = run(cwd, &["u", "arch.zip", "three.txt", "-q"]);
+    assert!(ok, "tzip u: {err}");
+
+    // Incremental re-embed: inline chunker produces three chunks
+    // (one/two/three); prior sidecar has two vectors (one/two).
+    let (ok, _, err) = run(
+        cwd,
+        &["embed", "arch.zip", "--with-manifest", "--incremental"],
+    );
+    assert!(ok, "embed --incremental: {err}");
+    assert!(
+        err.contains("reused ") && err.contains("encoded "),
+        "stderr missing incremental diagnostic: {err}"
+    );
+    // Parse the counts to confirm reused > 0 and encoded > 0.
+    let line = err
+        .lines()
+        .find(|l| l.contains("tzip embed --incremental:"))
+        .unwrap_or_else(|| panic!("no incremental line in stderr:\n{err}"));
+    let reused: usize = extract_count(line, "reused ");
+    let encoded: usize = extract_count(line, "encoded ");
+    let dropped: usize = extract_count(line, "dropped ");
+    assert!(reused >= 2, "expected reused>=2, got {reused} ({line})");
+    assert!(encoded >= 1, "expected encoded>=1, got {encoded} ({line})");
+    assert_eq!(dropped, 0, "nothing was removed, dropped should be 0 ({line})");
+}
+
+/// `tzip embed --incremental` with a different embedder model than
+/// the one that produced the existing sidecar must bail with a
+/// clear "embedder changed" message — the API endpoint should NOT
+/// be hit (we point at a bogus URL that would otherwise error with
+/// a network message, not our bail).
+#[test]
+fn embed_incremental_model_mismatch_bails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    fs::write(cwd.join("doc.txt"), "a short document for the mismatch test\n").unwrap();
+
+    let (ok, _, err) = run(
+        cwd,
+        &["create", "arch.zip", "doc.txt", "-m", "store", "-q"],
+    );
+    assert!(ok, "create: {err}");
+
+    // Seed with mock embedder (model = `mock-blake3-384`).
+    let (ok, _, err) = run(cwd, &["chunk", "arch.zip", "--with-manifest", "-q"]);
+    assert!(ok, "chunk: {err}");
+    let (ok, _, err) = run(cwd, &["embed", "arch.zip", "--with-manifest", "-q"]);
+    assert!(ok, "embed baseline: {err}");
+
+    // Attempt --incremental with the API embedder pointed at a bogus
+    // URL and a different model name. The model check runs before
+    // any network call, so this should bail with "embedder changed"
+    // and not with a connection error.
+    let (ok, _, err) = run(
+        cwd,
+        &[
+            "embed",
+            "arch.zip",
+            "--with-manifest",
+            "--incremental",
+            "--embedder",
+            "api",
+            "--api-url",
+            "http://127.0.0.1:1/unreachable/v1/embeddings",
+            "--api-model",
+            "different-model-name",
+        ],
+    );
+    assert!(!ok, "expected mismatch to bail, got success\nstderr: {err}");
+    assert!(
+        err.contains("existing sidecar was built with model")
+            && err.contains("Re-run without --incremental"),
+        "stderr missing embedder-changed bail message: {err}"
+    );
+}
+
+fn extract_count(line: &str, label: &str) -> usize {
+    // Parses `…{label}N …` or `…{label}N\n`.
+    let start = line
+        .find(label)
+        .unwrap_or_else(|| panic!("label {label:?} not in line: {line}"))
+        + label.len();
+    let tail = &line[start..];
+    let end = tail
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(tail.len());
+    tail[..end]
+        .parse()
+        .unwrap_or_else(|e| panic!("parse count from {:?}: {e}", &tail[..end]))
+}

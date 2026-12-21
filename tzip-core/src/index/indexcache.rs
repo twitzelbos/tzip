@@ -529,6 +529,36 @@ fn humantime_now() -> String {
     format!("{}", secs)
 }
 
+/// `--cache-dir` + `--cache-size-mb` → IndexCacheSpec with explicit
+/// RAM-tier budget. `ram_mb = Some(0)` disables RAM; `None` = 64 MB.
+///
+/// Lives here so both `cli` and `query_cli` can reach it without
+/// forming a module cycle.
+pub fn cache_spec_from_flags_with_ram(
+    dir: Option<std::path::PathBuf>,
+    size_mb: u64,
+    ram_mb: Option<u64>,
+) -> Option<IndexCacheSpec> {
+    let dir = match dir {
+        None => return None,
+        Some(p) if p.as_os_str().is_empty() => match IndexCache::default_dir() {
+            Some(d) => d,
+            None => return None,
+        },
+        Some(p) => p,
+    };
+    let ram_max_bytes = match ram_mb {
+        Some(0) => None,
+        Some(mb) => Some(mb.saturating_mul(1024 * 1024)),
+        None => Some(DEFAULT_RAM_MAX_BYTES),
+    };
+    Some(IndexCacheSpec {
+        dir,
+        max_bytes: size_mb.saturating_mul(1024 * 1024),
+        ram_max_bytes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

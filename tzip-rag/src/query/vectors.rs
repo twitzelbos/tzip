@@ -222,6 +222,24 @@ impl VectorIndex {
             .map(|(i, r)| (r.chunk_id.as_str(), i))
             .collect()
     }
+
+    /// Row-index lookup by source URI. Used by the hybrid ranker to go
+    /// from a graph-surfaced URI back to its chunk_id via the vector
+    /// side (URIs are the shared key between the two sidecars).
+    pub fn row_by_source_uri(&self) -> HashMap<&str, usize> {
+        self.rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.source_uri.as_str(), i))
+            .collect()
+    }
+
+    /// Row accessor by index — used by the ranker to materialise a hit.
+    /// Panics on an out-of-range index to match `Vec`'s indexing
+    /// contract (`scan_cosine` only returns in-range hits).
+    pub fn row(&self, idx: usize) -> &VectorRow {
+        &self.rows[idx]
+    }
 }
 
 fn extract_file_metadata<R: parquet::file::reader::ChunkReader>(

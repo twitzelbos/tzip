@@ -448,6 +448,32 @@ impl GraphIndex {
         out
     }
 
+    /// Text-unit IDs backing a given entity (empty when the entity ID
+    /// is unknown). Accessor used by the hybrid ranker to go from a
+    /// seed entity through text units to candidate chunks without
+    /// touching the underlying `entity_text_units` map directly.
+    pub fn text_units_for_entity(&self, entity_id: &str) -> &[String] {
+        self.entity_text_units
+            .get(entity_id)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Human-readable title for an entity. Used by hybrid ranking to
+    /// attach entity names to each graph-matched hit without exposing
+    /// the full `entities` map.
+    pub fn entity_title(&self, entity_id: &str) -> Option<&str> {
+        self.entities.get(entity_id).map(|e| e.title.as_str())
+    }
+
+    /// Resolve a text-unit ID to its source URI (`tzip://…`). Returns
+    /// `None` when the text-unit isn't in the graph's join map (common
+    /// when the upstream GraphRAG text_units didn't carry a `source`
+    /// column — e.g. stub parquets).
+    pub fn uri_for_text_unit(&self, text_unit_id: &str) -> Option<&str> {
+        self.text_unit_to_chunk.get(text_unit_id).map(|s| s.as_str())
+    }
+
     /// Reverse map: chunk_id → text_unit_ids (built from text_unit_to_chunk).
     pub fn chunk_to_text_units(&self) -> HashMap<&str, Vec<&str>> {
         let mut m: HashMap<&str, Vec<&str>> = HashMap::new();

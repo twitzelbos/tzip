@@ -82,6 +82,12 @@ pub mod nameidx;
 pub mod parquet_prune;
 #[path = "index/query.rs"]
 pub mod query;
+// Argv shim for `tzip query` lives next to its runtime per the pattern
+// in #235/#251 — keeps cli.rs under the `long-file` ceiling. Housed
+// under `src/index/` (not `src/cmd/`) because `cmd/` is at the
+// `wide-directory` ceiling.
+#[path = "index/query_cli.rs"]
+pub mod query_cli;
 #[path = "index/shards.rs"]
 pub mod shards;
 #[path = "index/termidx.rs"]

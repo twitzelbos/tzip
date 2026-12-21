@@ -137,8 +137,8 @@ pub fn rank(
     let mut seen_uris: HashSet<String> = HashSet::new();
 
     for hit in &vector_hits {
-        let row = &vectors.rows[hit.row];
-        let in_graph = graph_ctx.uris.contains(&row.source_uri);
+        let row = vectors.row(hit.row);
+        let in_graph = graph_ctx.contains_uri(&row.source_uri);
         let (score, provenance) = match (config.mode, in_graph) {
             (RetrievalMode::Hybrid, true) => (hit.score + config.graph_boost, HitProvenance::Hybrid),
             _ => (hit.score, HitProvenance::Vector),
@@ -160,22 +160,11 @@ pub fn rank(
 
     // ── Step 4: pure-graph hits (URIs not matched by any vector hit) ─
     if matches!(config.mode, RetrievalMode::Graph | RetrievalMode::Hybrid) {
-        let row_by_uri: HashMap<&str, usize> = vectors
-            .rows
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (r.source_uri.as_str(), i))
-            .collect();
-        let mut graph_only: Vec<&String> = graph_ctx
-            .uris
-            .iter()
-            .filter(|u| !seen_uris.contains(*u))
-            .collect();
-        graph_only.sort();
-        for uri in graph_only {
+        let row_by_uri = vectors.row_by_source_uri();
+        for uri in graph_ctx.pure_graph_uris(&seen_uris) {
             let chunk_id = row_by_uri
                 .get(uri.as_str())
-                .map(|&i| vectors.rows[i].chunk_id.clone())
+                .map(|&i| vectors.row(i).chunk_id.clone())
                 .unwrap_or_default();
             results.push(QueryResult {
                 chunk_id,
@@ -211,6 +200,27 @@ struct GraphExpansion {
 }
 
 impl GraphExpansion {
+    /// Membership check for a single URI (vector hit → graph-boost).
+    fn contains_uri(&self, uri: &str) -> bool {
+        self.uris.contains(uri)
+    }
+
+    /// URIs the graph surfaced that AREN'T in `exclude`. Lexical sort
+    /// for determinism. Keeps the ranker from touching the field
+    /// directly; the iteration + sort live next to the data.
+    fn pure_graph_uris<'a>(
+        &'a self,
+        exclude: &HashSet<String>,
+    ) -> Vec<&'a String> {
+        let mut v: Vec<&String> = self
+            .uris
+            .iter()
+            .filter(|u| !exclude.contains(*u))
+            .collect();
+        v.sort();
+        v
+    }
+
     fn compute(g: &GraphIndex, query_text: &str, depth: u32) -> Self {
         let seeds = g.entities_matching(query_text);
         let ego = g.ego_net(&seeds, depth);
@@ -218,14 +228,12 @@ impl GraphExpansion {
 
         let mut uri_to_entities: HashMap<String, Vec<String>> = HashMap::new();
         for eid in &ego {
-            if let Some(tus) = g.entity_text_units.get(eid) {
-                for tu in tus {
-                    if let Some(uri) = g.text_unit_to_chunk.get(tu) {
-                        uri_to_entities
-                            .entry(uri.clone())
-                            .or_default()
-                            .push(eid.clone());
-                    }
+            for tu in g.text_units_for_entity(eid) {
+                if let Some(uri) = g.uri_for_text_unit(tu) {
+                    uri_to_entities
+                        .entry(uri.to_string())
+                        .or_default()
+                        .push(eid.clone());
                 }
             }
         }
@@ -255,7 +263,7 @@ impl GraphExpansion {
             .unwrap_or_default();
         let mut titles: Vec<String> = ent_ids
             .iter()
-            .filter_map(|id| g.entities.get(id).map(|e| e.title.clone()))
+            .filter_map(|id| g.entity_title(id).map(|t| t.to_string()))
             .collect();
         titles.sort();
         titles.dedup();

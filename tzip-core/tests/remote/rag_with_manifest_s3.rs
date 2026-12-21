@@ -106,7 +106,7 @@ fn rag_with_manifest_s3_chunk_embed_roundtrip() {
         ".tzip/vectors.v1.parquet",
     ] {
         assert!(
-            names.iter().any(|n| n == want),
+            names.iter().any(|n| n.as_str() == *want),
             "entry {want} missing from post-embed archive; have {:?}",
             names
         );
@@ -240,7 +240,7 @@ fn rag_with_manifest_s3_graphrag_ingest() {
     ] {
         let want = format!(".tzip/graphrag/{name}.v1.parquet");
         assert!(
-            names.iter().any(|n| *n == want),
+            names.contains(&want),
             "entry {want} missing from post-ingest archive; have {:?}",
             names
         );

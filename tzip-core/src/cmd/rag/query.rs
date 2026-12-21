@@ -1,8 +1,11 @@
-//! `tzip ask` — hybrid retrieval over a tzip archive's RAG sidecars.
+//! `tzip query` — hybrid retrieval over a tzip archive's RAG sidecars.
 //!
-//! (Named `ask` to avoid colliding with the pre-existing `tzip ask`
-//! inverted-index subcommand. Semantically: embed the query, score
-//! candidate chunks, optionally expand through the knowledge graph.)
+//! The SQL-over-DuckDB subcommand previously named `tzip query` has
+//! been renamed `tzip sql` (see `src/index/sql_cli.rs`); `tzip query`
+//! now describes RAG retrieval, which actually involves a query: embed
+//! it, score candidate chunks, optionally expand through the knowledge
+//! graph. We return RANKED CANDIDATES, not LLM-synthesised answers;
+//! `tzip ask` is reserved for a future synthesise-with-LLM subcommand.
 //!
 //! Reads `.tzip/vectors.v1.parquet` (and, when present,
 //! `.tzip/graphrag/*.v1.parquet`), embeds the query under the same
@@ -14,7 +17,7 @@
 //! checked by default; pass `--no-verify` to skip, or `--signer` to
 //! demand an ML-DSA-65 signature match.
 //!
-//! Embedder selection must agree with the sidecar. `tzip ask` reads
+//! Embedder selection must agree with the sidecar. `tzip query` reads
 //! `tzip.model` from the vectors parquet's file metadata and refuses to
 //! proceed when the caller-specified embedder yields a different model
 //! identifier — mismatched embedders silently return garbage.
@@ -35,9 +38,9 @@ use tzip_rag::{
 use crate::embed_cmd::{EmbedderKindArg, VECTORS_SIDECAR_NAME};
 use crate::reader;
 
-/// `tzip ask ARCHIVE "query text" [--mode hybrid] [--top-k 10] …`
+/// `tzip query ARCHIVE "query text" [--mode hybrid] [--top-k 10] …`
 #[derive(Args, Debug)]
-pub struct AskArgs {
+pub struct QueryArgs {
     /// Archive to query. Local path, `http(s)://…`, or `s3://bucket/key`.
     pub archive: String,
 
@@ -49,7 +52,7 @@ pub struct AskArgs {
     /// and boosts those surfaced by both paths. `vector` is ANN only;
     /// `graph` is entity-driven only (no vector scoring).
     #[arg(long, value_enum, default_value = "hybrid")]
-    pub mode: AskModeArg,
+    pub mode: QueryModeArg,
 
     /// Maximum results to return.
     #[arg(long = "top-k", default_value_t = 10)]
@@ -120,18 +123,18 @@ pub struct AskArgs {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
 #[clap(rename_all = "lowercase")]
-pub enum AskModeArg {
+pub enum QueryModeArg {
     Vector,
     Graph,
     Hybrid,
 }
 
-impl From<AskModeArg> for RetrievalMode {
-    fn from(v: AskModeArg) -> Self {
+impl From<QueryModeArg> for RetrievalMode {
+    fn from(v: QueryModeArg) -> Self {
         match v {
-            AskModeArg::Vector => RetrievalMode::Vector,
-            AskModeArg::Graph => RetrievalMode::Graph,
-            AskModeArg::Hybrid => RetrievalMode::Hybrid,
+            QueryModeArg::Vector => RetrievalMode::Vector,
+            QueryModeArg::Graph => RetrievalMode::Graph,
+            QueryModeArg::Hybrid => RetrievalMode::Hybrid,
         }
     }
 }
@@ -143,9 +146,9 @@ pub enum OutputFormatArg {
     Jsonl,
 }
 
-pub fn run(args: AskArgs) -> Result<()> {
+pub fn run(args: QueryArgs) -> Result<()> {
     if args.top_k == 0 {
-        bail!("tzip ask: --top-k must be > 0");
+        bail!("tzip query: --top-k must be > 0");
     }
 
     // Reuse `tzip resolve`'s signature-verify path. We don't re-verify
@@ -165,11 +168,11 @@ pub fn run(args: AskArgs) -> Result<()> {
     let (vectors_bytes, graph_bytes_map) = load_sidecars(&args.archive)?;
 
     let vectors = VectorIndex::load_bytes(vectors_bytes)
-        .context("tzip ask: load .tzip/vectors.v1.parquet")?;
+        .context("tzip query: load .tzip/vectors.v1.parquet")?;
 
     if vectors.is_empty() {
         if !args.quiet {
-            eprintln!("tzip ask: vectors sidecar is empty — no chunks indexed");
+            eprintln!("tzip query: vectors sidecar is empty — no chunks indexed");
         }
         return Ok(());
     }
@@ -178,7 +181,7 @@ pub fn run(args: AskArgs) -> Result<()> {
     let embedder = build_embedder(&args)?;
     if !args.skip_embedder_check && embedder.model() != vectors.model {
         bail!(
-            "tzip ask: embedder model `{}` != vectors sidecar model `{}`. \
+            "tzip query: embedder model `{}` != vectors sidecar model `{}`. \
              Use --embedder/--api-model to match, or --skip-embedder-check to force.",
             embedder.model(),
             vectors.model
@@ -191,14 +194,14 @@ pub fn run(args: AskArgs) -> Result<()> {
     } else {
         Some(
             GraphIndex::load_bytes_map(&graph_bytes_map)
-                .context("tzip ask: load .tzip/graphrag/*.v1.parquet")?,
+                .context("tzip query: load .tzip/graphrag/*.v1.parquet")?,
         )
     };
 
     // Embed the query text.
     let query_vector = embedder
         .embed_one(&args.query)
-        .context("tzip ask: embed the query text")?;
+        .context("tzip query: embed the query text")?;
 
     let config = RankConfig {
         mode: args.mode.into(),
@@ -234,13 +237,13 @@ pub fn run(args: AskArgs) -> Result<()> {
 
     if !args.quiet {
         eprintln!(
-            "tzip ask: {} result(s) via {} ({} mode, k={}, min_score={})",
+            "tzip query: {} result(s) via {} ({} mode, k={}, min_score={})",
             results.len(),
             embedder.model(),
             match args.mode {
-                AskModeArg::Vector => "vector",
-                AskModeArg::Graph => "graph",
-                AskModeArg::Hybrid => "hybrid",
+                QueryModeArg::Vector => "vector",
+                QueryModeArg::Graph => "graph",
+                QueryModeArg::Hybrid => "hybrid",
             },
             args.top_k,
             args.min_score,
@@ -249,27 +252,27 @@ pub fn run(args: AskArgs) -> Result<()> {
     Ok(())
 }
 
-fn build_embedder(args: &AskArgs) -> Result<Box<dyn Embedder>> {
+fn build_embedder(args: &QueryArgs) -> Result<Box<dyn Embedder>> {
     match args.embedder {
         EmbedderKindArg::Mock => Ok(Box::new(MockEmbedder::new())),
         EmbedderKindArg::Api => {
             let url = args
                 .api_url
                 .as_deref()
-                .context("tzip ask --embedder api requires --api-url")?;
+                .context("tzip query --embedder api requires --api-url")?;
             let model = args
                 .api_model
                 .as_deref()
-                .context("tzip ask --embedder api requires --api-model")?;
+                .context("tzip query --embedder api requires --api-model")?;
             let bearer = if let Some(env_var) = &args.api_key_env {
                 Some(std::env::var(env_var).with_context(|| {
-                    format!("tzip ask: read --api-key-env {env_var}")
+                    format!("tzip query: read --api-key-env {env_var}")
                 })?)
             } else {
                 None
             };
             let emb = ApiEmbedder::new(url, model, bearer)
-                .context("tzip ask: build API embedder")?
+                .context("tzip query: build API embedder")?
                 .with_timeout(args.api_timeout_secs);
             Ok(Box::new(emb))
         }
@@ -280,19 +283,19 @@ fn build_embedder(args: &AskArgs) -> Result<Box<dyn Embedder>> {
 /// tables (any subset — all optional, degrades to vector-only mode).
 fn load_sidecars(archive: &str) -> Result<(Vec<u8>, HashMap<String, Vec<u8>>)> {
     let opened = reader::open_archive(archive)
-        .with_context(|| format!("tzip ask: open archive {archive}"))?;
+        .with_context(|| format!("tzip query: open archive {archive}"))?;
     let mut arch = opened.into_archive();
 
     // vectors.v1.parquet is required.
     let vectors_idx = arch.lookup_entry_idx(VECTORS_SIDECAR_NAME).ok_or_else(|| {
         anyhow::anyhow!(
-            "tzip ask: {VECTORS_SIDECAR_NAME} missing from {archive}; \
+            "tzip query: {VECTORS_SIDECAR_NAME} missing from {archive}; \
              run `tzip embed --with-manifest {archive}` first"
         )
     })?;
     let mut vectors_bytes = Vec::new();
     arch.stream_entry_to(vectors_idx, None, &mut vectors_bytes)
-        .with_context(|| format!("tzip ask: read {VECTORS_SIDECAR_NAME}"))?;
+        .with_context(|| format!("tzip query: read {VECTORS_SIDECAR_NAME}"))?;
 
     // graphrag tables: all optional. We look for each
     // `.tzip/graphrag/<name>.v1.parquet` and gather bytes if present.
@@ -302,7 +305,7 @@ fn load_sidecars(archive: &str) -> Result<(Vec<u8>, HashMap<String, Vec<u8>>)> {
         if let Some(idx) = arch.lookup_entry_idx(&entry_name) {
             let mut body = Vec::new();
             arch.stream_entry_to(idx, None, &mut body)
-                .with_context(|| format!("tzip ask: read {entry_name}"))?;
+                .with_context(|| format!("tzip query: read {entry_name}"))?;
             graph_map.insert((*name).to_string(), body);
         }
     }

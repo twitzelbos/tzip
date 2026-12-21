@@ -14,7 +14,7 @@ append-safe archive-as-database**. Designed for three things at once:
    pressure on APFS.
 3. **An Elastic-class query stack baked into the archive** — optional
    in-archive indices (names/terms/facets/columnar-Parquet sidecar) turn
-   `tzip grep`, `tzip aggregate`, `tzip query --sql`, and `tzip jq` into
+   `tzip grep`, `tzip aggregate`, `tzip sql`, and `tzip jq` into
    sub-second operations on cold S3 archives. Append-safe segments
    (`.tzip/*.segN`) keep the indices fresh without full rebuilds. See
    [the archive is the database](#the-archive-is-the-database) below for
@@ -46,7 +46,7 @@ non-encrypted subset) `unzip`/macOS Archive Utility/Windows Explorer.
 - [Searching across many archives (`tzip grep`)](#searching-across-many-archives-tzip-grep)
 - [Aggregations over facet indices (`tzip aggregate`)](#aggregations-over-facet-indices-tzip-aggregate)
 - [Streamed JSON filtering (`tzip jq`)](#streamed-json-filtering-tzip-jq)
-- [SQL via the DuckDB CLI (`tzip query`)](#sql-via-the-duckdb-cli-tzip-query)
+- [SQL via the DuckDB CLI (`tzip sql`)](#sql-via-the-duckdb-cli-tzip-sql)
 - [Finding entries across archives (`tzip find`)](#finding-entries-across-archives-tzip-find)
 - [Diffing archives (`tzip diff`)](#diffing-archives-tzip-diff)
 - [Checking an archive (`tzip verify`)](#checking-an-archive-tzip-verify)
@@ -164,7 +164,7 @@ tzip create logs.zip logs/ -m deflate \
     --index-terms '*.json'        \ # .tzip/terms.v1    → sub-second `tzip grep`
     --facet '.status_code'        \ # .tzip/facets.v1/… → `tzip aggregate`
     --facet '.user'               \
-    --write-columnar schema.json    # .tzip/columnar.v1.parquet → `tzip query --sql`
+    --write-columnar schema.json    # .tzip/columnar.v1.parquet → `tzip sql`
 
 # Fast literal search (uses .tzip/terms.v1 to narrow candidate entries)
 tzip grep 'OutOfMemoryError' logs.zip
@@ -176,21 +176,21 @@ tzip aggregate --by status_code logs.zip
 tzip jq -r 'select(.status_code == 500) | "\(.ts) \(.path)"' logs.zip
 
 # SQL via the DuckDB CLI on the Parquet sidecar
-tzip query -s "SELECT path, AVG(latency_ms) FROM tzip
+tzip sql -s "SELECT path, AVG(latency_ms) FROM tzip
                GROUP BY path ORDER BY 2 DESC LIMIT 10" logs.zip
 
 # Horizontal shard fan-out — all four read verbs accept archive globs.
 tzip grep 'OutOfMemoryError' s3://logs/shards/*.zip
 tzip aggregate --by status_code s3://logs/shards/*.zip
 tzip jq '.user' s3://logs/shards/*.zip
-tzip query -s "SELECT status_code, COUNT(*) FROM tzip GROUP BY status_code" \
+tzip sql -s "SELECT status_code, COUNT(*) FROM tzip GROUP BY status_code" \
     s3://logs/shards/*.zip
 
 # Append new data without rebuilding — every index grows a `.segN` segment
 tzip u logs.zip new-logs/ --index-terms '*.json' --facet '.status_code' --write-columnar
 
 # Client-side cache keeps repeated remote queries sub-20 ms
-tzip query --cache-dir ~/.cache/tzip -s "SELECT ..." s3://logs/shards/*.zip
+tzip sql --cache-dir ~/.cache/tzip -s "SELECT ..." s3://logs/shards/*.zip
 ```
 
 ### Picking the right verb
@@ -200,7 +200,7 @@ tzip query --cache-dir ~/.cache/tzip -s "SELECT ..." s3://logs/shards/*.zip
 | Know where a literal token appears | `tzip grep` | `--index-terms` (faster) |
 | Count values of a structured field | `tzip aggregate` | `--facet` |
 | Filter/reshape raw JSON | `tzip jq` | nothing (reads bodies) |
-| Group, join, percentile, date-histogram | `tzip query --sql` | `--write-columnar` + `duckdb` on PATH |
+| Group, join, percentile, date-histogram | `tzip sql` | `--write-columnar` + `duckdb` on PATH |
 | List / stream / extract files | `tzip ls` / `cat` / `x` | nothing |
 | Find entries by name / size / mtime | `tzip find` | nothing |
 | See the last N entries by add-order or mtime | `tzip tail` | nothing |
@@ -235,7 +235,8 @@ tzip verify    <ARCHIVE>              # cross-check .tzip/manifest.v2.json again
 tzip grep      PATTERN <ARCHIVE>...   # literal/regex search, uses .tzip/terms.v1; per-page pruning on PDF entries via .tzip/pdf-pages.v1
 tzip aggregate --by FIELD <ARCHIVE>…  # count-by-value, uses .tzip/facets.v1/<field>
 tzip jq        FILTER <ARCHIVE>…      # streamed JSON filter via jaq
-tzip query     -s SQL <ARCHIVE>…      # DuckDB SQL on .tzip/columnar.v1.parquet
+tzip sql       -s SQL <ARCHIVE>…      # DuckDB SQL on .tzip/columnar.v1.parquet (was `tzip query`)
+tzip query     ARCHIVE "query text"   # RAG hybrid retrieval over vectors + graphrag sidecars (inc. 4)
 tzip pdf-search TERM <ARCHIVE>        # per-page PDF full-text index (.tzip/pdf-pages.v1); prints `file.pdf page N` per hit
 
 # Post-quantum cryptography (#234, #242)
@@ -320,7 +321,7 @@ Available on `create` and on `u` for backfill; `tzip ingest` wraps the three PDF
 
 | flag | default | meaning |
 |---|---|---|
-| `--pdf-metadata` | off | Extract DOI / title / authors / year / abstract etc. from each PDF into `.tzip/columnar.v1.parquet` (and `pdf_paper` schema). Queryable via `tzip query` / `tzip jq` / `tzip aggregate`. Requires the `pdf-metadata` Cargo feature (built in on release binaries). See [#182](https://github.com/twitzelbos/tzip/issues/182). |
+| `--pdf-metadata` | off | Extract DOI / title / authors / year / abstract etc. from each PDF into `.tzip/columnar.v1.parquet` (and `pdf_paper` schema). Queryable via `tzip sql` / `tzip jq` / `tzip aggregate`. Requires the `pdf-metadata` Cargo feature (built in on release binaries). See [#182](https://github.com/twitzelbos/tzip/issues/182). |
 | `--pdf-fulltext` | off | Build a per-page inverted term index at `.tzip/pdf-pages.v1`. Drives `tzip pdf-search` and lets `tzip grep` on PDF entries prune non-matching pages before decoding. Needs the `pdf-metadata` feature at build to extract text. On `tzip u`, appends a `.segN` segment instead of rebuilding. See [#182](https://github.com/twitzelbos/tzip/issues/182). |
 | `--pdf-recompress` | off | Decode each PDF's inner `FlateDecode` streams, re-deflate at your `-x` level, store under tzip-native method 65533 (`METHOD_TZIP_PDF_PREFLATE`). Extract is byte-identical. Typical whole-archive shrink 8–15% on PDF-heavy corpora; non-tzip readers reject the entry. Requires the `pdf-preflate` Cargo feature. See [#181](https://github.com/twitzelbos/tzip/issues/181). |
 | `--content-addressed` | off | Entries with the same SHA-256 body share a single LFH offset in the archive. On `tzip u`, deduplicates new entries against **kept + new**. Works on `s3://` targets too (shared-offset composition on the server). See [#183](https://github.com/twitzelbos/tzip/issues/183). |
@@ -738,7 +739,7 @@ Cloudflare R2, GitHub raw, etc.) does, and so does
 
 Every remote read tzip performs — CDR, EOCD, entry bodies, term /
 facet / columnar sidecar bytes, parquet footer + row-group fetches
-during `tzip query` — **pins to the ETag (or `Last-Modified`)
+during `tzip sql` — **pins to the ETag (or `Last-Modified`)
 captured when the archive was opened**. Each Range GET then carries
 `If-Match` (strong ETag) or `If-Unmodified-Since` (fallback), so a
 mid-run replace of the object — someone running `tzip u --atomic`
@@ -935,7 +936,7 @@ Defaults are tuned for S3's documented per-prefix soft limits
 | flag | meaning |
 |---|---|
 | `-p, --password <PW>` / `--password-file <FILE>` | Needed to grep AES-encrypted entries. The encrypted sentinel entries (`.tzip/terms.v1`, `.tzip/facets.v1/<f>`, `.tzip/columnar.v1.parquet`) are decrypted locally too — tzip attaches the password to the reader so the index path still narrows candidates on encrypted archives. |
-| `--cache-dir <DIR>` | Phase-6 disk cache for the CDR + term posting lists keyed on `(url, ETag)`. Repeat greps across the same remote archives skip the CDR + term-index Range GETs. Mirrors `tzip query`'s flag. |
+| `--cache-dir <DIR>` | Phase-6 disk cache for the CDR + term posting lists keyed on `(url, ETag)`. Repeat greps across the same remote archives skip the CDR + term-index Range GETs. Mirrors `tzip sql`'s flag. |
 | `--cache-size-mb <MB>` | Disk-cache byte cap (default 256). |
 | `--cache-ram-mb <MB>` | Phase-6b RAM-tier cap (`0` = disk-only; omitted = 64 MB default). |
 
@@ -1061,7 +1062,7 @@ event.kind
 
 Flags: `--top N` for top-N by count, `--json` for one JSON object
 per line, `--cache-dir DIR` / `--cache-size-mb` / `--cache-ram-mb` for
-client-side index caching (mirrors `tzip query`), `-p / --password` so
+client-side index caching (mirrors `tzip sql`), `-p / --password` so
 encrypted facet sentinels still decrypt against AES archives.
 
 ### Incomplete-result reporting
@@ -1108,9 +1109,9 @@ aggregates or joins — see [Picking the right verb](#picking-the-right-verb).
 
 ---
 
-## SQL via the DuckDB CLI (`tzip query`)
+## SQL via the DuckDB CLI (`tzip sql`)
 
-`tzip query -s "SELECT ..." archive.zip` dispatches to the system
+`tzip sql -s "SELECT ..." archive.zip` dispatches to the system
 `duckdb` CLI with the archive's `.tzip/columnar.v1.parquet`
 sidecar registered as a view named `tzip`. DuckDB handles
 grouping, histograms via `date_trunc`, percentiles, joins across
@@ -1120,7 +1121,7 @@ columnar segments (`.tzip/columnar.v1.parquet.segN`) UNION in
 automatically for archives built with incremental appends.
 
 ```
-$ tzip query -s "SELECT status_code, COUNT(*) FROM tzip GROUP BY status_code" logs.zip
+$ tzip sql -s "SELECT status_code, COUNT(*) FROM tzip GROUP BY status_code" logs.zip
 ┌─────────────┬──────────────┐
 │ status_code │ count_star() │
 ├─────────────┼──────────────┤
@@ -1129,7 +1130,7 @@ $ tzip query -s "SELECT status_code, COUNT(*) FROM tzip GROUP BY status_code" lo
 │ 500         │ 912          │
 └─────────────┴──────────────┘
 
-$ tzip query --format csv \
+$ tzip sql --format csv \
     -s "SELECT path, AVG(latency_ms) AS p50 FROM tzip
         WHERE status_code BETWEEN 500 AND 599 GROUP BY path ORDER BY p50 DESC LIMIT 5" \
     s3://logs/shards/*.zip --cache-dir ~/.cache/tzip
@@ -1322,7 +1323,7 @@ scan.
 
 ```
 # Metadata + full-text query over the corpus — body-free
-tzip query corpus.zip -s "SELECT year, COUNT(*) FROM pdf_paper GROUP BY year"
+tzip sql corpus.zip -s "SELECT year, COUNT(*) FROM pdf_paper GROUP BY year"
 tzip jq 'select(.year > 2023 and .venue == "NeurIPS") | .entry' corpus.zip
 tzip pdf-search "gradient boosting" corpus.zip
 
@@ -1623,7 +1624,7 @@ Called out so operators know what the follow-up PRs will bring:
 
 ---
 
-## RAG foundation (`tzip chunk`, `tzip resolve`, `tzip embed`, `tzip graphrag`, `tzip ask`)
+## RAG foundation (`tzip chunk`, `tzip resolve`, `tzip embed`, `tzip graphrag`, `tzip query`)
 
 **Increments 1-4** of a 5-step ladder toward using a tzip archive
 as the authoritative, byte-addressable source of truth for
@@ -1660,7 +1661,7 @@ RAG / knowledge-graph pipelines:
   carry a `source` tzip:// URI column, and injects the six artifacts
   as `.tzip/graphrag/<name>.v1.parquet` sidecars. LLM cost warning:
   GraphRAG burns a lot of tokens; start small.
-- **`tzip ask`** (increment 4) — hybrid retrieval over the sidecars
+- **`tzip query`** (increment 4) — hybrid retrieval over the sidecars
   from increments 2 and 3. Three modes: `vector` (brute-force cosine
   over the in-memory vector slab), `graph` (BFS ego-net around
   substring-matched entities), `hybrid` (union-dedup by URI with
@@ -1668,14 +1669,16 @@ RAG / knowledge-graph pipelines:
   `.tzip/sig.v1` before reading sidecar bytes; cross-checks the chosen
   embedder's model identifier against the vectors sidecar's to refuse
   mismatched combinations. Text and JSONL output; ANSI colors
-  auto-strip when piped. Named `ask` because `tzip query` is already
-  the inverted-index subcommand.
+  auto-strip when piped. Returns ranked candidates, not LLM-synthesised
+  answers (`tzip ask` is reserved for that). The pre-existing
+  SQL-over-DuckDB `tzip query` was renamed `tzip sql` to free this
+  verb for retrieval.
 
 End-to-end walkthroughs:
 [rag-foundation.md](docs/scenarios/rag-foundation.md) (chunk/resolve),
 [rag-embeddings.md](docs/scenarios/rag-embeddings.md) (embed),
 [rag-graphrag-ingest.md](docs/scenarios/rag-graphrag-ingest.md) (graph),
-[rag-hybrid-query.md](docs/scenarios/rag-hybrid-query.md) (ask).
+[rag-hybrid-query.md](docs/scenarios/rag-hybrid-query.md) (query).
 
 ```bash
 tzip chunk archive.zip --with-manifest
@@ -1685,7 +1688,7 @@ tzip embed archive.zip -o vectors.parquet \
     --api-model text-embedding-3-small --api-key-env OPENAI_API_KEY
 tzip graphrag ingest archive.zip \
     --llm-url https://api.openai.com/v1 --llm-model gpt-4o-mini
-tzip ask archive.zip "what did Alice write about memory safety"
+tzip query archive.zip "what did Alice write about memory safety"
 tzip resolve 'tzip://ca:<sha>#entry=doc.txt&bytes=120-240' --archive archive.zip
 ```
 

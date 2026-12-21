@@ -1,18 +1,21 @@
-//! `tzip query` CLI surface — the SQL-over-DuckDB inverted-index
-//! subcommand. Extracted from `cli.rs` per the pattern established
-//! for `KeygenArgs/SignArgs` (#235) and `MountArgs` (#251): keep the
+//! `tzip sql` CLI surface — SQL-over-DuckDB over the columnar sidecar.
+//!
+//! Renamed from `tzip query` to free that name for the RAG hybrid
+//! retrieval subcommand (`tzip-core/src/cmd/rag/query.rs`). The
+//! runtime still lives at `crate::query` (= `src/index/query.rs`);
+//! only the CLI-visible verb and argv struct names changed.
+//!
+//! Extracted from `cli.rs` per the pattern established for
+//! `KeygenArgs/SignArgs` (#235) and `MountArgs` (#251): keep the
 //! subcommand enum variant in `cli.rs`, but let each subcommand's
 //! Args struct live next to its runtime.
-//!
-//! The runtime still lives at `crate::query` (= `src/index/query.rs`).
-//! This module holds only the argv-parsing shim.
 
 use anyhow::Result;
 use clap::Args;
 use std::path::PathBuf;
 
 #[derive(Args, Debug)]
-pub struct QueryArgs {
+pub struct SqlArgs {
     /// Archives to query. Local, `http(s)://`, `s3://bucket/key.zip`
     /// (shard globs expand via ListObjectsV2). Shards UNION'd under
     /// the DuckDB `tzip` view for one SELECT across every shard.
@@ -29,8 +32,8 @@ pub struct QueryArgs {
     /// Output format. `box` (default): DuckDB's box-drawing tabular
     /// output. `json`: one JSON record per row. `csv`: CSV with a
     /// header row.
-    #[arg(long, value_enum, default_value_t = QueryFormatArg::Box)]
-    pub format: QueryFormatArg,
+    #[arg(long, value_enum, default_value_t = SqlFormatArg::Box)]
+    pub format: SqlFormatArg,
 
     /// Password for AES-encrypted archives. The sidecar itself is a
     /// Store entry and typically not encrypted, but the archive's
@@ -60,18 +63,18 @@ pub struct QueryArgs {
 }
 
 #[derive(Copy, Clone, Debug, clap::ValueEnum)]
-pub enum QueryFormatArg {
+pub enum SqlFormatArg {
     Box,
     Json,
     Csv,
 }
 
-impl QueryArgs {
+impl SqlArgs {
     pub fn into_options(self) -> Result<crate::query::QueryOpts> {
         let format = match self.format {
-            QueryFormatArg::Box => crate::query::QueryFormat::Box,
-            QueryFormatArg::Json => crate::query::QueryFormat::Json,
-            QueryFormatArg::Csv => crate::query::QueryFormat::Csv,
+            SqlFormatArg::Box => crate::query::QueryFormat::Box,
+            SqlFormatArg::Json => crate::query::QueryFormat::Json,
+            SqlFormatArg::Csv => crate::query::QueryFormat::Csv,
         };
         Ok(crate::query::QueryOpts {
             archives: self.archives,

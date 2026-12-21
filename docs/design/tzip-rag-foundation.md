@@ -19,13 +19,15 @@
 >   communities,community_reports}.v1.parquet`. Upstream `graphrag` CLI
 >   is NOT a build dep (operator-installed `pip install graphrag`). See
 >   [docs/scenarios/rag-graphrag-ingest.md](../scenarios/rag-graphrag-ingest.md).
-> - Increment 4: `tzip ask` — hybrid retrieval over the sidecars from
+> - Increment 4: `tzip query` — hybrid retrieval over the sidecars from
 >   increments 2 and 3. Three modes (`vector`, `graph`, `hybrid`), brute-
 >   force cosine over the in-memory vector slab, substring entity match
 >   with BFS ego-net graph expansion, union-dedup + graph_boost, jsonl
 >   and ANSI text output. Signature verification mirrors `tzip resolve`.
->   Named `ask` (not `query`) because `tzip query` is already the
->   inverted-index subcommand. See
+>   The previous SQL-over-DuckDB `tzip query` was renamed `tzip sql` so
+>   this verb could describe retrieval accurately. `tzip query` returns
+>   RANKED CANDIDATES, not LLM-synthesised answers — `tzip ask` is
+>   reserved for a future synthesise-with-LLM subcommand. See
 >   [docs/scenarios/rag-hybrid-query.md](../scenarios/rag-hybrid-query.md).
 >
 > Open questions in §8 remain tracked as follow-ups; the shipped behaviour
@@ -45,7 +47,7 @@ This document specifies **increment 1** of a 5-increment ladder:
 | **1** | **Foundation: `tzip://` URI + `tzip chunk` JSONL** | — (this doc) |
 | 2 | Vector sidecar: `tzip embed` (mock / OpenAI API) | #1 |
 | 3 | Graph sidecar: `tzip graphrag ingest` (bolt-on Python) | #1 |
-| **4** | **Hybrid query: `tzip ask "…"` + `tzip resolve URI`** | #1, #2, #3 |
+| **4** | **Hybrid retrieval: `tzip query "…"` + `tzip resolve URI`** | #1, #2, #3 |
 | 5 | Incremental re-index via per-chunk SHA diff | #1 |
 
 Increments 2–5 are **out of scope here** — this doc specifies only the

@@ -1,4 +1,4 @@
-//! `tzip ask` end-to-end:
+//! `tzip query` end-to-end:
 //!   * vector-only round trip with the mock embedder
 //!   * hybrid retrieval with a graphrag stub producing richer entity +
 //!     community parquets (graph side actually affects ranking)
@@ -174,10 +174,10 @@ print("stub: done", file=sys.stderr)
     fs::set_permissions(dest, perm).unwrap();
 }
 
-/// Vector-mode smoke: chunk + embed, then `tzip ask --mode vector` and
+/// Vector-mode smoke: chunk + embed, then `tzip query --mode vector` and
 /// confirm the JSONL carries at least one hit with full URI + chunk_id.
 #[test]
-fn ask_vector_mock_round_trip() {
+fn query_vector_mock_round_trip() {
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path();
     fs::write(cwd.join("a.txt"), "The quick brown fox jumps over the lazy dog.\n").unwrap();
@@ -193,7 +193,7 @@ fn ask_vector_mock_round_trip() {
     let (ok, stdout, err) = run(
         cwd,
         &[
-            "ask",
+            "query",
             "out.zip",
             "quick brown fox",
             "--mode",
@@ -206,8 +206,8 @@ fn ask_vector_mock_round_trip() {
             "--quiet",
         ],
     );
-    assert!(ok, "ask failed: {err}");
-    assert!(!stdout.trim().is_empty(), "ask returned no results");
+    assert!(ok, "query failed: {err}");
+    assert!(!stdout.trim().is_empty(), "query returned no results");
     let lines: Vec<&str> = stdout.lines().filter(|l| !l.is_empty()).collect();
     assert!(lines.len() >= 1 && lines.len() <= 3);
     // Every line should be a valid JSON object with the expected keys.
@@ -228,7 +228,7 @@ fn ask_vector_mock_round_trip() {
 /// one of the chunks, hybrid ranking should mark that chunk `hybrid`
 /// provenance when the query text matches the entity title.
 #[test]
-fn ask_hybrid_with_graphrag_stub_boosts_matched_chunk() {
+fn query_hybrid_with_graphrag_stub_boosts_matched_chunk() {
     if !pyarrow_available() {
         eprintln!("skipping: pyarrow not installed");
         return;
@@ -270,7 +270,7 @@ fn ask_hybrid_with_graphrag_stub_boosts_matched_chunk() {
     let (ok, stdout, err) = run(
         cwd,
         &[
-            "ask",
+            "query",
             "out.zip",
             "Alice",
             "--mode",
@@ -285,7 +285,7 @@ fn ask_hybrid_with_graphrag_stub_boosts_matched_chunk() {
             "--quiet",
         ],
     );
-    assert!(ok, "ask failed: {err}");
+    assert!(ok, "query failed: {err}");
     let lines: Vec<&str> = stdout.lines().filter(|l| !l.is_empty()).collect();
     assert!(!lines.is_empty());
 
@@ -311,7 +311,7 @@ fn ask_hybrid_with_graphrag_stub_boosts_matched_chunk() {
 
 /// Graph-only: should return exactly the URIs the entity match surfaces.
 #[test]
-fn ask_graph_only_returns_entity_backed_chunks() {
+fn query_graph_only_returns_entity_backed_chunks() {
     if !pyarrow_available() {
         eprintln!("skipping: pyarrow not installed");
         return;
@@ -351,7 +351,7 @@ fn ask_graph_only_returns_entity_backed_chunks() {
     let (ok, stdout, err) = run(
         cwd,
         &[
-            "ask",
+            "query",
             "out.zip",
             "UniqueEntityName",
             "--mode",
@@ -363,7 +363,7 @@ fn ask_graph_only_returns_entity_backed_chunks() {
             "--quiet",
         ],
     );
-    assert!(ok, "ask failed: {err}");
+    assert!(ok, "query failed: {err}");
     let lines: Vec<&str> = stdout.lines().filter(|l| !l.is_empty()).collect();
     assert_eq!(lines.len(), 1, "expected exactly one graph hit: {stdout}");
     let v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
@@ -374,7 +374,7 @@ fn ask_graph_only_returns_entity_backed_chunks() {
 /// Embedder/sidecar model mismatch MUST hard-fail — mismatched embedders
 /// silently return garbage results, so the only safe default is refusal.
 #[test]
-fn ask_embedder_mismatch_fails_loud() {
+fn query_embedder_mismatch_fails_loud() {
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path();
     fs::write(cwd.join("a.txt"), "content\n").unwrap();
@@ -388,7 +388,7 @@ fn ask_embedder_mismatch_fails_loud() {
     let (ok, _, err) = run(
         cwd,
         &[
-            "ask",
+            "query",
             "out.zip",
             "anything",
             "--embedder",
@@ -411,7 +411,7 @@ fn ask_embedder_mismatch_fails_loud() {
 
 /// Two runs over the same archive + query → byte-identical stdout.
 #[test]
-fn ask_determinism_byte_identical_across_runs() {
+fn query_determinism_byte_identical_across_runs() {
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path();
     fs::write(cwd.join("a.txt"), "deterministic content for repeatability\n").unwrap();
@@ -422,7 +422,7 @@ fn ask_determinism_byte_identical_across_runs() {
     assert!(ok);
 
     let args = &[
-        "ask",
+        "query",
         "out.zip",
         "deterministic",
         "--mode",
@@ -443,7 +443,7 @@ fn ask_determinism_byte_identical_across_runs() {
 
 /// The default `text` format auto-disables color when stdout is piped.
 #[test]
-fn ask_text_format_pipe_safe_no_ansi_escapes() {
+fn query_text_format_pipe_safe_no_ansi_escapes() {
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path();
     fs::write(cwd.join("a.txt"), "pipe safety check content\n").unwrap();
@@ -455,7 +455,7 @@ fn ask_text_format_pipe_safe_no_ansi_escapes() {
     let (ok, stdout, err) = run(
         cwd,
         &[
-            "ask",
+            "query",
             "out.zip",
             "pipe",
             "--mode",
@@ -466,7 +466,7 @@ fn ask_text_format_pipe_safe_no_ansi_escapes() {
             "--quiet",
         ],
     );
-    assert!(ok, "ask failed: {err}");
+    assert!(ok, "query failed: {err}");
     // Captured stdout is not a TTY → no color even without --no-color.
     assert!(!stdout.contains('\x1b'), "piped output should have no ANSI: {stdout}");
     assert!(stdout.contains("tzip://"), "piped output should still show URI: {stdout}");

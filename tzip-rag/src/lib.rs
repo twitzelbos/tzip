@@ -34,4 +34,7 @@ pub use chunk::{
 };
 pub use embed::{ApiEmbedder, Embedder, Embedding, MockEmbedder, EMBEDDING_DIM};
 pub use store::{write_vectors_parquet, ParquetWriteError, VectorsParquetMeta};
-pub use query::{GraphIndex, GraphLoadError, QueryResult, RankConfig, RetrievalMode, VectorIndex, VectorsLoadError};
+pub use query::{
+    format_jsonl, format_text, rank, GraphContext, GraphIndex, GraphLoadError, QueryResult,
+    RankConfig, RetrievalMode, TextFormatOpts, VectorIndex, VectorsLoadError,
+};

@@ -153,6 +153,13 @@ pub mod embed_cmd;
 #[cfg(feature = "rag")]
 #[path = "cmd/rag/graphrag.rs"]
 pub mod graphrag_cmd;
+// Increment 4: tzip ask — hybrid retrieval over vectors + graphrag
+// sidecars; returns ranked results with tzip:// citations. (Named
+// `ask` to avoid colliding with the existing `tzip query`
+// inverted-index subcommand.)
+#[cfg(feature = "rag")]
+#[path = "cmd/rag/ask.rs"]
+pub mod ask_cmd;
 
 // #181: reversible PDF-stream recompression. Behind
 // `--features pdf-preflate` because preflate-rs transitively pulls

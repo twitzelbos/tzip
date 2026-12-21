@@ -227,6 +227,19 @@ fn build_embedder(args: &EmbedArgs) -> Result<Box<dyn Embedder>> {
 }
 
 fn inline_chunk(args: &EmbedArgs) -> Result<(Option<String>, Vec<Chunk>)> {
+    // Prefer the archive's existing `.tzip/chunks.v1.jsonl` when
+    // present: all downstream sidecars (graphrag text_units,
+    // vectors) then reference the SAME `tzip://ca:<hash>` URIs, so
+    // hybrid retrieval can join them. Re-chunking inline would snapshot
+    // a different archive hash (the one after a prior --with-manifest
+    // rebuild), stranding the vector URIs away from the chunks and
+    // graphrag URIs. Falls back to inline chunking when no sidecar
+    // exists — the operator skipped `tzip chunk` or is embedding a
+    // fresh archive.
+    if let Some(from_archive) = load_chunks_from_archive(args)? {
+        return Ok(from_archive);
+    }
+
     // Build a ChunkArgs that mirrors our settings, then invoke the
     // shared chunker. We ask for stdout output, capture it, re-parse.
     // Simpler than refactoring chunk::run to return the chunks
@@ -267,6 +280,62 @@ fn inline_chunk(args: &EmbedArgs) -> Result<(Option<String>, Vec<Chunk>)> {
     let _ = (tmp_path, &sha);
 
     Ok((sha, chunks))
+}
+
+/// Streams `.tzip/chunks.v1.jsonl` out of the archive (local paths
+/// only) and parses it. Returns `Ok(None)` when the sidecar is
+/// absent or the archive URI is remote — callers fall back to inline
+/// chunking in both cases. PQC-encrypted archives are decrypted via
+/// the operator's `--identity` key(s).
+fn load_chunks_from_archive(args: &EmbedArgs) -> Result<Option<(Option<String>, Vec<Chunk>)>> {
+    if args.archive.starts_with("s3://")
+        || args.archive.starts_with("http://")
+        || args.archive.starts_with("https://")
+    {
+        return Ok(None);
+    }
+
+    let opened = match crate::reader::open_archive(&args.archive) {
+        Ok(o) => o,
+        Err(_) => return Ok(None),
+    };
+    let mut arch = opened.into_archive();
+
+    let sidecar = crate::chunk_cmd::CHUNKS_SIDECAR_NAME;
+    // Take the last entry with this name — mirrors how `tzip cat`
+    // resolves name collisions (later entries shadow earlier ones).
+    let entry_ids: Vec<usize> = arch
+        .iter_entries()
+        .enumerate()
+        .filter(|(_, e)| e.name == sidecar)
+        .map(|(i, _)| i)
+        .collect();
+    let entry_idx = match entry_ids.last() {
+        Some(&i) => i,
+        None => return Ok(None),
+    };
+
+    let identities: Vec<crate::pqc::HybridIdentity> = args
+        .identity
+        .iter()
+        .map(|p| crate::pqc::read_hybrid_priv_file(p))
+        .collect::<Result<_>>()
+        .context("tzip embed: load --identity key(s)")?;
+    let identities_opt: Option<&[crate::pqc::HybridIdentity]> = if identities.is_empty() {
+        None
+    } else {
+        Some(&identities)
+    };
+
+    let mut bytes: Vec<u8> = Vec::new();
+    arch.stream_entry_to_with_identities(entry_idx, None, identities_opt, &mut bytes)
+        .context("tzip embed: decompress .tzip/chunks.v1.jsonl")?;
+
+    let tmp = tempfile::NamedTempFile::new().context("tzip embed: tempfile")?;
+    std::fs::write(tmp.path(), &bytes)
+        .context("tzip embed: write chunks sidecar tempfile")?;
+    let out = load_chunks_jsonl(&tmp.path().to_path_buf())?;
+    Ok(Some(out))
 }
 
 fn load_chunks_jsonl(path: &PathBuf) -> Result<(Option<String>, Vec<Chunk>)> {

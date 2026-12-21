@@ -383,19 +383,74 @@ fn graphrag_ingest_rejects_remote_archive() {
     );
 }
 
-/// Helper: extract the chunks sidecar from the archive to a local
-/// file at `.tzip/chunks.v1.jsonl` (relative to cwd). Used to work
-/// around the current `--with-manifest` sync side-effect that drops
-/// pre-existing `.tzip/` sidecars across successive injections.
-fn save_chunks_sidecar_locally(cwd: &Path, archive: &str) {
-    fs::create_dir_all(cwd.join(".tzip")).unwrap();
+/// Regression for [#271](https://github.com/twitzelbos/tzip/issues/271):
+/// `--with-manifest` across chunk → embed → graphrag ingest MUST
+/// preserve the pre-existing RAG sidecars. Before the fix, each
+/// injection rebuilt the archive and the rebuild path stripped ALL
+/// `.tzip/*` entries indiscriminately (to kill stale CDR-offset
+/// indices), taking the content-addressed RAG sidecars with them.
+#[test]
+fn with_manifest_preserves_prior_rag_sidecars_across_pipeline() {
+    if !pyarrow_available() {
+        eprintln!("skipping: pyarrow not installed");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    fs::write(cwd.join("a.txt"), "Alice met Bob at the library.\n").unwrap();
+    fs::write(cwd.join("b.txt"), "Charlie read a book.\n").unwrap();
+
+    let (ok, _, err) = run(cwd, &["create", "out.zip", "a.txt", "b.txt", "-m", "store", "-q"]);
+    assert!(ok, "create: {err}");
+    let (ok, _, err) = run(cwd, &["chunk", "out.zip", "--with-manifest", "--quiet"]);
+    assert!(ok, "chunk --with-manifest: {err}");
+    let (ok, _, err) = run(cwd, &["embed", "out.zip", "--with-manifest", "--quiet"]);
+    assert!(ok, "embed --with-manifest: {err}");
+
+    let stub = cwd.join("graphrag-stub.py");
+    write_graphrag_stub(&stub);
+    let (ok, _, err) = run(
+        cwd,
+        &[
+            "graphrag", "ingest", "out.zip",
+            "--llm-url", "http://x",
+            "--llm-model", "m",
+            "--graphrag-bin", stub.to_str().unwrap(),
+            "--quiet",
+        ],
+    );
+    assert!(ok, "graphrag ingest --with-manifest: {err}");
+
+    // List the archive contents and assert all three sidecar
+    // families survived. Payload entries must survive too.
     let out = Command::new(tzip_bin())
         .current_dir(cwd)
-        .args(["cat", archive, ".tzip/chunks.v1.jsonl"])
+        .args(["ls", "out.zip"])
         .output()
-        .expect("cat chunks sidecar");
-    assert!(out.status.success(), "cat chunks: {:?}", out.stderr);
-    fs::write(cwd.join(".tzip/chunks.v1.jsonl"), out.stdout).unwrap();
+        .expect("tzip ls");
+    assert!(
+        out.status.success(),
+        "ls: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let listing = String::from_utf8_lossy(&out.stdout);
+    for expected in &[
+        "a.txt",
+        "b.txt",
+        ".tzip/chunks.v1.jsonl",
+        ".tzip/vectors.v1.parquet",
+        ".tzip/graphrag/documents.v1.parquet",
+        ".tzip/graphrag/entities.v1.parquet",
+        ".tzip/graphrag/relationships.v1.parquet",
+        ".tzip/graphrag/communities.v1.parquet",
+        ".tzip/graphrag/community_reports.v1.parquet",
+        ".tzip/graphrag/text_units.v1.parquet",
+    ] {
+        assert!(
+            listing.lines().any(|l| l.contains(expected)),
+            "missing sidecar {expected} from archive listing:\n{listing}"
+        );
+    }
 }
 
 /// `tzip graphrag ingest --incremental` on an archive whose chunks
@@ -417,10 +472,6 @@ fn graphrag_incremental_noop_skips_subprocess() {
     let (ok, _, err) = run(cwd, &["chunk", "out.zip", "--with-manifest", "--quiet"]);
     assert!(ok, "chunk: {err}");
 
-    // Cache the chunks sidecar locally — baseline graphrag ingest's
-    // `tzip u`-based injection drops it from the archive.
-    save_chunks_sidecar_locally(cwd, "out.zip");
-
     let stub = cwd.join("graphrag-stub.py");
     write_graphrag_stub(&stub);
 
@@ -435,10 +486,6 @@ fn graphrag_incremental_noop_skips_subprocess() {
         ],
     );
     assert!(ok, "baseline ingest: {err}");
-
-    // Re-inject chunks sidecar (preserves graphrag sidecars).
-    let (ok, _, err) = run(cwd, &["u", "out.zip", ".tzip/chunks.v1.jsonl", "-q"]);
-    assert!(ok, "re-inject chunks sidecar: {err}");
 
     // Replace stub with one that exits non-zero — proves the
     // incremental path never calls it.
@@ -506,18 +553,12 @@ fn graphrag_incremental_drift_bails() {
     let (ok, _, err) = run(cwd, &["u", "out.zip", "c.txt", "-q"]);
     assert!(ok, "tzip u: {err}");
 
-    // Produce the current chunks sidecar to a local file (doesn't
-    // modify archive) — reflects {a,b,c} chunks post-c.txt. Then
-    // `tzip u` it into the archive at `.tzip/chunks.v1.jsonl` without
-    // using `--with-manifest`, so the graphrag sidecars stay put.
-    fs::create_dir_all(cwd.join(".tzip")).unwrap();
-    let (ok, _, err) = run(
-        cwd,
-        &["chunk", "out.zip", "-o", ".tzip/chunks.v1.jsonl", "-q"],
-    );
-    assert!(ok, "chunk to local file: {err}");
-    let (ok, _, err) = run(cwd, &["u", "out.zip", ".tzip/chunks.v1.jsonl", "-q"]);
-    assert!(ok, "tzip u chunks sidecar: {err}");
+    // Refresh the chunks sidecar via --with-manifest. Post-#271
+    // `--with-manifest` preserves other `.tzip/` RAG sidecars across
+    // rebuild, so the graphrag sidecars from the baseline ingest stay
+    // put and --incremental has prior state to compare against.
+    let (ok, _, err) = run(cwd, &["chunk", "out.zip", "--with-manifest", "--quiet"]);
+    assert!(ok, "re-chunk --with-manifest: {err}");
 
     let (ok, _, err) = run(
         cwd,

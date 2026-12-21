@@ -574,20 +574,9 @@ fn inject_sidecar_into_archive(
     archive: &str,
     embeddings: &[Embedding],
     meta: &VectorsParquetMeta,
-    _quiet: bool,
+    quiet: bool,
 ) -> Result<()> {
     use tempfile::tempdir;
-
-    let is_remote = archive.starts_with("http://")
-        || archive.starts_with("https://")
-        || archive.starts_with("s3://");
-    if is_remote {
-        bail!(
-            "tzip embed --with-manifest is local-only in this increment; \
-             use --output to write the parquet next to the remote archive, \
-             then upload it as a separate object"
-        );
-    }
 
     let staging = tempdir().context("tzip embed: staging tempdir")?;
     let tzip_dir = staging.path().join(".tzip");
@@ -598,69 +587,19 @@ fn inject_sidecar_into_archive(
     write_vectors_parquet(f, embeddings, meta)
         .context("tzip embed: write parquet to staging")?;
 
-    // Invoke update::run_update with the staging directory as --paths
-    // and the archive as --archive. Same shape as tzip chunk's
-    // --with-manifest path — mirrors its invariants (delete=none,
-    // update=true, atomic for local path).
-    let abs_archive = std::fs::canonicalize(archive)
-        .with_context(|| format!("tzip embed: canonicalize {archive}"))?;
-
-    let opts = crate::options::Options {
-        archive: abs_archive,
-        paths: vec![staging.path().to_path_buf()],
-        method: crate::method::Method::Deflate,
-        level: 6,
-        cpu_jobs: num_cpus::get_physical().max(1),
-        read_jobs: 2,
-        walk_jobs: 2,
-        password: None,
-        sort: false,
-        exclude: vec![],
-        quiet: true,
-        verbose: false,
-        keep_cache: false,
-        streaming: false,
-        solid: false,
-        tui: false,
-        classic_walk: false,
-        dispatch_io: false,
-        usb_info: false,
-        warn_contention: false,
-        #[cfg(any(
-            all(feature = "raw-apfs", target_os = "macos"),
-            target_os = "linux"
-        ))]
-        raw_block: false,
-        #[cfg(all(feature = "raw-apfs", any(target_os = "macos", target_os = "linux")))]
-        apfs_device: None,
-        #[cfg(all(feature = "io-uring", target_os = "linux"))]
-        io_uring: false,
-        basename_only: true,
-        user_flags: crate::options::UserSetFlags::default(),
-        update: true,
-        delete: vec![],
-        resume_upload_id: None,
-        verify_resume: false,
-        atomic: true,
-        write_md5: false,
-        write_sha256: false,
-        index_names: false,
-        index_terms: Vec::new(),
-        facet: Vec::new(),
-        write_columnar: None,
-        strict_columnar: false,
-        pdf_recompress: false,
-        pdf_metadata: false,
-        content_addressed: false,
-        pdf_fulltext: false,
-        recipients: Vec::new(),
-        pqc_recipient_overrides: std::collections::HashMap::new(),
-        rewrap: false,
-        pqc_rewrap_identities: vec![],
-    };
-
-    crate::walker::with_empty_archive_prefix(|| crate::update::run_update(opts))
-        .context("tzip embed: inject sidecar via update::run_update")?;
+    // Scheme-aware dispatch via the #265 helper. Local paths still
+    // flow through `update::run_update` (preserving the #273 whitelist
+    // for prior chunks + graphrag sidecars); s3:// routes through
+    // `run_update_s3` (MPU + If-Match CAS); http(s):// routes through
+    // `run_update_http_serve` (download -> local update -> PUT with
+    // If-Match).
+    crate::update_remote_sidecar::inject_sidecar_via_update(
+        archive,
+        staging.path(),
+        &[VECTORS_SIDECAR_NAME],
+        quiet,
+    )
+    .with_context(|| format!("tzip embed: inject {VECTORS_SIDECAR_NAME} into {archive}"))?;
 
     Ok(())
 }

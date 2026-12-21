@@ -702,7 +702,7 @@ fn query_prune_worker_inherits_opening_etag_no_second_probe() {
     let (ok, stdout, stderr) = run_tzip(
         tmp.path(),
         &[
-            "sql",
+            "query",
             "--format",
             "csv",
             "--sql",

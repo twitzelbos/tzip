@@ -223,7 +223,7 @@ fn query_unions_base_and_segments_via_duckdb() {
     // 6 + 6 + 3 = 15 rows across base + seg1 + seg2.
     let out = run(
         tmp.path(),
-        &["sql", "--format", "csv", "-s", "SELECT COUNT(*) AS n FROM tzip", "out.zip"],
+        &["query", "--format", "csv", "-s", "SELECT COUNT(*) AS n FROM tzip", "out.zip"],
     );
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -237,7 +237,7 @@ fn query_unions_base_and_segments_via_duckdb() {
     let out = run(
         tmp.path(),
         &[
-            "sql",
+            "query",
             "--format",
             "csv",
             "-s",
@@ -286,7 +286,7 @@ fn query_works_on_archive_with_only_base_sidecar() {
     );
     let out = run(
         tmp.path(),
-        &["sql", "--format", "csv", "-s", "SELECT COUNT(*) FROM tzip", "out.zip"],
+        &["query", "--format", "csv", "-s", "SELECT COUNT(*) FROM tzip", "out.zip"],
     );
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(

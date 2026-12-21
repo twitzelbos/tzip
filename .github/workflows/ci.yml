@@ -109,6 +109,22 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && runner.environment == 'github-hosted'
         run: sudo apt-get update && sudo apt-get install -y p7zip-full fuse3 libfuse3-dev libdbus-1-dev pkg-config
 
+      # #266: `tzip graphrag ingest`'s stub integration test drives
+      # a Python script that fabricates canned GraphRAG parquet
+      # outputs via `pyarrow`. Without pyarrow on PATH the test
+      # self-skips; install it so CI actually runs the happy-path
+      # round-trip. Matches the pattern we use for libdbus-1-dev
+      # (#243): GitHub-hosted only, since self-hosted Ubuntu runners
+      # already have pyarrow installed at provisioning time.
+      # `--break-system-packages` works around PEP 668 on Ubuntu
+      # 24.04's system Python; the stub test just needs
+      # `python3 -c "import pyarrow"` to succeed.
+      - name: Install pyarrow (Ubuntu)
+        if: matrix.os == 'ubuntu-latest' && runner.environment == 'github-hosted'
+        run: |
+          python3 -m pip install --user --break-system-packages pyarrow
+          python3 -c "import pyarrow; print('pyarrow', pyarrow.__version__)"
+
       - name: Install p7zip (macOS)
         if: matrix.os == 'macos-latest'
         run: brew install p7zip

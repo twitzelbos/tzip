@@ -112,8 +112,7 @@ mod tests {
     #[test]
     fn dispatch_pdf_per_page() {
         let pages = vec!["a".to_string(), "b".to_string()];
-        let mut cfg = ChunkConfig::default();
-        cfg.pdf_pages = true;
+        let cfg = ChunkConfig { pdf_pages: true, ..ChunkConfig::default() };
         let out = chunk_entry(ChunkInput::PdfPages(&pages), ChunkFormat::Pdf, &cfg);
         assert_eq!(out.len(), 2);
     }

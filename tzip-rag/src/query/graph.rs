@@ -184,7 +184,7 @@ impl GraphIndex {
                 .push(rel.source.clone());
         }
         // Dedupe adjacency lists for deterministic traversal.
-        for (_, v) in idx.adjacency.iter_mut() {
+        for v in idx.adjacency.values_mut() {
             v.sort();
             v.dedup();
         }
@@ -196,7 +196,7 @@ impl GraphIndex {
                     .push(rid.clone());
             }
         }
-        for (_, v) in idx.reports_by_entity.iter_mut() {
+        for v in idx.reports_by_entity.values_mut() {
             v.sort();
             v.dedup();
         }

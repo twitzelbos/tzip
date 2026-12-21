@@ -197,6 +197,12 @@ fn verify_ca_sha_if_local(archive_ref: &ArchiveRef, archive_spec: &str) -> Resul
     Ok(())
 }
 
+/// Thin wrapper for other rag subcommands (`tzip query`) to reuse the
+/// same signature-verify contract without pulling in all of resolve.
+pub fn verify_signature_public(archive_spec: &str, signers: &[PathBuf]) -> Result<()> {
+    verify_signature(archive_spec, signers)
+}
+
 /// Integrity + (optional) authenticity check against `.tzip/sig.v1`.
 ///
 ///  * Sentinel missing: tolerated (nothing to verify). Users who need

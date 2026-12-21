@@ -8,11 +8,14 @@ pub use crate::options::{resolve_password, Options, UserSetFlags};
 
 // Subcommand Args defined alongside their command modules per #234, to keep cli.rs under deslop-please's `long-file` cap.
 pub use crate::keygen::{KeygenArgs, KeyringArgs};
+pub use crate::query_cli::{QueryArgs, QueryFormatArg};
 pub use crate::sign::{SignArgs, SignOptions};
 #[cfg(feature = "rag")]
 pub use crate::{chunk_cmd::{ChunkArgs, ChunkFormatArg}, embed_cmd::{EmbedArgs, EmbedderKindArg}, resolve_cmd::ResolveArgs};
 #[cfg(feature = "rag")]
 pub use crate::graphrag_cmd::{GraphragArgs, GraphragCmd, GraphragIngestArgs};
+#[cfg(feature = "rag")]
+pub use crate::ask_cmd::{AskArgs, AskModeArg, OutputFormatArg};
 
 impl UserSetFlags {
     /// Call with the matches of the `create` or `u` subcommand.
@@ -134,11 +137,14 @@ pub enum Cmd {
     /// #242: hybrid recipient public keys in the system keyring (macOS Keychain / Linux Secret Service / Windows Cred. Mgr.); backs writable PQC mount recipient resolution.
     Keyring(KeyringArgs),
 
-    /// RAG — chunk JSONL (#256), resolve (#256), embed (#258), graphrag ingest (#262).
+    /// RAG — chunk JSONL (#256), resolve (#256), embed (#258), graphrag ingest (#262), ask (inc. 4).
     #[cfg(feature = "rag")] Chunk(ChunkArgs),
     #[cfg(feature = "rag")] Resolve(ResolveArgs),
     #[cfg(feature = "rag")] Embed(EmbedArgs),
     #[cfg(feature = "rag")] Graphrag(GraphragArgs),
+    /// Hybrid retrieval over the archive's RAG sidecars (vectors +
+    /// graphrag); returns ranked results with tzip:// citations.
+    #[cfg(feature = "rag")] Ask(AskArgs),
 }
 
 // ── Create ─────────────────────────────────────────────────────────────────
@@ -1706,82 +1712,8 @@ impl AggregateArgs {
 }
 
 // ── Query (SQL via DuckDB) ─────────────────────────────────────────────────
-
-#[derive(Args, Debug)]
-pub struct QueryArgs {
-    /// Archives to query. Local, `http(s)://`, `s3://bucket/key.zip`
-    /// (shard globs expand via ListObjectsV2). Shards UNION'd under
-    /// the DuckDB `tzip` view for one SELECT across every shard.
-    #[arg(required = true, value_name = "ARCHIVE")]
-    pub archives: Vec<String>,
-
-    /// SQL to run. The columnar sidecar is registered as a view
-    /// named `tzip`, so `SELECT status, COUNT(*) FROM tzip GROUP BY
-    /// status` is the most common shape. Multiple statements are
-    /// allowed; terminate each with `;`.
-    #[arg(short = 's', long = "sql", value_name = "SQL")]
-    pub sql: String,
-
-    /// Output format. `box` (default): DuckDB's box-drawing tabular
-    /// output. `json`: one JSON record per row. `csv`: CSV with a
-    /// header row.
-    #[arg(long, value_enum, default_value_t = QueryFormatArg::Box)]
-    pub format: QueryFormatArg,
-
-    /// Password for AES-encrypted archives. The sidecar itself is a
-    /// Store entry and typically not encrypted, but the archive's
-    /// EOCD / CDR parse paths still need it on AES-sealed archives.
-    #[arg(short = 'p', long)]
-    pub password: Option<String>,
-
-    /// Client-side on-disk LRU cache for sidecar reads. Empty value
-    /// = platform-standard cache dir; omit the flag to skip caching.
-    #[arg(long, value_name = "DIR")]
-    pub cache_dir: Option<PathBuf>,
-
-    /// Cap on the on-disk cache size in megabytes. Oldest entries
-    /// are evicted first when the budget is exceeded. Default 256 MB.
-    #[arg(long, value_name = "MB", default_value_t = 256u64)]
-    pub cache_size_mb: u64,
-
-    /// Phase-6b RAM-tier cap. `0` disables the in-process LRU
-    /// (disk-only). Omitted → 64 MB default.
-    #[arg(long, value_name = "MB")]
-    pub cache_ram_mb: Option<u64>,
-
-    #[arg(short = 'q', long)]
-    pub quiet: bool,
-    #[arg(short = 'v', long)]
-    pub verbose: bool,
-}
-
-#[derive(Copy, Clone, Debug, clap::ValueEnum)]
-pub enum QueryFormatArg {
-    Box,
-    Json,
-    Csv,
-}
-
-impl QueryArgs {
-    pub fn into_options(self) -> Result<crate::query::QueryOpts> {
-        let format = match self.format {
-            QueryFormatArg::Box => crate::query::QueryFormat::Box,
-            QueryFormatArg::Json => crate::query::QueryFormat::Json,
-            QueryFormatArg::Csv => crate::query::QueryFormat::Csv,
-        };
-        Ok(crate::query::QueryOpts {
-            archives: self.archives,
-            sql: self.sql,
-            format,
-            password: self.password,
-            cache: cache_spec_from_flags_with_ram(
-                self.cache_dir,
-                self.cache_size_mb,
-                self.cache_ram_mb,
-            ),
-        })
-    }
-}
+// `QueryArgs` + `QueryFormatArg` + impl live in `src/cmd/query_cli.rs`
+// per the #235/#251 pattern. Re-exported above.
 
 // ── Jq (streamed JSON filter) ──────────────────────────────────────────────
 
@@ -1871,34 +1803,9 @@ impl JqArgs {
     }
 }
 
-/// `--cache-dir` + `--cache-size-mb` → IndexCacheSpec with explicit
-/// RAM-tier budget. `ram_mb = Some(0)` disables RAM; `None` = 64 MB.
-pub(crate) fn cache_spec_from_flags_with_ram(
-    dir: Option<PathBuf>,
-    size_mb: u64,
-    ram_mb: Option<u64>,
-) -> Option<crate::indexcache::IndexCacheSpec> {
-    let dir = match dir {
-        None => return None,
-        Some(p) if p.as_os_str().is_empty() => {
-            match crate::indexcache::IndexCache::default_dir() {
-                Some(d) => d,
-                None => return None,
-            }
-        }
-        Some(p) => p,
-    };
-    let ram_max_bytes = match ram_mb {
-        Some(0) => None,
-        Some(mb) => Some(mb.saturating_mul(1024 * 1024)),
-        None => Some(crate::indexcache::DEFAULT_RAM_MAX_BYTES),
-    };
-    Some(crate::indexcache::IndexCacheSpec {
-        dir,
-        max_bytes: size_mb.saturating_mul(1024 * 1024),
-        ram_max_bytes,
-    })
-}
+// `cache_spec_from_flags_with_ram` now lives in `crate::indexcache` so
+// both `cli` and `query_cli` can call it without forming a module cycle.
+use crate::indexcache::cache_spec_from_flags_with_ram;
 
 // ── Verify (#188 manifest-v2 check) ───────────────────────────────────────
 

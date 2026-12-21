@@ -380,6 +380,10 @@ name = "rag_graphrag"
 path = "tests/cmd/rag/graphrag.rs"
 required-features = ["rag"]
 [[test]]
+name = "rag_ask"
+path = "tests/cmd/rag/ask.rs"
+required-features = ["rag"]
+[[test]]
 name = "crash_matrix"
 path = "tests/zip/crash_matrix.rs"
 [[test]]

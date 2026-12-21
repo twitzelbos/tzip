@@ -31,6 +31,7 @@ today — and in published cloud pricing / disk-level numbers.
 - [RAG foundation: chunk a corpus, resolve citations](rag-foundation.md) — `tzip chunk` + `tzip resolve` + `tzip://` URI (#256, increment 1)
 - [RAG embeddings: parquet vector sidecar with provenance](rag-embeddings.md) — `tzip embed` (mock / OpenAI-compatible), `.tzip/vectors.v1.parquet` sidecar (increment 2)
 - [RAG GraphRAG ingest: knowledge-graph sidecars with tzip:// provenance](rag-graphrag-ingest.md) — `tzip graphrag ingest` bolt-on over Microsoft's Python GraphRAG (increment 3)
+- [RAG hybrid query: `tzip ask` over vectors + graphrag sidecars](rag-hybrid-query.md) — brute-force cosine, entity ego-net expansion, union-dedup + graph_boost; `.tzip/sig.v1` verified before reading sidecar bytes (increment 4)
 - [Post-quantum recipient encryption](pqc-recipient-encryption.md) — hybrid-KEM wrap + writable mount with per-entry preservation + system keyring (#238, #242, #240, #243)
 
 Each story covers:

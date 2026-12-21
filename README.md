@@ -1623,9 +1623,9 @@ Called out so operators know what the follow-up PRs will bring:
 
 ---
 
-## RAG foundation (`tzip chunk`, `tzip resolve`, `tzip embed`, `tzip graphrag`)
+## RAG foundation (`tzip chunk`, `tzip resolve`, `tzip embed`, `tzip graphrag`, `tzip ask`)
 
-**Increments 1-3** of a 5-step ladder toward using a tzip archive
+**Increments 1-4** of a 5-step ladder toward using a tzip archive
 as the authoritative, byte-addressable source of truth for
 RAG / knowledge-graph pipelines:
 
@@ -1660,11 +1660,22 @@ RAG / knowledge-graph pipelines:
   carry a `source` tzip:// URI column, and injects the six artifacts
   as `.tzip/graphrag/<name>.v1.parquet` sidecars. LLM cost warning:
   GraphRAG burns a lot of tokens; start small.
+- **`tzip ask`** (increment 4) — hybrid retrieval over the sidecars
+  from increments 2 and 3. Three modes: `vector` (brute-force cosine
+  over the in-memory vector slab), `graph` (BFS ego-net around
+  substring-matched entities), `hybrid` (union-dedup by URI with
+  `--graph-boost` applied to chunks surfaced by both paths). Verifies
+  `.tzip/sig.v1` before reading sidecar bytes; cross-checks the chosen
+  embedder's model identifier against the vectors sidecar's to refuse
+  mismatched combinations. Text and JSONL output; ANSI colors
+  auto-strip when piped. Named `ask` because `tzip query` is already
+  the inverted-index subcommand.
 
 End-to-end walkthroughs:
 [rag-foundation.md](docs/scenarios/rag-foundation.md) (chunk/resolve),
 [rag-embeddings.md](docs/scenarios/rag-embeddings.md) (embed),
-[rag-graphrag-ingest.md](docs/scenarios/rag-graphrag-ingest.md) (graph).
+[rag-graphrag-ingest.md](docs/scenarios/rag-graphrag-ingest.md) (graph),
+[rag-hybrid-query.md](docs/scenarios/rag-hybrid-query.md) (ask).
 
 ```bash
 tzip chunk archive.zip --with-manifest
@@ -1674,13 +1685,14 @@ tzip embed archive.zip -o vectors.parquet \
     --api-model text-embedding-3-small --api-key-env OPENAI_API_KEY
 tzip graphrag ingest archive.zip \
     --llm-url https://api.openai.com/v1 --llm-model gpt-4o-mini
+tzip ask archive.zip "what did Alice write about memory safety"
 tzip resolve 'tzip://ca:<sha>#entry=doc.txt&bytes=120-240' --archive archive.zip
 ```
 
-All four subcommands live behind the default-on `rag` feature; the
+All five subcommands live behind the default-on `rag` feature; the
 pure-algorithms crate is `tzip-rag/` (workspace member, no tzip-core
-dependency). Increments 4–5 (hybrid query, incremental re-index)
-live downstream and are tracked in the
+dependency). Increment 5 (incremental re-index via per-chunk SHA
+diff) is still downstream and is tracked in the
 [design doc](docs/design/tzip-rag-foundation.md).
 
 ---

@@ -394,7 +394,7 @@ fn embed_all(
                 batch.len()
             );
         }
-        for (c, v) in batch.iter().zip(vectors.into_iter()) {
+        for (c, v) in batch.iter().zip(vectors) {
             // Chunk.source is the serialised URI text; parse back to
             // a TzipUri for the Embedding struct, which carries the
             // typed form so downstream code doesn't have to reparse.

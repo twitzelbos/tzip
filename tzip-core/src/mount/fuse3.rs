@@ -744,11 +744,11 @@ impl Filesystem for TzipFs {
         ];
         let mut cur_offset = 1i64;
         for (child_ino, _kind, name) in synthetic {
-            if offset < cur_offset {
-                if reply.add(child_ino, cur_offset, FileType::Directory, OsStr::from_bytes(&name)) {
-                    reply.ok();
-                    return;
-                }
+            if offset < cur_offset
+                && reply.add(child_ino, cur_offset, FileType::Directory, OsStr::from_bytes(&name))
+            {
+                reply.ok();
+                return;
             }
             cur_offset += 1;
         }
@@ -824,7 +824,7 @@ fn to_file_attr(a: Attr, writable: bool) -> FileAttr {
     FileAttr {
         ino: a.ino,
         size: a.size,
-        blocks: (a.size + 511) / 512,
+        blocks: a.size.div_ceil(512),
         atime: time,
         mtime: time,
         ctime: time,

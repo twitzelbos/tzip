@@ -209,7 +209,7 @@ fn ask_vector_mock_round_trip() {
     assert!(ok, "ask failed: {err}");
     assert!(!stdout.trim().is_empty(), "ask returned no results");
     let lines: Vec<&str> = stdout.lines().filter(|l| !l.is_empty()).collect();
-    assert!(lines.len() >= 1 && lines.len() <= 3);
+    assert!(!lines.is_empty() && lines.len() <= 3);
     // Every line should be a valid JSON object with the expected keys.
     for line in &lines {
         let v: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| {

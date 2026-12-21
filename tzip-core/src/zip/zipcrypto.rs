@@ -151,8 +151,8 @@ mod tests {
         // 12-byte header: 11 random bytes + the verify byte. "Random"
         // for test determinism is just a known sequence.
         let mut header = [0u8; 12];
-        for i in 0..11 {
-            header[i] = (i as u8).wrapping_mul(17) ^ 0x5a;
+        for (i, byte) in header.iter_mut().enumerate().take(11) {
+            *byte = (i as u8).wrapping_mul(17) ^ 0x5a;
         }
         header[11] = verify;
         for b in header.iter() {

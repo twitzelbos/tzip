@@ -135,91 +135,6 @@ pub fn decompress<R: Read, W: Write>(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Store is trivial, but exercises the full `decompress` entry point
-    /// end-to-end. `ReadMethod::Store` doesn't touch compcol — the real
-    /// coverage of the compcol adapter lives in `drive_compcol_smoke`.
-    #[test]
-    fn store_roundtrips() {
-        let payload = b"hello store".to_vec();
-        let mut out = Vec::new();
-        let n = decompress(
-            ReadMethod::Store,
-            std::io::Cursor::new(&payload),
-            payload.len() as u64,
-            &mut out,
-        )
-        .unwrap();
-        assert_eq!(n as usize, payload.len());
-        assert_eq!(out, payload);
-    }
-
-    /// Validate the push-pull adapter with a tiny decoder that returns
-    /// `StreamEnd` after copying input to output — no feature flags
-    /// needed, and it touches every branch of `drive_compcol`.
-    #[test]
-    fn drive_compcol_smoke() {
-        use compcol::{Error as CcErr, Progress, Status};
-
-        struct Identity {
-            done: bool,
-        }
-
-        impl CompcolDecoder for Identity {
-            fn decode(
-                &mut self,
-                input: &[u8],
-                output: &mut [u8],
-            ) -> Result<(Progress, Status), CcErr> {
-                if self.done {
-                    return Ok((Progress { consumed: 0, written: 0 }, Status::StreamEnd));
-                }
-                let n = input.len().min(output.len());
-                output[..n].copy_from_slice(&input[..n]);
-                let status = if n < input.len() {
-                    Status::OutputFull
-                } else {
-                    Status::InputEmpty
-                };
-                Ok((Progress { consumed: n, written: n }, status))
-            }
-            fn finish(
-                &mut self,
-                _output: &mut [u8],
-            ) -> Result<(Progress, Status), CcErr> {
-                self.done = true;
-                Ok((Progress { consumed: 0, written: 0 }, Status::StreamEnd))
-            }
-            fn reset(&mut self) {
-                self.done = false;
-            }
-            fn discard_output(
-                &mut self,
-                _input: &[u8],
-                _n: usize,
-            ) -> Result<(Progress, Status), CcErr> {
-                Ok((Progress { consumed: 0, written: 0 }, Status::InputEmpty))
-            }
-        }
-
-        // 200 KiB — big enough to exercise multiple refills.
-        let payload: Vec<u8> = (0..200 * 1024).map(|i| (i & 0xff) as u8).collect();
-        let mut out = Vec::new();
-        let n = drive_compcol(
-            "identity",
-            Identity { done: false },
-            std::io::Cursor::new(&payload),
-            &mut out,
-        )
-        .unwrap();
-        assert_eq!(n as usize, payload.len());
-        assert_eq!(out, payload);
-    }
-}
-
 /// Entries above this uncompressed size fall back to the streaming
 /// `flate2` (miniz_oxide) decoder so we don't hold ~2× the body size
 /// in per-worker RAM. libdeflater is one-shot: it wants the whole
@@ -247,11 +162,10 @@ fn decompress_deflate<R: Read, W: Write>(
     let mut input: Vec<u8> = Vec::new();
     src.read_to_end(&mut input)
         .context("read deflate body into one-shot buffer")?;
-    let mut out: Vec<u8> = Vec::with_capacity(uncomp_size as usize);
-    // SAFETY: libdeflater writes exactly `n` bytes; we truncate to
-    // `n` before exposing the buffer. `u8` has no drop, so leaving
-    // the tail uninitialized can't cause UB on an early return.
-    unsafe { out.set_len(uncomp_size as usize); }
+    // Zero-init rather than `set_len` on uninit capacity — reading
+    // from an uninitialized `&mut [u8]` is UB even for `u8`, and the
+    // zero-init cost is dominated by the decompression work itself.
+    let mut out: Vec<u8> = vec![0u8; uncomp_size as usize];
     let mut dec = libdeflater::Decompressor::new();
     let n = dec
         .deflate_decompress(&input, &mut out)
@@ -403,5 +317,90 @@ fn drive_compcol<D: CompcolDecoder, R: Read, W: Write>(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Store is trivial, but exercises the full `decompress` entry point
+    /// end-to-end. `ReadMethod::Store` doesn't touch compcol — the real
+    /// coverage of the compcol adapter lives in `drive_compcol_smoke`.
+    #[test]
+    fn store_roundtrips() {
+        let payload = b"hello store".to_vec();
+        let mut out = Vec::new();
+        let n = decompress(
+            ReadMethod::Store,
+            std::io::Cursor::new(&payload),
+            payload.len() as u64,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(n as usize, payload.len());
+        assert_eq!(out, payload);
+    }
+
+    /// Validate the push-pull adapter with a tiny decoder that returns
+    /// `StreamEnd` after copying input to output — no feature flags
+    /// needed, and it touches every branch of `drive_compcol`.
+    #[test]
+    fn drive_compcol_smoke() {
+        use compcol::{Error as CcErr, Progress, Status};
+
+        struct Identity {
+            done: bool,
+        }
+
+        impl CompcolDecoder for Identity {
+            fn decode(
+                &mut self,
+                input: &[u8],
+                output: &mut [u8],
+            ) -> Result<(Progress, Status), CcErr> {
+                if self.done {
+                    return Ok((Progress { consumed: 0, written: 0 }, Status::StreamEnd));
+                }
+                let n = input.len().min(output.len());
+                output[..n].copy_from_slice(&input[..n]);
+                let status = if n < input.len() {
+                    Status::OutputFull
+                } else {
+                    Status::InputEmpty
+                };
+                Ok((Progress { consumed: n, written: n }, status))
+            }
+            fn finish(
+                &mut self,
+                _output: &mut [u8],
+            ) -> Result<(Progress, Status), CcErr> {
+                self.done = true;
+                Ok((Progress { consumed: 0, written: 0 }, Status::StreamEnd))
+            }
+            fn reset(&mut self) {
+                self.done = false;
+            }
+            fn discard_output(
+                &mut self,
+                _input: &[u8],
+                _n: usize,
+            ) -> Result<(Progress, Status), CcErr> {
+                Ok((Progress { consumed: 0, written: 0 }, Status::InputEmpty))
+            }
+        }
+
+        // 200 KiB — big enough to exercise multiple refills.
+        let payload: Vec<u8> = (0..200 * 1024).map(|i| (i & 0xff) as u8).collect();
+        let mut out = Vec::new();
+        let n = drive_compcol(
+            "identity",
+            Identity { done: false },
+            std::io::Cursor::new(&payload),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(n as usize, payload.len());
+        assert_eq!(out, payload);
     }
 }

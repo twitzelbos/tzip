@@ -1141,7 +1141,7 @@ impl CreateArgs {
     pub fn into_options(self, user_flags: UserSetFlags) -> Result<Options> {
         let cpu_jobs = self.jobs.unwrap_or_else(|| num_cpus::get_physical().max(1));
         let read_jobs = parse_read_jobs(&self.read_jobs, cpu_jobs)?;
-        let walk_jobs = self.walk_jobs.unwrap_or_else(|| cpu_jobs.min(4).max(1));
+        let walk_jobs = self.walk_jobs.unwrap_or_else(|| cpu_jobs.clamp(1, 4));
         let solid = self.solid
             || self.archive.extension().and_then(|e| e.to_str())
                 .map(|s| s.eq_ignore_ascii_case("7z")).unwrap_or(false);
@@ -1192,7 +1192,7 @@ impl UpdateArgs {
     pub fn into_options(self, user_flags: UserSetFlags) -> Result<Options> {
         let cpu_jobs = self.jobs.unwrap_or_else(|| num_cpus::get_physical().max(1));
         let read_jobs = parse_read_jobs(&self.read_jobs, cpu_jobs)?;
-        let walk_jobs = self.walk_jobs.unwrap_or_else(|| cpu_jobs.min(4).max(1));
+        let walk_jobs = self.walk_jobs.unwrap_or_else(|| cpu_jobs.clamp(1, 4));
         let solid = self.archive.extension().and_then(|e| e.to_str())
             .map(|s| s.eq_ignore_ascii_case("7z")).unwrap_or(false);
         if solid {
@@ -1520,7 +1520,7 @@ impl ExtractArgs {
 
 pub(crate) fn parse_read_jobs(raw: &str, cpu_jobs: usize) -> Result<usize> {
     if raw.eq_ignore_ascii_case("auto") {
-        return Ok(cpu_jobs.min(8).max(1));
+        return Ok(cpu_jobs.clamp(1, 8));
     }
     let n: usize = raw
         .parse()

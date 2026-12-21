@@ -56,7 +56,7 @@ fn open_archive(path: &Path) -> Archive {
 
 fn cat_body(archive_path: &Path, name: &str) -> Vec<u8> {
     let out = Command::new(tzip_bin())
-        .args(&["cat", archive_path.to_str().unwrap(), name])
+        .args(["cat", archive_path.to_str().unwrap(), name])
         .output()
         .expect("tzip cat");
     assert!(

@@ -205,7 +205,7 @@ mod tests {
         assert!(p.backoff(4).as_millis() <= 1250);
         // High attempt count mustn't overflow.
         let high = p.backoff(60).as_millis();
-        assert!(high >= 750 && high <= 1250, "clamped giant attempt: {}", high);
+        assert!((750..=1250).contains(&high), "clamped giant attempt: {}", high);
     }
 
     #[test]

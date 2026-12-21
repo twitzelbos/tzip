@@ -226,7 +226,7 @@ fn crash_undo_rejects_short_header() {
     let undo = tmp.path().join("out.zip.tzip-undo");
 
     // Fabricate a one-byte undo file.
-    fs::write(&undo, &[0xFFu8]).unwrap();
+    fs::write(&undo, [0xFFu8]).unwrap();
 
     fs::write(tmp.path().join("extra.txt"), b"extra\n").unwrap();
     let (ok, _stdout, stderr) = run_tzip_capturing(

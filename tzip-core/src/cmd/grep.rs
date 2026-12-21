@@ -122,6 +122,7 @@ pub fn run(opts: GrepOptions) -> Result<()> {
 
 // ── Per-archive worker ─────────────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)] // Worker shim passing shared refcounted state into the scoped thread; a struct would clone every field at the call site.
 fn process_archive(
     url: &str,
     regex: Arc<Regex>,
@@ -150,7 +151,7 @@ fn process_archive(
     // allocated two Strings per candidate.
     let url_skip: HashSet<&str> = skip
         .iter()
-        .filter_map(|(u, n)| (u == url).then(|| n.as_str()))
+        .filter_map(|(u, n)| (u == url).then_some(n.as_str()))
         .collect();
     // If the archive carries a `.tzip/terms.v1` index AND the user's
     // regex pattern has an extractable literal set of tokens (a plain
@@ -420,6 +421,7 @@ fn process_archive(
     })
 }
 
+#[allow(clippy::too_many_arguments)] // Entry-scan is the single hot path; splitting would force extra borrows through a context struct for no readability win.
 fn scan_entry(
     url: &str,
     source: &mut dyn crate::sources::ReadSeek,

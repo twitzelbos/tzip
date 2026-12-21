@@ -80,19 +80,17 @@ pub fn tokenize(text: &[u8], out: &mut HashSet<Vec<u8>>) {
         if b.is_ascii_alphanumeric() {
             cur.push(b.to_ascii_lowercase());
         } else if !cur.is_empty() {
-            if cur.len() >= MIN_TOKEN_LEN && cur.len() <= MAX_TOKEN_LEN {
-                if !out.contains(&cur) {
+            if cur.len() >= MIN_TOKEN_LEN && cur.len() <= MAX_TOKEN_LEN
+                && !out.contains(&cur) {
                     out.insert(cur.clone());
                 }
-            }
             cur.clear();
         }
     }
-    if !cur.is_empty() && cur.len() >= MIN_TOKEN_LEN && cur.len() <= MAX_TOKEN_LEN {
-        if !out.contains(&cur) {
+    if !cur.is_empty() && cur.len() >= MIN_TOKEN_LEN && cur.len() <= MAX_TOKEN_LEN
+        && !out.contains(&cur) {
             out.insert(cur);
         }
-    }
 }
 
 /// Build-time accumulator. Feed each selected entry's body via
@@ -197,6 +195,12 @@ impl TermIndexBuilder {
         }
         append_coverage_trailer(&mut out, &mut indexed)?;
         Ok(out)
+    }
+}
+
+impl Default for TermIndexBuilder {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

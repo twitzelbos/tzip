@@ -142,7 +142,7 @@ impl LinuxExtentSource {
             }
 
             // Sort into disk order. Stable so same-offset files keep walk order.
-            entries.sort_by(|a, b| a.phys.cmp(&b.phys));
+            entries.sort_by_key(|e| e.phys);
 
             // Pass 2a: io_uring path — submit the whole (disk-ordered) window
             // and let the kernel keep many reads in flight.

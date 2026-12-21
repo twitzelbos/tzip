@@ -271,7 +271,7 @@ impl Archive {
                         facet_segments_loaded: false,
                         cache_ctx: Some(CacheCtx {
                             cache: std::sync::Arc::clone(cache),
-                            archive_id: id.clone(),
+                            archive_id: *id,
                         }),
                         archive_password: None,
                     };
@@ -799,7 +799,7 @@ impl Archive {
             };
             by_leaf
                 .entry(leaf)
-                .or_insert_with(Vec::new)
+                .or_default()
                 .push((seg, name.clone()));
         }
         for (leaf, mut segs) in by_leaf {
@@ -1580,12 +1580,12 @@ fn parse_central_directory(bytes: &[u8], expected_count: u64) -> Result<Vec<Read
                 // algo=1 → MD5 (16 bytes), algo=2 → SHA-256 (32 bytes).
                 // Multiple per entry are allowed (one for md5, one for sha256).
                 match body[0] {
-                    TZIP_HASH_ALGO_MD5 if body.len() >= 1 + 16 => {
+                    TZIP_HASH_ALGO_MD5 if body.len() > 16 => {
                         let mut buf = [0u8; 16];
                         buf.copy_from_slice(&body[1..1 + 16]);
                         md5_digest = Some(buf);
                     }
-                    TZIP_HASH_ALGO_SHA256 if body.len() >= 1 + 32 => {
+                    TZIP_HASH_ALGO_SHA256 if body.len() > 32 => {
                         let mut buf = [0u8; 32];
                         buf.copy_from_slice(&body[1..1 + 32]);
                         sha256_digest = Some(buf);

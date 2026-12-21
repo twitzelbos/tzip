@@ -91,8 +91,7 @@ pub(crate) fn open_archive_with_cache(
     // Remote schemes (http/https/s3) don't have sibling disks — they
     // use `open_source_for` + `open_source`, which fails loudly on
     // multi-disk EOCDs rather than silently misinterpreting them.
-    if spec.starts_with("s3://") {
-        let rest = &spec["s3://".len()..];
+    if let Some(rest) = spec.strip_prefix("s3://") {
         let mut src = crate::sources::s3::S3Source::open(rest)
             .with_context(|| format!("open S3 source s3://{}", rest))?;
         // Real ContentLength (via SeekFrom::End) as the

@@ -65,7 +65,7 @@ fn index_entry_present_and_lookup_works() {
     // Lookup an unknown entry fails cleanly (not a hash collision).
     let bogus = Command::new(tzip_bin())
         .current_dir(tmp.path())
-        .args(&["cat", "out.zip", "src/does_not_exist.txt"])
+        .args(["cat", "out.zip", "src/does_not_exist.txt"])
         .output()
         .unwrap();
     assert!(
@@ -160,8 +160,8 @@ fn index_scales_lookup_is_fast_on_large_archive() {
     // startup. Compare wall-clock.
     let lookups: Vec<&str> = (0..50).map(|_| "src/entry_009999.txt").collect();
 
-    let indexed = time_lookups(&tmp.path(), "indexed.zip", &lookups);
-    let plain = time_lookups(&tmp.path(), "plain.zip", &lookups);
+    let indexed = time_lookups(tmp.path(), "indexed.zip", &lookups);
+    let plain = time_lookups(tmp.path(), "plain.zip", &lookups);
     // Allow indexed to be up to 1.5× plain on this toy bench — the
     // test is a smoke sanity check that the index path isn't vastly
     // worse. True perf win shows on larger archives + hot-path
@@ -178,7 +178,7 @@ fn time_lookups(cwd: &Path, archive: &str, names: &[&str]) -> u128 {
     for name in names {
         let _ = Command::new(tzip_bin())
             .current_dir(cwd)
-            .args(&["cat", archive, name])
+            .args(["cat", archive, name])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .output()

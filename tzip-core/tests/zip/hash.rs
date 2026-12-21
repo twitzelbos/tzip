@@ -491,9 +491,7 @@ fn hash_json_emits_trailing_report_when_incomplete() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     let last = stdout
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .last()
+        .lines().rfind(|l| !l.trim().is_empty())
         .expect("non-empty stdout");
     let rec: serde_json::Value = serde_json::from_str(last)
         .expect("last line should parse as JSON");

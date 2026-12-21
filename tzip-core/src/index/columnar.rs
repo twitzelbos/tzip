@@ -555,7 +555,7 @@ impl ColumnarBuilder {
         writer.close().context("close parquet writer")?;
         let mutex = Arc::try_unwrap(self.buf)
             .map_err(|_| anyhow::anyhow!("columnar buffer still shared on finish"))?;
-        Ok(mutex.into_inner().map_err(|e| anyhow::anyhow!("buffer mutex poisoned: {}", e))?)
+        mutex.into_inner().map_err(|e| anyhow::anyhow!("buffer mutex poisoned: {}", e))
     }
 }
 

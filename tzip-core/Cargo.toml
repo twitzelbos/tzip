@@ -40,6 +40,10 @@ rag-local-embed = ["rag", "tzip-rag/local-embed"]
 # `.tzip/vectors.v1.parquet` sidecar ships regardless; this adds the
 # convenience store at `<archive>.lance/`.
 rag-lancedb = ["rag", "tzip-rag/lancedb"]
+# Pass-through so `cfg(feature = "code-semantic")` in tzip-core compiles
+# clean. The actual semantic chunking lives in tzip-rag; this flag opts
+# in the dependency across both crates.
+rag-code-semantic = ["rag", "tzip-rag/code-semantic"]
 # Enable the io_uring-backed file-body reader on Linux (`--io-uring`).
 # Async submission-queue reads at high queue depth let a single reader
 # thread saturate NVMe. Pairs with the FIEMAP extent-order reader

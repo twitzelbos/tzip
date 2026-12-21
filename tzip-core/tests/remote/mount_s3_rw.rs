@@ -59,7 +59,7 @@ fn s3_mount_write_commit_updates_object() {
 
     // Writable VFS with archive_path set to the s3:// URL so
     // commit_internal can route through run_update_s3.
-    let mut vfs = VirtualFs::new_full(
+    let vfs = VirtualFs::new_full(
         archive,
         None,
         8,

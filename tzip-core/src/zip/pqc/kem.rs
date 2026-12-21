@@ -99,6 +99,10 @@ impl Drop for HybridIdentity {
 // Layout:
 //   [ u8 version=1 ] [ u8 n_recipients ]
 //   [ RECIPIENT_WRAP_LEN × n ]
+// `.0` is read only through tests; the production path uses the
+// opaque type for signature clarity and reconstructs from bytes on
+// unwrap, so the field itself is never read outside `#[cfg(test)]`.
+#[allow(dead_code)]
 struct WrapBlob(Vec<u8>);
 
 /// Generate a fresh hybrid keypair.
@@ -111,7 +115,7 @@ pub fn generate_hybrid_keypair() -> (HybridIdentity, HybridRecipientPublicKey) {
     let ml_kem_ek = ek.as_bytes().to_vec();
 
     // X25519
-    let x25519_sk = X25519Static::random_from_rng(&mut rng);
+    let x25519_sk = X25519Static::random_from_rng(rng);
     let x25519_pub_full = X25519Pub::from(&x25519_sk);
     let x25519_pub = *x25519_pub_full.as_bytes();
     let x25519_priv = x25519_sk.to_bytes();
@@ -1037,7 +1041,7 @@ mod wrap_tests {
         let compressed = tiny_compressed();
         let crc = crc32fast::hash(&compressed);
         let (_ct, v2_extra) =
-            build_wrapped_entry(&[pk.clone()], 8, crc, compressed.len() as u64, &compressed).unwrap();
+            build_wrapped_entry(std::slice::from_ref(&pk), 8, crc, compressed.len() as u64, &compressed).unwrap();
         // Writer emits v2; rewrap must refuse.
         let err = rewrap_v1_wrap_to_v2(&v2_extra, &[id], &[pk]).unwrap_err();
         assert!(

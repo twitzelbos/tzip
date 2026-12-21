@@ -136,7 +136,7 @@ fn query_rejects_archive_without_sidecar() {
     );
     let out = Command::new(tzip_bin())
         .current_dir(tmp.path())
-        .args(&["query", "-s", "SELECT 1", "nocols.zip"])
+        .args(["query", "-s", "SELECT 1", "nocols.zip"])
         .output()
         .expect("run tzip query");
     assert!(!out.status.success(), "query should have failed");
@@ -156,7 +156,7 @@ fn query_rejects_bad_schema_at_create_time() {
     fs::write(&bad, br#"{"fields": []}"#).unwrap();
     let out = Command::new(tzip_bin())
         .current_dir(tmp.path())
-        .args(&[
+        .args([
             "create",
             "out.zip",
             "logs",

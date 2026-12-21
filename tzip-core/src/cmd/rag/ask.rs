@@ -278,6 +278,7 @@ fn build_embedder(args: &AskArgs) -> Result<Box<dyn Embedder>> {
 
 /// Pull sidecar bytes from the archive: vectors (required) + graphrag
 /// tables (any subset — all optional, degrades to vector-only mode).
+#[allow(clippy::type_complexity)] // (vector blob, name→table-bytes) read once at the sole call site.
 fn load_sidecars(archive: &str) -> Result<(Vec<u8>, HashMap<String, Vec<u8>>)> {
     let opened = reader::open_archive(archive)
         .with_context(|| format!("tzip ask: open archive {archive}"))?;

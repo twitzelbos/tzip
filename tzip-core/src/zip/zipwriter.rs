@@ -159,6 +159,7 @@ impl<W: Write + Seek> ZipWriter<W> {
     /// - append mode: `start_pos = old cd_offset` after truncating the
     ///   existing archive; the writer then appends new LFHs + bodies
     ///   starting where the old CDR used to be.
+    ///
     /// The caller is responsible for seeking `inner` to `start_pos` before
     /// writing. `finish()` will treat `start_pos` + accumulated writes as
     /// `cd_offset`.
@@ -189,6 +190,7 @@ impl<W: Write + Seek> ZipWriter<W> {
     ///   the LFH + body are untouched on disk.
     /// - `carry_existing_entry`: internally, after writing the LFH+body
     ///   at `self.pos`, pass the pre-write offset.
+    ///
     /// How many entries have been recorded (via `record_existing` or
     /// written via `write_entry`) so far. Used by `tzip u`'s
     /// Phase-4 index-segment writer so a sentinel entry's CDR

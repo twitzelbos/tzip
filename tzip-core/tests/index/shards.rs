@@ -199,7 +199,7 @@ fn aggregate_errors_when_no_shard_has_the_facet() {
     );
     let out = Command::new(tzip_bin())
         .current_dir(tmp.path())
-        .args(&["aggregate", "--by", "nonexistent", "a.zip", "b.zip"])
+        .args(["aggregate", "--by", "nonexistent", "a.zip", "b.zip"])
         .output()
         .expect("run tzip");
     assert!(!out.status.success());
@@ -262,7 +262,7 @@ fn query_reports_missing_sidecar_from_any_shard() {
     );
     let out = Command::new(tzip_bin())
         .current_dir(tmp.path())
-        .args(&[
+        .args([
             "query",
             "-s",
             "SELECT COUNT(*) FROM tzip",

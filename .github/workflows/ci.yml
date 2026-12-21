@@ -123,5 +123,18 @@ jobs:
         if: matrix.os == 'ubuntu-latest'
         run: cargo check --verbose --workspace --features raw-apfs,io-uring --all-targets
 
+      # #263: block new clippy warnings from landing. Run on Linux only
+      # — clippy output is platform-agnostic, so doubling it across
+      # the matrix burns CI minutes without catching anything the
+      # Linux job wouldn't. `--features rag` matches the dev build so
+      # RAG-only paths are linted too.
+      - name: Install clippy component (idempotent)
+        if: matrix.os == 'ubuntu-latest'
+        run: rustup component add clippy
+
+      - name: cargo clippy (-D warnings)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo clippy --workspace --all-targets --features rag -- -D warnings
+
       - name: cargo test
         run: cargo test --verbose --workspace

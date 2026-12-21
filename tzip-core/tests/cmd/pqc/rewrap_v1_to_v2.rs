@@ -335,6 +335,7 @@ fn append_junk_sig_sentinel(archive: &Path) {
     use std::fs::File;
     use tzip::zipwriter::{EncodedEntry, ZipWriter};
 
+    #[allow(clippy::type_complexity)] // Test-local tuple: (name, body, maybe wrap, dos-mtime).
     let existing: Vec<(String, Vec<u8>, Option<Vec<u8>>, u16)> = {
         let mut arch = Archive::open(archive).unwrap();
         let count = arch.len();

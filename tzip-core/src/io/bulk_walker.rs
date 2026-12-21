@@ -212,7 +212,7 @@ fn walk_recursive(
             // Field 5: ATTR_FILE_TOTALSIZE (u64) — only present when the
             // entry is a regular file. Aligned to 8 within the buffer.
             let size = if objtype == VREG && (returned_file & libc::ATTR_FILE_TOTALSIZE) != 0 {
-                if p % 8 != 0 {
+                if !p.is_multiple_of(8) {
                     p += 8 - (p % 8);
                 }
                 u64::from_ne_bytes(buf[p..p + 8].try_into().unwrap())

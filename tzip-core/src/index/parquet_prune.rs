@@ -285,7 +285,7 @@ fn tokenize(sql: &str) -> Option<Vec<Tok>> {
             out.push(Tok::QuotedIdent(s));
             continue;
         }
-        if b.is_ascii_digit() || (b == b'-' && out.last().map_or(true, is_literal_start)) {
+        if b.is_ascii_digit() || (b == b'-' && out.last().is_none_or(is_literal_start)) {
             // Numeric literal (signed int or float).
             let start = i;
             if b == b'-' {

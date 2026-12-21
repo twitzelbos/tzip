@@ -1,3 +1,9 @@
+// `#[path = "mock_s3.rs"] mod mock` means every consumer test file
+// sees the full surface, so items each individual test doesn't call
+// show up as dead code. This whole module is test support — the
+// unused-in-this-build pieces are used by siblings.
+#![allow(dead_code)]
+
 //! Shared mock S3 server for the remote-writer integration tests.
 //!
 //! Factored out of `writer_s3.rs` (which was right at deslop-please's

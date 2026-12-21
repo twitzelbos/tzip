@@ -89,7 +89,7 @@ fn bare_write_columnar_errors_without_index_terms() {
     make_corpus(tmp.path(), 3);
     let out = Command::new(tzip_bin())
         .current_dir(tmp.path())
-        .args(&["create", "out.zip", "logs", "-m", "deflate", "--write-columnar", "-q"])
+        .args(["create", "out.zip", "logs", "-m", "deflate", "--write-columnar", "-q"])
         .output()
         .expect("run tzip");
     assert!(

@@ -128,6 +128,13 @@ impl ReadBuf {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        match self {
+            ReadBuf::Owned(v) => v.is_empty(),
+            ReadBuf::Mapped(m) => m.is_empty(),
+        }
+    }
+
     /// Hand ownership of the bytes to the caller. For `Owned` we move
     /// the `Vec` out with no copy; for `Mapped` we must copy, since
     /// the memory lives in the mmap region. Used by the Store-method
@@ -143,7 +150,7 @@ impl ReadBuf {
 
 /// Files at or above this size get memory-mapped. Below it, we do a plain
 /// `read_to_end` — smaller than a page or two, mmap setup costs win.
-pub const MMAP_THRESHOLD: u64 = 1 * 1024 * 1024;
+pub const MMAP_THRESHOLD: u64 = 1024 * 1024;
 
 /// One-stop read routine used by the pipeline.
 ///
@@ -306,7 +313,7 @@ fn fs_info_from_statfs(sfs: &libc::statfs) -> FsInfo {
     FsInfo {
         fs_type,
         iosize: sfs.f_iosize.max(0) as u32,
-        bsize: sfs.f_bsize as u32,
+        bsize: sfs.f_bsize,
         mount_point: std::path::PathBuf::from(mount_point),
     }
 }
@@ -343,7 +350,7 @@ fn fs_info_from_statfs(sfs: &libc::statfs) -> FsInfo {
     // ones so `--verbose` diagnostics are legible; fall back to the hex magic
     // for anything unrecognized. These are the filesystems the extent-order
     // reader cares about (FIEMAP support) plus the ones where it's a no-op.
-    let fs_type = linux_fs_name(sfs.f_type as i64);
+    let fs_type = linux_fs_name(sfs.f_type);
     FsInfo {
         fs_type,
         iosize: sfs.f_bsize as u32,

@@ -59,12 +59,6 @@ struct MountGuard {
     mountpoint: PathBuf,
 }
 
-impl MountGuard {
-    fn mountpoint(&self) -> &Path {
-        &self.mountpoint
-    }
-}
-
 impl Drop for MountGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {

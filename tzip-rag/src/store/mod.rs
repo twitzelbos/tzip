@@ -1,3 +1,8 @@
+// Column-aligned continuation lines in the metadata table below trip
+// clippy's doc-list heuristic (the formatter would collapse them to
+// 2-space indents and lose the vertical alignment).
+#![allow(clippy::doc_overindented_list_items)]
+
 //! Sidecar storage for embeddings.
 //!
 //! Increment 2 ships ONE canonical sidecar format — a parquet file at

@@ -133,7 +133,7 @@ pub fn run_update_rewrap(opts: Options) -> Result<()> {
     // nothing to do.
     let any_v1 = arch
         .iter_entries()
-        .any(|e| e.pq_wrap.as_deref().map_or(false, pqc::is_v1_wrap));
+        .any(|e| e.pq_wrap.as_deref().is_some_and(pqc::is_v1_wrap));
     if !any_v1 {
         return Err(anyhow::Error::new(NothingToRewrap));
     }
@@ -194,7 +194,7 @@ pub fn run_update_rewrap(opts: Options) -> Result<()> {
             let _lfh_total = arch.lfh_total_size_of(idx)?;
             let re = arch.iter_entries().nth(idx).unwrap().clone();
 
-            let is_v1 = re.pq_wrap.as_deref().map_or(false, pqc::is_v1_wrap);
+            let is_v1 = re.pq_wrap.as_deref().is_some_and(pqc::is_v1_wrap);
             if is_v1 {
                 let v1_wrap = re
                     .pq_wrap

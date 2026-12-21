@@ -16,7 +16,7 @@ use super::sigv4::{sign_get, ExtraHeader, SigV4Credentials};
 /// Returns `true` if `spec` (the string after `s3://`) contains a `*` or
 /// `?` in the *key* portion. The bucket portion never contains wildcards.
 pub fn has_glob(spec: &str) -> bool {
-    let after_bucket = spec.splitn(2, '/').nth(1).unwrap_or("");
+    let after_bucket = spec.split_once('/').map(|x| x.1).unwrap_or("");
     after_bucket.contains('*') || after_bucket.contains('?')
 }
 
@@ -50,6 +50,7 @@ pub fn expand(spec: &str) -> Result<Vec<String>> {
     Ok(keys)
 }
 
+#[allow(clippy::too_many_arguments)] // SigV4 page request takes the full endpoint quad plus auth state; every arg is already minimal.
 fn list_page(
     agent: &ureq::Agent,
     creds: &Credentials,
@@ -154,7 +155,7 @@ fn split_bucket_pattern(spec: &str) -> Result<(String, String)> {
 /// Literal prefix before the first `*` or `?` — what we tell S3 to filter by.
 fn literal_prefix_of(pattern: &str) -> String {
     let stop = pattern
-        .find(|c| c == '*' || c == '?')
+        .find(['*', '?'])
         .unwrap_or(pattern.len());
     pattern[..stop].to_string()
 }

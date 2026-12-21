@@ -20,7 +20,6 @@
 
 use anyhow::{anyhow, Context, Result};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
 use crate::pqc::HybridRecipientPublicKey;
 
@@ -98,6 +97,9 @@ pub(crate) fn keyring_lookup_one(fp: &[u8; 16]) -> Option<HybridRecipientPublicK
 /// those entries (recipient narrowing, logged by the mount
 /// adapter). When `false` (default), any unresolved fingerprint is
 /// a hard error.
+// Linux-only `fuse3` adapter is the sole non-test caller; on other
+// targets this function is reachable only from its own tests.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn resolve_recipients(
     required: &HashSet<[u8; 16]>,
     recipient_files: &[std::path::PathBuf],

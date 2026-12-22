@@ -448,6 +448,11 @@ name = "mount_s3_rw_pqc_preserve"
 path = "tests/remote/mount_s3_rw_pqc_preserve.rs"
 
 [[test]]
+name = "rag_with_manifest_s3"
+path = "tests/remote/rag_with_manifest_s3.rs"
+required-features = ["rag"]
+
+[[test]]
 name = "linux_extent"
 path = "tests/linux_extent.rs"
 

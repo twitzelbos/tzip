@@ -139,17 +139,9 @@ pub fn run(args: GraphragArgs) -> Result<()> {
 
 fn run_ingest(args: GraphragIngestArgs) -> Result<()> {
     // Early input validation — fail fast before any staging work.
-    if args.archive.starts_with("s3://")
-        || args.archive.starts_with("http://")
-        || args.archive.starts_with("https://")
-    {
-        bail!(
-            "tzip graphrag ingest: remote archives ({}) are not supported in increment 3; \
-             download the archive first, then re-upload after ingest. Tracked as a follow-up \
-             to #257/#258.",
-            args.archive
-        );
-    }
+    // #265 added s3:// + http(s):// support; the actual sidecar
+    // injection is dispatched through `update_remote_sidecar` further
+    // down, same as `tzip chunk/embed --with-manifest`.
     if args.llm_model.trim().is_empty() {
         bail!("tzip graphrag ingest: --llm-model must be a non-empty model identifier");
     }
@@ -418,96 +410,46 @@ fn materialise_staging_dir(args: &GraphragIngestArgs) -> Result<StagingRoot> {
 /// Writes each rewritten parquet into the archive at
 /// `.tzip/graphrag/<name>.v1.parquet`. Mirrors the `tzip chunk
 /// --with-manifest` and `tzip embed --with-manifest` staging dance:
-/// materialise files under a staging-dir root, then route through
-/// `update::run_update` with `with_empty_archive_prefix` so the
-/// staging basename doesn't show up in archive entry names.
+/// materialise files under a staging-dir root, then route through the
+/// scheme-aware `update_remote_sidecar` dispatcher (local rebuild /
+/// s3:// MPU / http(s):// download-update-PUT, all CAS-safe).
 fn inject_graphrag_sidecars(
     archive: &str,
     rewritten: &[tzip_rag::graphrag::RewrittenArtifact],
     quiet: bool,
 ) -> Result<()> {
-    let archive_path = PathBuf::from(archive);
     let stage = tempfile::tempdir()
         .context("tzip graphrag ingest: stage --with-manifest sidecars")?;
     let graphrag_dir = stage.path().join(".tzip").join("graphrag");
     std::fs::create_dir_all(&graphrag_dir)
         .context("tzip graphrag ingest: create staging .tzip/graphrag dir")?;
 
+    // Collect the entry names we're staging so the remote update
+    // path can pass them to `--delete` and replace prior sidecars
+    // instead of tripping the s3 "already exists" collision check.
+    // Local update ignores this list (its own collision detector
+    // triggers rebuild + the #273 whitelist carries unrelated
+    // sidecars through).
+    let mut sidecar_names: Vec<String> = Vec::with_capacity(rewritten.len());
     for art in rewritten {
+        let entry_name = format!(".tzip/graphrag/{}.v1.parquet", art.name);
         let dest = graphrag_dir.join(format!("{}.v1.parquet", art.name));
         std::fs::write(&dest, &art.parquet_bytes)
             .with_context(|| format!("tzip graphrag ingest: write staged sidecar {}", dest.display()))?;
+        sidecar_names.push(entry_name);
     }
 
-    let opts = graphrag_update_options(archive_path, stage.path().to_path_buf(), quiet)?;
-    crate::walker::with_empty_archive_prefix(|| crate::update::run_update(opts))
-        .context("tzip graphrag ingest: inject sidecars via update")?;
+    let name_refs: Vec<&str> = sidecar_names.iter().map(|s| s.as_str()).collect();
+    crate::update_remote_sidecar::inject_sidecar_via_update(
+        archive,
+        stage.path(),
+        &name_refs,
+        quiet,
+    )
+    .context("tzip graphrag ingest: inject sidecars via update")?;
 
     Ok(())
 }
-
-fn graphrag_update_options(
-    archive: PathBuf,
-    staging: PathBuf,
-    quiet: bool,
-) -> Result<Options> {
-    let cpu_jobs = num_cpus::get_physical().max(1);
-    Ok(Options {
-        archive,
-        paths: vec![staging],
-        method: crate::method::Method::Deflate,
-        level: 6,
-        cpu_jobs,
-        read_jobs: 2,
-        walk_jobs: cpu_jobs.clamp(1, 4),
-        password: None,
-        sort: false,
-        exclude: vec![],
-        quiet,
-        verbose: false,
-        keep_cache: false,
-        streaming: false,
-        solid: false,
-        tui: false,
-        classic_walk: false,
-        dispatch_io: false,
-        usb_info: false,
-        warn_contention: false,
-        #[cfg(any(
-            all(feature = "raw-apfs", target_os = "macos"),
-            target_os = "linux"
-        ))]
-        raw_block: false,
-        #[cfg(all(feature = "raw-apfs", any(target_os = "macos", target_os = "linux")))]
-        apfs_device: None,
-        #[cfg(all(feature = "io-uring", target_os = "linux"))]
-        io_uring: false,
-        basename_only: true,
-        user_flags: crate::options::UserSetFlags::default(),
-        update: true,
-        delete: vec![],
-        resume_upload_id: None,
-        verify_resume: false,
-        atomic: true,
-        write_md5: false,
-        write_sha256: false,
-        index_names: false,
-        index_terms: vec![],
-        facet: vec![],
-        write_columnar: None,
-        strict_columnar: false,
-        pdf_recompress: false,
-        pdf_metadata: false,
-        content_addressed: false,
-        pdf_fulltext: false,
-        recipients: vec![],
-        pqc_recipient_overrides: std::collections::HashMap::new(),
-        rewrap: false,
-        pqc_rewrap_identities: vec![],
-    })
-}
-
-use crate::options::Options;
 
 /// Read the chunk_ids column from the archive's prior
 /// `.tzip/graphrag/documents.v1.parquet`. Returns `Ok(None)` when no

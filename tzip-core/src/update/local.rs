@@ -88,6 +88,9 @@ pub(crate) fn emit_update_manifests<W: Write + Seek>(
     let mut columnar_n = 0u32;
     let mut pdf_pages_n = 0u32;
     let mut facet_counts: std::collections::BTreeMap<String, u32> = Default::default();
+    let mut chunks_jsonl = false;
+    let mut vectors_parquet = false;
+    let mut graphrag_artifacts: std::collections::BTreeSet<String> = Default::default();
     for rec in &records {
         match &rec.kind {
             SegmentKind::Names => names_n += 1,
@@ -98,6 +101,12 @@ pub(crate) fn emit_update_manifests<W: Write + Seek>(
                 *facet_counts.entry(field.clone()).or_insert(0) += 1;
             }
             SegmentKind::Manifest => {}
+            // #188: RAG sidecars.
+            SegmentKind::ChunksV1Jsonl => chunks_jsonl = true,
+            SegmentKind::VectorsV1Parquet => vectors_parquet = true,
+            SegmentKind::GraphRag { artifact } => {
+                graphrag_artifacts.insert(artifact.clone());
+            }
         }
     }
     let mut b = crate::manifest::Manifest::builder().with_generation(generation);
@@ -115,6 +124,15 @@ pub(crate) fn emit_update_manifests<W: Write + Seek>(
     }
     for (field, n) in facet_counts {
         b = b.with_facet(field, n);
+    }
+    if chunks_jsonl {
+        b = b.with_chunks_jsonl(true);
+    }
+    if vectors_parquet {
+        b = b.with_vectors_parquet(true);
+    }
+    for artifact in graphrag_artifacts {
+        b = b.with_graphrag_artifact(artifact);
     }
     for rec in records {
         b = b.record_segment(rec);

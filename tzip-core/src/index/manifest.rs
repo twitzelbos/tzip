@@ -94,6 +94,16 @@ pub enum SegmentKind {
     /// claim table" from "the manifest claims a segment that
     /// isn't in the CDR."
     Manifest,
+    /// `.tzip/chunks.v1.jsonl` — the tzip-RAG chunk sidecar (#188).
+    ChunksV1Jsonl,
+    /// `.tzip/vectors.v1.parquet` — the tzip-RAG embeddings
+    /// sidecar (#188).
+    VectorsV1Parquet,
+    /// `.tzip/graphrag/<artifact>.v1.parquet` — one of the GraphRAG
+    /// output tables (documents, text_units, entities, relationships,
+    /// communities, community_reports). #188.
+    #[serde(rename = "graphrag")]
+    GraphRag { artifact: String },
 }
 
 /// Shape the verify path builds from the archive's actual CDR to
@@ -266,6 +276,19 @@ pub struct Manifest {
     /// Monotonic archive generation — bumped by each `tzip u`
     /// commit. `0` on a freshly `tzip create`-d archive.
     pub(crate) generation: u64,
+    /// #188: `1` when `.tzip/chunks.v1.jsonl` is present, else `0`.
+    /// Represented as a u32 for consistency with the other
+    /// capability counters even though RAG chunk sidecars are not
+    /// currently segmented.
+    pub(crate) chunks_jsonl_present: u32,
+    /// #188: `1` when `.tzip/vectors.v1.parquet` is present, else `0`.
+    pub(crate) vectors_parquet_present: u32,
+    /// #188: Per-artifact graphrag sidecar presence, keyed by the
+    /// artifact leaf name (`documents`, `entities`, …). Each value
+    /// is `1` — graphrag sidecars are singleton per artifact, but
+    /// a BTreeMap mirrors the facets shape and keeps v1 encoding
+    /// deterministic.
+    pub(crate) graphrag: BTreeMap<String, u32>,
 }
 
 /// Fluent builder. Used by `tzip create` to assemble a manifest
@@ -295,6 +318,23 @@ impl ManifestBuilder {
     }
     pub fn with_facet(mut self, field: impl Into<String>, segments: u32) -> Self {
         self.inner.facets.insert(field.into(), segments);
+        self
+    }
+    /// #188: register the `.tzip/chunks.v1.jsonl` sidecar's presence.
+    pub fn with_chunks_jsonl(mut self, present: bool) -> Self {
+        self.inner.chunks_jsonl_present = if present { 1 } else { 0 };
+        self
+    }
+    /// #188: register the `.tzip/vectors.v1.parquet` sidecar's presence.
+    pub fn with_vectors_parquet(mut self, present: bool) -> Self {
+        self.inner.vectors_parquet_present = if present { 1 } else { 0 };
+        self
+    }
+    /// #188: register one GraphRAG artifact's sidecar presence.
+    /// Callers invoke this once per artifact name (`documents`,
+    /// `entities`, …).
+    pub fn with_graphrag_artifact(mut self, artifact: impl Into<String>) -> Self {
+        self.inner.graphrag.insert(artifact.into(), 1);
         self
     }
     /// Append a per-segment record (v2). Writers call this once per
@@ -344,13 +384,16 @@ impl Manifest {
     }
 
     /// Returns `true` iff the manifest records at least one
-    /// index component.
+    /// index or sidecar component.
     pub fn is_empty(&self) -> bool {
         self.names_segments == 0
             && self.terms_segments == 0
             && self.columnar_segments == 0
             && self.pdf_pages_segments == 0
             && self.facets.is_empty()
+            && self.chunks_jsonl_present == 0
+            && self.vectors_parquet_present == 0
+            && self.graphrag.is_empty()
     }
 
     pub fn has_pdf_pages(&self) -> bool {
@@ -359,6 +402,27 @@ impl Manifest {
 
     pub fn facet_fields(&self) -> impl Iterator<Item = &str> {
         self.facets.keys().map(|s| s.as_str())
+    }
+
+    /// #188: archive carries a `.tzip/chunks.v1.jsonl` sidecar.
+    pub fn has_chunks_jsonl(&self) -> bool {
+        self.chunks_jsonl_present > 0
+    }
+
+    /// #188: archive carries a `.tzip/vectors.v1.parquet` sidecar.
+    pub fn has_vectors_parquet(&self) -> bool {
+        self.vectors_parquet_present > 0
+    }
+
+    /// #188: archive carries any `.tzip/graphrag/*.v1.parquet` sidecars.
+    pub fn has_graphrag(&self) -> bool {
+        !self.graphrag.is_empty()
+    }
+
+    /// #188: iterate the artifact names of the graphrag sidecars
+    /// present in this archive, in deterministic (alphabetic) order.
+    pub fn graphrag_artifacts(&self) -> impl Iterator<Item = &str> {
+        self.graphrag.keys().map(|s| s.as_str())
     }
 
     /// Does the manifest carry any v2 per-segment records?
@@ -611,6 +675,29 @@ impl Manifest {
                 return Some(SegmentKind::Facet { field: field.to_string() });
             }
         }
+        // #188: tzip-RAG sidecars. Names are literal — RAG sidecars
+        // are singletons today, no `.segN` suffix handling needed on
+        // top of the generic strip above.
+        if base == ".tzip/chunks.v1.jsonl" {
+            return Some(SegmentKind::ChunksV1Jsonl);
+        }
+        if base == ".tzip/vectors.v1.parquet" {
+            return Some(SegmentKind::VectorsV1Parquet);
+        }
+        // `.tzip/graphrag/<artifact>.v1.parquet` — carry the
+        // artifact leaf name (`documents`, `entities`, …) so the
+        // manifest can record each table individually.
+        let graphrag_prefix = ".tzip/graphrag/";
+        let graphrag_suffix = ".v1.parquet";
+        if let Some(rest) = base.strip_prefix(graphrag_prefix) {
+            if let Some(artifact) = rest.strip_suffix(graphrag_suffix) {
+                if !artifact.is_empty() && !artifact.contains('/') {
+                    return Some(SegmentKind::GraphRag {
+                        artifact: artifact.to_string(),
+                    });
+                }
+            }
+        }
         None
     }
 
@@ -666,6 +753,20 @@ impl Manifest {
                     *m.facets.entry(field.clone()).or_insert(0) += 1;
                 }
                 SegmentKind::Manifest => {} // not counted
+                // #188: RAG sidecars. Singletons today, so clamp
+                // the presence counter at 1 even if (future) a
+                // segmented chunks/vectors layout emits more than
+                // one record; `has_chunks_jsonl` / `has_vectors_parquet`
+                // stay a correct capability check either way.
+                SegmentKind::ChunksV1Jsonl => {
+                    m.chunks_jsonl_present = 1;
+                }
+                SegmentKind::VectorsV1Parquet => {
+                    m.vectors_parquet_present = 1;
+                }
+                SegmentKind::GraphRag { artifact } => {
+                    m.graphrag.insert(artifact.clone(), 1);
+                }
             }
         }
         m.segments = v2.segments;
@@ -700,6 +801,23 @@ impl Manifest {
             }
             out.push_str(&format!("facets.{} = {}\n", field, n));
         }
+        // #188: RAG sidecars. New keys — older readers skip them
+        // (see the forward-compat branch in `decode`).
+        if self.chunks_jsonl_present > 0 {
+            out.push_str(&format!("chunks = {}\n", self.chunks_jsonl_present));
+        }
+        if self.vectors_parquet_present > 0 {
+            out.push_str(&format!("vectors = {}\n", self.vectors_parquet_present));
+        }
+        for (artifact, n) in &self.graphrag {
+            // Artifact names come from the `GRAPHRAG_ARTIFACT_NAMES`
+            // whitelist — plain lowercase ASCII — but defensively
+            // reject anything that'd break the key = value shape.
+            if artifact.contains('=') || artifact.contains('\n') || artifact.contains('\r') {
+                continue;
+            }
+            out.push_str(&format!("graphrag.{} = {}\n", artifact, n));
+        }
         out.into_bytes()
     }
 
@@ -726,12 +844,22 @@ impl Manifest {
                 "terms" => m.terms_segments = parse_u32(val, ln)?,
                 "columnar" => m.columnar_segments = parse_u32(val, ln)?,
                 "pdf_pages" => m.pdf_pages_segments = parse_u32(val, ln)?,
+                // #188: RAG sidecars.
+                "chunks" => m.chunks_jsonl_present = parse_u32(val, ln)?,
+                "vectors" => m.vectors_parquet_present = parse_u32(val, ln)?,
                 other if other.starts_with("facets.") => {
                     let field = &other["facets.".len()..];
                     if field.is_empty() {
                         bail!("manifest line {}: empty facet field name", ln + 1);
                     }
                     m.facets.insert(field.to_string(), parse_u32(val, ln)?);
+                }
+                other if other.starts_with("graphrag.") => {
+                    let artifact = &other["graphrag.".len()..];
+                    if artifact.is_empty() {
+                        bail!("manifest line {}: empty graphrag artifact name", ln + 1);
+                    }
+                    m.graphrag.insert(artifact.to_string(), parse_u32(val, ln)?);
                 }
                 _ => {
                     // Unknown key: forward-compat — a newer writer
@@ -767,6 +895,140 @@ mod tests {
         let bytes = m.encode();
         let back = Manifest::decode(&bytes).expect("decode");
         assert_eq!(m, back);
+    }
+
+    /// #188: RAG sidecars (chunks + vectors + graphrag) survive v1
+    /// encode/decode round-trip alongside the existing index kinds.
+    #[test]
+    fn encode_decode_round_trip_rag_sidecars() {
+        let m = Manifest::builder()
+            .with_names_segments(1)
+            .with_chunks_jsonl(true)
+            .with_vectors_parquet(true)
+            .with_graphrag_artifact("entities")
+            .with_graphrag_artifact("relationships")
+            .build();
+
+        let bytes = m.encode();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(text.contains("chunks = 1"));
+        assert!(text.contains("vectors = 1"));
+        assert!(text.contains("graphrag.entities = 1"));
+        assert!(text.contains("graphrag.relationships = 1"));
+
+        let back = Manifest::decode(&bytes).expect("decode");
+        assert_eq!(m, back);
+        assert!(back.has_chunks_jsonl());
+        assert!(back.has_vectors_parquet());
+        assert!(back.has_graphrag());
+        let artifacts: Vec<&str> = back.graphrag_artifacts().collect();
+        assert_eq!(artifacts, vec!["entities", "relationships"]);
+    }
+
+    /// #188: `classify_sentinel_name` recognises every RAG sidecar
+    /// layout so `harvest_segment_records` can catalogue them without
+    /// per-site discovery code.
+    #[test]
+    fn classify_rag_sidecar_names() {
+        assert_eq!(
+            Manifest::classify_sentinel_name(".tzip/chunks.v1.jsonl"),
+            Some(SegmentKind::ChunksV1Jsonl)
+        );
+        assert_eq!(
+            Manifest::classify_sentinel_name(".tzip/vectors.v1.parquet"),
+            Some(SegmentKind::VectorsV1Parquet)
+        );
+        assert_eq!(
+            Manifest::classify_sentinel_name(".tzip/graphrag/entities.v1.parquet"),
+            Some(SegmentKind::GraphRag {
+                artifact: "entities".into(),
+            })
+        );
+        assert_eq!(
+            Manifest::classify_sentinel_name(".tzip/graphrag/community_reports.v1.parquet"),
+            Some(SegmentKind::GraphRag {
+                artifact: "community_reports".into(),
+            })
+        );
+        // Nested paths under graphrag/ are not catalogued — no known
+        // upstream layout emits them, and the manifest should refuse
+        // to invent an artifact name for a path it doesn't recognise.
+        assert_eq!(
+            Manifest::classify_sentinel_name(".tzip/graphrag/subdir/x.v1.parquet"),
+            None
+        );
+        // Non-tzip entries never classify.
+        assert_eq!(Manifest::classify_sentinel_name("foo.txt"), None);
+        assert_eq!(Manifest::classify_sentinel_name(".tzip/other.v1"), None);
+    }
+
+    /// #188: v2 JSON round-trip carries the RAG SegmentKinds and the
+    /// derived capability counters agree with the per-segment list.
+    #[test]
+    fn v2_round_trip_rag_kinds() {
+        let m = Manifest::builder()
+            .with_generation(5)
+            .record_segment(SegmentRecord {
+                name: ".tzip/chunks.v1.jsonl".into(),
+                kind: SegmentKind::ChunksV1Jsonl,
+                cdr_index: 10,
+                lfh_offset: 100,
+                comp_size: 50,
+                uncomp_size: 100,
+                generation: 5,
+                body_sha256: String::new(),
+                validity: Validity::Fresh,
+            })
+            .record_segment(SegmentRecord {
+                name: ".tzip/vectors.v1.parquet".into(),
+                kind: SegmentKind::VectorsV1Parquet,
+                cdr_index: 11,
+                lfh_offset: 200,
+                comp_size: 1000,
+                uncomp_size: 1500,
+                generation: 5,
+                body_sha256: String::new(),
+                validity: Validity::Fresh,
+            })
+            .record_segment(SegmentRecord {
+                name: ".tzip/graphrag/entities.v1.parquet".into(),
+                kind: SegmentKind::GraphRag {
+                    artifact: "entities".into(),
+                },
+                cdr_index: 12,
+                lfh_offset: 1300,
+                comp_size: 400,
+                uncomp_size: 500,
+                generation: 5,
+                body_sha256: String::new(),
+                validity: Validity::Fresh,
+            })
+            .build();
+
+        let bytes = m.encode_v2().expect("encode v2");
+        let back = Manifest::decode_v2(&bytes).expect("decode v2");
+
+        assert_eq!(back.generation(), 5);
+        assert!(back.has_chunks_jsonl());
+        assert!(back.has_vectors_parquet());
+        assert!(back.has_graphrag());
+        let artifacts: Vec<&str> = back.graphrag_artifacts().collect();
+        assert_eq!(artifacts, vec!["entities"]);
+        assert_eq!(back.segments.len(), 3);
+    }
+
+    /// #188: `is_empty` returns false for a manifest that carries
+    /// ONLY RAG sidecars (no traditional index kinds).
+    #[test]
+    fn is_empty_false_with_only_rag_sidecars() {
+        let m = Manifest::builder().with_chunks_jsonl(true).build();
+        assert!(!m.is_empty());
+        let m = Manifest::builder().with_vectors_parquet(true).build();
+        assert!(!m.is_empty());
+        let m = Manifest::builder()
+            .with_graphrag_artifact("documents")
+            .build();
+        assert!(!m.is_empty());
     }
 
     #[test]

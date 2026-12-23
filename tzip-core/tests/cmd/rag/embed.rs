@@ -299,6 +299,103 @@ fn embed_incremental_model_mismatch_bails() {
     );
 }
 
+/// #188: after `tzip chunk --with-manifest` + `tzip embed --with-manifest`,
+/// the archive's `.tzip/manifest.v2.json` catalogues the chunks and
+/// vectors sidecars under their new `SegmentKind`s — operators (and
+/// downstream readers) can tell the archive is RAG-ready without
+/// walking the CDR.
+#[test]
+fn manifest_catalogues_rag_sidecars() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    fs::write(cwd.join("doc.txt"), "a doc that produces at least one chunk\n").unwrap();
+
+    let (ok, _, err) = run(cwd, &["create", "arch.zip", "doc.txt", "-m", "store", "-q"]);
+    assert!(ok, "create: {err}");
+
+    let (ok, _, err) = run(cwd, &["chunk", "arch.zip", "--with-manifest", "-q"]);
+    assert!(ok, "chunk --with-manifest: {err}");
+
+    let (ok, _, err) = run(cwd, &["embed", "arch.zip", "--with-manifest", "-q"]);
+    assert!(ok, "embed --with-manifest: {err}");
+
+    // Pull the v2 manifest bytes back out via `tzip cat` and parse.
+    let out = Command::new(tzip_bin())
+        .current_dir(cwd)
+        .args(["cat", "arch.zip", ".tzip/manifest.v2.json"])
+        .output()
+        .expect("cat v2 manifest");
+    assert!(
+        out.status.success(),
+        "cat v2 manifest: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(&text)
+        .unwrap_or_else(|e| panic!("v2 manifest not valid JSON: {e}\n{text}"));
+
+    let segments = v["segments"].as_array().expect("segments array");
+    let kinds: Vec<&str> = segments
+        .iter()
+        .map(|s| s["kind"].as_str().unwrap_or(""))
+        .collect();
+    assert!(
+        kinds.contains(&"chunks_v1_jsonl"),
+        "v2 manifest missing chunks_v1_jsonl kind: {kinds:?}"
+    );
+    assert!(
+        kinds.contains(&"vectors_v1_parquet"),
+        "v2 manifest missing vectors_v1_parquet kind: {kinds:?}"
+    );
+
+    // Each RAG segment points at a real `.tzip/*` entry name so a
+    // reader can fetch the body via a single Range-GET.
+    let names: Vec<&str> = segments
+        .iter()
+        .map(|s| s["name"].as_str().unwrap_or(""))
+        .collect();
+    assert!(names.contains(&".tzip/chunks.v1.jsonl"));
+    assert!(names.contains(&".tzip/vectors.v1.parquet"));
+}
+
+/// #188: `tzip verify` on an archive carrying RAG sidecars runs
+/// clean. The manifest's claim table now includes chunks + vectors
+/// records, so verify_against sees them in both the claim and the
+/// actuals lists — no "Extra" findings, success exit code.
+#[test]
+fn verify_clean_with_rag_sidecars_in_manifest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    fs::write(cwd.join("doc.txt"), "content for the verify-with-RAG sanity test\n").unwrap();
+
+    let (ok, _, err) = run(cwd, &["create", "arch.zip", "doc.txt", "-m", "store", "-q"]);
+    assert!(ok, "create: {err}");
+
+    let (ok, _, err) = run(cwd, &["chunk", "arch.zip", "--with-manifest", "-q"]);
+    assert!(ok, "chunk --with-manifest: {err}");
+    let (ok, _, err) = run(cwd, &["embed", "arch.zip", "--with-manifest", "-q"]);
+    assert!(ok, "embed --with-manifest: {err}");
+
+    let out = Command::new(tzip_bin())
+        .current_dir(cwd)
+        .args(["verify", "arch.zip"])
+        .output()
+        .expect("run tzip verify");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "verify should succeed on a RAG-manifested archive\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+    );
+    // No "Extra" findings — the manifest claims the chunks + vectors
+    // sidecars so they stop surfacing as "Archive carries an entry
+    // the manifest doesn't list."
+    assert!(
+        !stdout.contains("EXTRA"),
+        "verify should not surface EXTRA findings for RAG sidecars: {stdout}"
+    );
+}
+
 /// `tzip embed --embedder local` without the `rag-local-embed` build
 /// feature bails with an actionable rebuild instruction. Network is
 /// never touched because the check runs in `build_embedder` before

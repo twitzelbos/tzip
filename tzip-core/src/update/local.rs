@@ -574,18 +574,27 @@ pub fn run_update(mut opts: Options) -> Result<()> {
         new_items.retain(|it| seen.insert(it.name_in_archive.clone()));
     }
 
-    if new_items.is_empty() && delete_matches.is_empty() {
+    if new_items.is_empty() && delete_matches.is_empty() && !opts.content_addressed {
         if !opts.quiet {
             eprintln!("tzip: nothing to do (no new files, nothing matched --delete)");
         }
         return Ok(());
     }
 
+    // #283: `tzip u --content-addressed` with no new entries is a
+    // "rebuild-with-dedup" pass over the existing archive — collapse
+    // same-SHA256 bodies, write a fresh CDR. Append mode byte-copies
+    // the kept prefix and never revisits dedup for existing entries,
+    // so it can't satisfy the dedup contract on an archive with no
+    // new input. Force rebuild in that case.
+    let content_addressed_rebuild =
+        opts.content_addressed && new_items.is_empty() && opts.delete.is_empty();
     let can_append = !opts.atomic
         && opts.delete.is_empty()
         && !has_replace
         && !opts.sort
-        && rw_handle.is_some();
+        && rw_handle.is_some()
+        && !content_addressed_rebuild;
 
     // Kept-entry count for the log line. Computed analytically
     // instead of by iterating + skipping, so the append branch
@@ -930,6 +939,80 @@ fn run_update_rebuild(
              Re-run `tzip create --index-terms / --facet / --write-columnar` to \
              regenerate them."
         );
+    }
+
+    // #283: content-addressed rebuild needs a plaintext SHA-256 per
+    // kept entry so `write_entry_maybe_dedup_keyed` can collapse
+    // duplicates. Archives built without `--write-sha256` carry no
+    // digest in the CDR; compute them here by streaming each missing
+    // entry's body through a hasher before the rebuild loop starts.
+    //
+    // AES-encrypted entries whose password isn't attached can't be
+    // hashed (the plaintext body isn't reachable); leave their
+    // digest at None and the rebuild loop treats them as non-dedup
+    // candidates, matching the existing semantics.
+    if opts.content_addressed {
+        use sha2::{Digest as _, Sha256};
+        struct Sha256Sink(Sha256);
+        impl std::io::Write for Sha256Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.update(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let name_to_idx: HashMap<String, usize> = arch
+            .iter_entries()
+            .enumerate()
+            .map(|(i, e)| (e.name.clone(), i))
+            .collect();
+        let pw_ref = opts.password.as_deref();
+        let total_missing = kept
+            .iter()
+            .filter(|e| e.sha256_digest.is_none() && !(e.encrypted && pw_ref.is_none()))
+            .count();
+        if total_missing > 0 && !opts.quiet {
+            eprintln!(
+                "tzip u --content-addressed: hashing {} kept entries \
+                 (no --write-sha256 digest in CDR) …",
+                total_missing,
+            );
+        }
+        let mut hashed = 0usize;
+        for re in kept.iter_mut() {
+            if re.sha256_digest.is_some() {
+                continue;
+            }
+            if re.encrypted && pw_ref.is_none() {
+                // AE-2 entry without password — plaintext unreachable.
+                // Leave digest None; dedup loop skips it.
+                continue;
+            }
+            let idx = *name_to_idx.get(&re.name).ok_or_else(|| {
+                anyhow!(
+                    "content-addressed hash pass: kept entry {:?} not in archive index",
+                    re.name,
+                )
+            })?;
+            let mut sink = Sha256Sink(Sha256::new());
+            arch.stream_entry_to(idx, pw_ref, &mut sink)
+                .with_context(|| {
+                    format!(
+                        "content-addressed hash pass: stream-hash entry {:?}",
+                        re.name,
+                    )
+                })?;
+            let digest = sink.0.finalize();
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&digest);
+            re.sha256_digest = Some(arr);
+            hashed += 1;
+            if !opts.quiet && hashed.is_multiple_of(500) {
+                eprintln!("  hashed {}/{}", hashed, total_missing);
+            }
+        }
     }
     let pid = std::process::id();
     let tmp_name = format!(

@@ -176,6 +176,18 @@ pub fn is_s3_archive(archive: &Path) -> bool {
 /// that builds the `RemoteBackend::S3` variant and delegates to
 /// `run_update_remote_mpu`.
 pub fn run_update_s3(mut opts: Options) -> Result<()> {
+    // #283: in-place CAS rebuild (`--content-addressed` with no new
+    // entries + no delete) on s3:// isn't wired yet — the
+    // UploadPartCopy-driven server-side rebuild needs its own
+    // 5-MiB-min-part batching math. Bail with a #283 pointer so
+    // operators can script around it rather than hit a silent no-op.
+    if opts.content_addressed && opts.paths.is_empty() && opts.delete.is_empty() {
+        anyhow::bail!(
+            "tzip u --content-addressed on s3://: in-place CAS rebuild not yet \
+             supported (#283). Workaround: `aws s3 cp s3://... /local/archive.zip`, \
+             `tzip u /local/archive.zip --content-addressed`, `aws s3 cp ... s3://...`."
+        );
+    }
     // #183: content-addressed dedup needs plaintext SHA-256 on
     // every new entry so the main thread can detect duplicates;
     // force write_sha256 regardless of what the user passed.

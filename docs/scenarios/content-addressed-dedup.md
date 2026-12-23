@@ -147,9 +147,32 @@ dedup but handle the result fine.
   motivated collision attack, pair with `--write-sha256` and verify
   on extract rather than trusting the dedup alone.
 
+## Dedup an existing archive in place (#283)
+
+If you already have an archive built without `--content-addressed` —
+a scraped PDF corpus, say, where many files are byte-identical under
+different paths — `tzip u <archive> --content-addressed` with no new
+entries rebuilds the archive with same-SHA256 bodies collapsed.
+
+```sh
+tzip u pdfs.zip --content-addressed
+# tzip: update mode = rebuild (add 0, replace 0, delete 0, keep 3579)
+# tzip u --content-addressed: hashing 3579 kept entries (no --write-sha256 digest in CDR) …
+# tzip u: content-addressed dedup saved 2.4 GB (rebuild)
+```
+
+- Archives built without `--write-sha256` get their kept entries
+  stream-hashed on the fly. For a multi-GB archive this is CPU-bound
+  but single-pass: minutes, not hours.
+- Archives already carrying SHA-256 extras skip the hash pass and
+  go straight to the rebuild.
+- Local-only in this slice. For `s3://` or `http(s)://` archives,
+  download, dedup locally, upload back — the server-side
+  `UploadPartCopy`-driven rebuild is tracked as #283.
+
 ## Related
 
 - [PDF corpus ingest](pdf-corpus-ingest.md) — uses `--dedup` for same effect
 - [Writable mount editing](writable-mount-crash-safe.md) — dedup survives checkpoint rewrites
 - [S3 resume flaky upload](s3-resume-flaky-upload.md) — append semantics
-- Issue #183 (content-addressed dedup)
+- Issue #183 (content-addressed dedup), #283 (in-place CAS rebuild)

@@ -1220,7 +1220,16 @@ impl UpdateArgs {
                 bail!("`tzip u --rewrap` does not accept positional paths");
             }
         } else if self.paths.is_empty() && self.delete.is_empty() {
-            bail!("`tzip u` needs at least one input path or --delete GLOB");
+            // #283: `tzip u --content-addressed` with no new entries
+            // is a "rebuild-with-dedup" pass that collapses same-
+            // SHA256 bodies in the existing archive. No positional
+            // paths needed; the subcommand rewrites in place.
+            if !self.content_addressed {
+                bail!(
+                    "`tzip u` needs at least one input path or --delete GLOB \
+                     (or --content-addressed for an in-place dedup rebuild)"
+                );
+            }
         }
         Ok(Options {
             archive: self.archive, paths: self.paths, method: self.method, level: self.level,

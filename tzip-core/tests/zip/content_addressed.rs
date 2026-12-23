@@ -219,6 +219,132 @@ fn update_content_addressed_dedups_new_entry_against_kept() {
     }
 }
 
+/// #283: `tzip u <archive> --content-addressed` with no new entries
+/// does an in-place dedup rebuild. Archives built without
+/// `--write-sha256` get their kept entries hashed on-the-fly so the
+/// rebuild loop can collapse same-body entries. Verifies: the
+/// output archive is substantially smaller than the input, every
+/// entry still extracts to its original bytes, the user-visible
+/// progress line reports the "saved N bytes" summary.
+#[test]
+fn update_content_addressed_rebuilds_dedups_existing_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("corpus");
+    let body = make_dup_corpus(&src);
+    // Plain create — no --content-addressed, no --write-sha256. The
+    // archive carries three copies of the 256 KiB body.
+    run_tzip(
+        tmp.path(),
+        &["create", "plain.zip", "corpus", "-m", "store", "-q"],
+    );
+    let before = fs::metadata(tmp.path().join("plain.zip")).unwrap().len();
+
+    // In-place dedup rebuild.
+    let out = Command::new(tzip_bin())
+        .current_dir(tmp.path())
+        .args(["u", "plain.zip", "--content-addressed"])
+        .output()
+        .expect("run tzip u --content-addressed");
+    assert!(
+        out.status.success(),
+        "tzip u --content-addressed failed: stderr={}",
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("hashing"),
+        "expected pre-hash progress line, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("dedup saved"),
+        "expected dedup saved summary, got: {stderr}"
+    );
+
+    let after = fs::metadata(tmp.path().join("plain.zip")).unwrap().len();
+    // Two of the three 256 KiB duplicates collapse. Savings should be
+    // roughly 2 × 256 KiB = 512 KiB; the archive should shrink by at
+    // least 400 KiB (allows some CDR + manifest slack).
+    assert!(
+        before > after,
+        "archive should shrink: before={before} after={after}"
+    );
+    assert!(
+        before - after > 400_000,
+        "dedup savings too small: before={before} after={after} delta={}",
+        before - after
+    );
+
+    // Every entry still extracts to its original body.
+    let extracted = tmp.path().join("extracted");
+    fs::create_dir(&extracted).unwrap();
+    extract_with_zip_crate(&tmp.path().join("plain.zip"), &extracted);
+    for name in ["corpus/a.bin", "corpus/b.bin", "corpus/c.bin"] {
+        let got = fs::read(extracted.join(name)).unwrap();
+        assert_eq!(got, body, "{name} body mismatch after dedup rebuild");
+    }
+    // unique.bin stays as itself.
+    let got_unique = fs::read(extracted.join("corpus/unique.bin")).unwrap();
+    assert_eq!(got_unique, b"this one is different\n");
+}
+
+/// #283: `tzip u <archive> --content-addressed` on an archive that
+/// ALREADY carries `--write-sha256` extras skips the on-the-fly
+/// hash pass (no "hashing N kept entries" progress line) and
+/// still dedups correctly.
+#[test]
+fn update_content_addressed_uses_stored_sha256() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("corpus");
+    let _body = make_dup_corpus(&src);
+    run_tzip(
+        tmp.path(),
+        &[
+            "create", "with-sha.zip", "corpus", "-m", "store",
+            "--write-sha256", "-q",
+        ],
+    );
+    let out = Command::new(tzip_bin())
+        .current_dir(tmp.path())
+        .args(["u", "with-sha.zip", "--content-addressed"])
+        .output()
+        .expect("run tzip u --content-addressed");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // No on-the-fly hash pass because sha256_digest is already in
+    // every CDR entry's extra field.
+    assert!(
+        !stderr.contains("hashing"),
+        "unexpected pre-hash pass: {stderr}"
+    );
+    assert!(
+        stderr.contains("dedup saved"),
+        "expected dedup saved summary: {stderr}"
+    );
+}
+
+/// #283: on s3:// archives, `tzip u --content-addressed` with no new
+/// entries bails with a clear workaround pointer rather than silently
+/// doing nothing or trying to run a half-wired remote path.
+#[test]
+fn update_content_addressed_s3_bails_with_pointer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out = Command::new(tzip_bin())
+        .current_dir(tmp.path())
+        .args(["u", "s3://nonexistent-bucket/x.zip", "--content-addressed"])
+        .output()
+        .expect("run tzip u on s3:// --content-addressed");
+    assert!(!out.status.success(), "expected s3 bail, got success");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("#283") && stderr.contains("not yet supported"),
+        "stderr missing s3 #283 bail: {stderr}"
+    );
+    assert!(
+        stderr.contains("aws s3 cp"),
+        "stderr missing workaround recipe: {stderr}"
+    );
+}
+
 /// Dedup-aware `tzip u` on an archive that was NOT created with
 /// `--content-addressed` still works — kept entries without
 /// stamped SHA-256 are simply copied, new entries dedup among

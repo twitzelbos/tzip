@@ -103,6 +103,8 @@ pub enum Cmd {
     Aggregate(AggregateArgs),
 
     /// SQL over the columnar sidecar via system `duckdb` (needed on PATH).
+    /// `tzip sql` is a non-breaking alias; #268 reserves the direction.
+    #[command(alias = "sql")]
     Query(QueryArgs),
 
     /// Stream JSON entries through a jq filter. Default include glob:
@@ -144,7 +146,12 @@ pub enum Cmd {
     #[cfg(feature = "rag")] Graphrag(GraphragArgs),
     /// Hybrid retrieval over the archive's RAG sidecars (vectors +
     /// graphrag); returns ranked results with tzip:// citations.
-    #[cfg(feature = "rag")] Ask(AskArgs),
+    /// `tzip retrieve` / `tzip search` are non-breaking aliases;
+    /// #268 reserves `tzip ask` for a possible future synthesis
+    /// subcommand.
+    #[cfg(feature = "rag")]
+    #[command(alias = "retrieve", alias = "search")]
+    Ask(AskArgs),
 }
 
 // ── Create ─────────────────────────────────────────────────────────────────

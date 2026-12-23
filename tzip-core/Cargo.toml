@@ -407,6 +407,9 @@ path = "tests/cmd/diff.rs"
 name = "find"
 path = "tests/cmd/find.rs"
 [[test]]
+name = "cli_aliases"
+path = "tests/cmd/cli_aliases.rs"
+[[test]]
 name = "tail"
 path = "tests/cmd/tail.rs"
 [[test]]

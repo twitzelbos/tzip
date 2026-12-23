@@ -14,7 +14,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use tzip::pqc::read_hybrid_pub_file;
 use tzip::zipreader::Archive;
@@ -404,4 +404,173 @@ fn append_junk_sig_sentinel(archive: &Path) {
     })
     .unwrap();
     zw.finish().unwrap();
+}
+
+// ── #254: HTTP(S) rewrap via download → local rewrap → PUT ─────────────────
+
+/// Minimal inline wrapper around a spawned `tzip serve --serve-protocol
+/// s3-subset` so the rewrap-over-HTTP test doesn't need to depend on
+/// the big serve-tests helper. SIGKILL-on-drop keeps things tidy.
+struct ServeHandle {
+    child: Child,
+    root: String,
+}
+impl ServeHandle {
+    fn start(archive: &Path) -> Self {
+        let mut child = Command::new(tzip_bin())
+            .arg("serve")
+            .arg(archive)
+            .args(["--serve-protocol", "s3-subset"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn tzip serve");
+        use std::io::{BufRead, BufReader};
+        let mut line = String::new();
+        BufReader::new(child.stderr.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let full = line
+            .split_whitespace()
+            .find(|w| w.starts_with("http://"))
+            .unwrap_or_else(|| panic!("no URL in startup line: {line:?}"))
+            .to_string();
+        // Strip `/<archive>` suffix so callers can append their own.
+        let after_scheme = &full["http://".len()..];
+        let slash = after_scheme.find('/').unwrap();
+        let root = full[..("http://".len() + slash)].to_string();
+        ServeHandle { child, root }
+    }
+}
+impl Drop for ServeHandle {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// `tzip u http://.../out.zip --rewrap` flow: build a v1 archive,
+/// serve it via `tzip serve --serve-protocol s3-subset`, run the
+/// rewrap against the URL, confirm the server's archive bytes
+/// changed, and `tzip cat --identity bob` the new recipient against
+/// the LIVE URL to prove the rewrap committed server-side.
+#[test]
+fn rewrap_http_url_end_to_end_via_tzip_serve() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    let (alice_pub, alice_priv) = keygen_hybrid(dir, "alice");
+    let (bob_pub, bob_priv) = keygen_hybrid(dir, "bob");
+
+    let arch = dir.join("legacy.zip");
+    let body = b"body of alpha over http\n";
+    write_v1_archive(&arch, &alice_pub, &[("alpha.txt", body)]);
+    assert_eq!(wrap_version(&arch, "alpha.txt"), 1);
+    let orig_bytes = fs::read(&arch).unwrap();
+
+    // Boot the server + run rewrap against the URL.
+    let srv = ServeHandle::start(&arch);
+    let url = format!("{}/legacy.zip", srv.root);
+    must_succeed(
+        dir,
+        &[
+            "u", &url,
+            "--rewrap",
+            "--identity", alice_priv.to_str().unwrap(),
+            "--recipient", alice_pub.to_str().unwrap(),
+            "--recipient", bob_pub.to_str().unwrap(),
+            "-q",
+        ],
+        "tzip u --rewrap http://...",
+    );
+
+    // Server-side archive must have changed on disk (PUT landed).
+    let after_bytes = fs::read(&arch).unwrap();
+    assert_ne!(after_bytes, orig_bytes, "server archive must change");
+    assert_eq!(wrap_version(&arch, "alpha.txt"), 2);
+
+    // The NEW recipient (bob) can decrypt via `tzip cat` over HTTP
+    // \u2014 proves the rewrap landed server-side with the right recipient
+    // set, not just locally.
+    let stdout = must_succeed(
+        dir,
+        &[
+            "cat", &url, "alpha.txt",
+            "--identity", bob_priv.to_str().unwrap(),
+        ],
+        "tzip cat --identity bob over http",
+    );
+    assert_eq!(stdout.as_bytes(), &body[..]);
+}
+
+/// Running `tzip u --rewrap` against an archive with zero v1 wraps
+/// must NOT PUT to the server \u2014 the server's bytes stay byte-identical
+/// and the exit code is #252's `REWRAP_NO_V1_EXIT` (2).
+#[test]
+fn rewrap_http_no_v1_entries_exits_2_without_put() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    let (alice_pub, alice_priv) = keygen_hybrid(dir, "alice");
+
+    // Fresh archive via `tzip create` \u2014 all entries are v2.
+    let payload = dir.join("payload.txt");
+    fs::write(&payload, b"already v2\n").unwrap();
+    let arch = dir.join("v2.zip");
+    must_succeed(
+        dir,
+        &[
+            "create", arch.to_str().unwrap(),
+            payload.file_name().unwrap().to_str().unwrap(),
+            "--recipient", alice_pub.to_str().unwrap(),
+            "-q",
+        ],
+        "tzip create v2 archive",
+    );
+    let orig_bytes = fs::read(&arch).unwrap();
+
+    let srv = ServeHandle::start(&arch);
+    let url = format!("{}/v2.zip", srv.root);
+
+    let (ok, code, _stdout, stderr) = run(
+        dir,
+        &[
+            "u", &url,
+            "--rewrap",
+            "--identity", alice_priv.to_str().unwrap(),
+            "--recipient", alice_pub.to_str().unwrap(),
+            "-q",
+        ],
+    );
+    // #252 exit code: success = 0, nothing-to-rewrap = 2, hard fail = 1.
+    assert!(!ok, "nothing-to-rewrap should not exit 0");
+    assert_eq!(code, 2, "expected REWRAP_NO_V1_EXIT (2); got {code}, stderr={stderr}");
+
+    // Server bytes untouched \u2014 no PUT happened.
+    assert_eq!(fs::read(&arch).unwrap(), orig_bytes);
+}
+
+/// `tzip u s3://... --rewrap` still bails loudly \u2014 #254 S3 half
+/// isn't shipped in this PR. Explicit regression check so a future
+/// rewrap-over-s3 change updates this test alongside the dispatcher.
+#[test]
+fn rewrap_s3_url_still_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (alice_pub, alice_priv) = keygen_hybrid(dir, "alice");
+
+    let (ok, _code, _stdout, stderr) = run(
+        dir,
+        &[
+            "u", "s3://bucket/x.zip",
+            "--rewrap",
+            "--identity", alice_priv.to_str().unwrap(),
+            "--recipient", alice_pub.to_str().unwrap(),
+        ],
+    );
+    assert!(!ok);
+    assert!(
+        stderr.contains("s3://") && stderr.contains("#254"),
+        "expected s3 rejection naming #254; got: {stderr}"
+    );
 }

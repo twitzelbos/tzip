@@ -35,6 +35,8 @@ pub use chunk::{
     ChunkMeta, RawChunk,
 };
 pub use embed::{ApiEmbedder, Embedder, Embedding, MockEmbedder, EMBEDDING_DIM};
+#[cfg(feature = "local-embed")]
+pub use embed::LocalEmbedder;
 pub use store::{write_vectors_parquet, ParquetWriteError, VectorsParquetMeta};
 pub use query::{
     format_jsonl, format_text, rank, GraphContext, GraphIndex, GraphLoadError, QueryResult,

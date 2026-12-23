@@ -25,9 +25,13 @@
 
 pub mod mock;
 pub mod api;
+#[cfg(feature = "local-embed")]
+pub mod local;
 
 pub use mock::MockEmbedder;
 pub use api::ApiEmbedder;
+#[cfg(feature = "local-embed")]
+pub use local::LocalEmbedder;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

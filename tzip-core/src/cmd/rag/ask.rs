@@ -273,7 +273,25 @@ fn build_embedder(args: &AskArgs) -> Result<Box<dyn Embedder>> {
                 .with_timeout(args.api_timeout_secs);
             Ok(Box::new(emb))
         }
+        EmbedderKindArg::Local => build_local_embedder_for_ask(),
     }
+}
+
+#[cfg(feature = "rag-local-embed")]
+fn build_local_embedder_for_ask() -> Result<Box<dyn Embedder>> {
+    let emb = tzip_rag::LocalEmbedder::bge_small_en_v15()
+        .context("tzip ask --embedder local: load BGE-small-en-v1.5")?;
+    Ok(Box::new(emb))
+}
+
+#[cfg(not(feature = "rag-local-embed"))]
+fn build_local_embedder_for_ask() -> Result<Box<dyn Embedder>> {
+    anyhow::bail!(
+        "tzip ask --embedder local: build was compiled without \
+         `--features rag-local-embed`. Rebuild with \
+         `cargo install --features rag,rag-local-embed tzip` to enable \
+         the local candle BGE-small-en-v1.5 backend. #260."
+    );
 }
 
 /// Pull sidecar bytes from the archive: vectors (required) + graphrag

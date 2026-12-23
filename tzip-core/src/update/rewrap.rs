@@ -64,17 +64,113 @@ impl std::fmt::Debug for NothingToRewrap {
 impl std::error::Error for NothingToRewrap {}
 
 pub fn run_update_rewrap(opts: Options) -> Result<()> {
-    if crate::update_s3::is_s3_archive(&opts.archive)
-        || crate::update_http::is_http_archive(&opts.archive)
-    {
+    // #254: S3 remains a follow-up (needs an UploadPartCopy chain
+    // mirroring `run_update_s3_delete`). HTTP is cheaper — download
+    // the whole archive, rewrap locally, PUT back with If-Match —
+    // and lands here.
+    if crate::update_s3::is_s3_archive(&opts.archive) {
         bail!(
-            "tzip u --rewrap: not yet supported on remote archives ({}); see \
-             issue #254. Workaround: download the archive, run --rewrap \
-             locally, upload the result.",
-            opts.archive.display()
+            "tzip u --rewrap on s3://: not yet supported (#254). \
+             Workaround: `aws s3 cp` down, `tzip u --rewrap` locally, \
+             `aws s3 cp` up. HTTP(S) targets served by `tzip serve \
+             --serve-protocol s3-subset` ARE supported."
         );
     }
+    if crate::update_http::is_http_archive(&opts.archive) {
+        return run_update_rewrap_http(opts);
+    }
+    run_update_rewrap_local(opts)
+}
 
+/// #254: HTTP(S) rewrap via download \u2192 local rewrap \u2192 PUT with
+/// If-Match for CAS. Mirrors the shape of
+/// `crate::update_http::run_update_http_serve_put` since the
+/// end-to-end flow is identical — only the local work changes
+/// (`run_update_rewrap_local` instead of `crate::update::run_update`).
+///
+/// If-Match guarantees atomic swap: the server honors the PUT only
+/// when its stored ETag still matches the one we captured at GET
+/// time, so a concurrent writer surfaces as 412 Precondition Failed
+/// with recovery guidance.
+///
+/// `NothingToRewrap` from the local pass propagates up unchanged:
+/// no PUT, server keeps its current bytes, operator sees exit code
+/// `REWRAP_NO_V1_EXIT` (2) same as the local path.
+fn run_update_rewrap_http(mut opts: Options) -> Result<()> {
+    use std::fs;
+
+    let url = opts.archive.to_string_lossy().to_string();
+    let agent = ureq::AgentBuilder::new().build();
+
+    // 1. Capture current ETag for the CAS guard.
+    let head = agent
+        .head(&url)
+        .call()
+        .with_context(|| format!("HEAD {}", url))?;
+    let etag = head
+        .header("ETag")
+        .map(|s| s.to_string())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "HTTP archive {} returned no ETag on HEAD; cannot do \
+                 conditional PUT. tzip serve always sets a strong ETag — \
+                 is the server behind a proxy stripping it?",
+                url
+            )
+        })?;
+
+    // 2. Download the whole archive into a sibling tempfile.
+    let staging = tempfile::tempdir().context("create http rewrap staging dir")?;
+    let local_path = staging.path().join("archive.zip");
+    {
+        let resp = agent
+            .get(&url)
+            .call()
+            .with_context(|| format!("GET {}", url))?;
+        let mut out = fs::File::create(&local_path)
+            .with_context(|| format!("create {}", local_path.display()))?;
+        std::io::copy(&mut resp.into_reader(), &mut out)
+            .with_context(|| format!("download {} to local staging", url))?;
+    }
+
+    // 3. Run the local rewrap pass against the downloaded copy.
+    //    `run_update_rewrap_local` atomic-renames in the staging dir;
+    //    the rewrapped bytes live at `local_path` when it returns.
+    opts.archive = local_path.clone();
+    run_update_rewrap_local(opts)?;
+
+    // 4. PUT the rewrapped bytes back with If-Match for CAS. Error
+    //    classification mirrors `run_update_http_serve_put` so
+    //    operators see the same guidance across update modes.
+    let updated = fs::read(&local_path)
+        .with_context(|| format!("read rewrapped local {}", local_path.display()))?;
+    let put_resp = agent.put(&url).set("If-Match", &etag).send_bytes(&updated);
+    match put_resp {
+        Ok(r) if r.status() == 200 => Ok(()),
+        Ok(r) => bail!(
+            "PUT {} returned status {} — server may not accept \
+             S3-subset PUT. Start it with \
+             `--serve-protocol s3-subset` (and no `--read-only`).",
+            url,
+            r.status()
+        ),
+        Err(ureq::Error::Status(412, _)) => bail!(
+            "PUT {} returned 412 Precondition Failed — the archive was \
+             replaced between our GET and PUT. Re-run the rewrap; the \
+             client will re-download the latest snapshot.",
+            url
+        ),
+        Err(ureq::Error::Status(405, _)) => bail!(
+            "PUT {} returned 405 Method Not Allowed — the server isn't \
+             accepting writes. Start it with \
+             `--serve-protocol s3-subset` (and no `--read-only`).",
+            url
+        ),
+        Err(e) => bail!("PUT {}: {}", url, e),
+    }
+}
+
+fn run_update_rewrap_local(opts: Options) -> Result<()> {
     let identity_paths = &opts.pqc_rewrap_identities;
     if identity_paths.is_empty() {
         bail!("tzip u --rewrap: at least one --identity required to decapsulate v1 wraps");

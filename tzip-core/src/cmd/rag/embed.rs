@@ -127,6 +127,24 @@ pub struct EmbedArgs {
     /// without `--incremental` to switch models).
     #[arg(long)]
     pub incremental: bool,
+
+    /// Storage backend for the embeddings. `parquet` (default) writes
+    /// the canonical `.tzip/vectors.v1.parquet` sidecar. `lancedb`
+    /// additionally mirrors the data into `<archive>.lance/` for
+    /// faster ANN queries at the cost of a tokio + ~40-crate opt-in
+    /// via `--features rag-lancedb`. #259.
+    #[arg(long = "store", value_enum, default_value = "parquet")]
+    pub store: StoreKindArg,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum StoreKindArg {
+    /// The canonical `.tzip/vectors.v1.parquet` sidecar. Always written.
+    Parquet,
+    /// Additionally mirror into `<archive>.lance/`. Requires
+    /// `--features rag-lancedb` at build time. #259.
+    Lancedb,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -181,6 +199,30 @@ pub fn run(args: EmbedArgs) -> Result<()> {
         inject_sidecar_into_archive(&args.archive, &embeddings, &meta, args.quiet)?;
     } else {
         write_to_file(&args, &embeddings, &meta)?;
+    }
+
+    // #259: optional LanceDB mirror alongside the parquet sidecar.
+    // Parquet stays the source of truth; LanceDB is a query-time
+    // read optimization. Writer itself is pending (lance/lancedb
+    // crate upgrade for arrow 60 compatibility — see #259 for the
+    // dep-hell details). We accept the flag so operators can script
+    // against a stable CLI contract today.
+    if matches!(args.store, StoreKindArg::Lancedb) {
+        #[cfg(not(feature = "rag-lancedb"))]
+        bail!(
+            "tzip embed --store lancedb: build was compiled without \
+             `--features rag-lancedb`. Rebuild with \
+             `cargo install --features rag,rag-lancedb tzip` (or \
+             build tzip-core with the matching feature set) to enable \
+             the LanceDB mirror."
+        );
+        #[cfg(feature = "rag-lancedb")]
+        bail!(
+            "tzip embed --store lancedb: the LanceDB mirror writer is \
+             not yet implemented; the parquet sidecar at \
+             .tzip/vectors.v1.parquet HAS been written and is fully \
+             usable. Progress + dep status tracked in #259."
+        );
     }
 
     if !args.quiet {

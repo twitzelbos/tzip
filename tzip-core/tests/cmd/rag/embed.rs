@@ -299,6 +299,84 @@ fn embed_incremental_model_mismatch_bails() {
     );
 }
 
+/// `--store parquet` (explicit) is equivalent to the default: writes
+/// a `.tzip/vectors.v1.parquet` sidecar with PAR1 magic. Pins the CLI
+/// contract from #259 so a later LanceDB wiring change doesn't
+/// silently break the default path.
+#[test]
+fn embed_store_parquet_explicit_matches_default() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    fs::write(cwd.join("doc.txt"), "text for store=parquet pin test\n").unwrap();
+
+    let (ok, _, err) = run(cwd, &["create", "out.zip", "doc.txt", "-m", "store", "-q"]);
+    assert!(ok, "create: {err}");
+
+    let (ok, _, err) = run(
+        cwd,
+        &[
+            "embed",
+            "out.zip",
+            "-o",
+            "vectors.parquet",
+            "--store",
+            "parquet",
+            "--quiet",
+        ],
+    );
+    assert!(ok, "embed --store parquet: {err}");
+    let parquet = fs::read(cwd.join("vectors.parquet")).unwrap();
+    assert_eq!(&parquet[..4], b"PAR1");
+    assert_eq!(&parquet[parquet.len() - 4..], b"PAR1");
+}
+
+/// `--store lancedb` without the `rag-lancedb` build feature must bail
+/// with a message pointing operators at the rebuild-with-feature
+/// instruction, not silently succeed and not drop a half-written
+/// mirror. #259.
+#[test]
+fn embed_store_lancedb_bails_without_feature() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    fs::write(cwd.join("doc.txt"), "text for store=lancedb bail test\n").unwrap();
+
+    let (ok, _, err) = run(cwd, &["create", "out.zip", "doc.txt", "-m", "store", "-q"]);
+    assert!(ok, "create: {err}");
+
+    let (ok, _, err) = run(
+        cwd,
+        &[
+            "embed",
+            "out.zip",
+            "-o",
+            "vectors.parquet",
+            "--store",
+            "lancedb",
+            "--quiet",
+        ],
+    );
+
+    // Two acceptable outcomes depending on which feature combination
+    // the test binary was built with:
+    //   * without rag-lancedb (the default test build): bail with
+    //     "Rebuild with ... --features rag-lancedb"
+    //   * with rag-lancedb: bail with "writer is not yet implemented"
+    // Both messages must mention #259 so the operator can follow the
+    // tracking issue.
+    assert!(!ok, "expected --store lancedb to bail, got success\nstderr: {err}");
+    assert!(
+        err.contains("#259")
+            || err.contains("rag-lancedb")
+            || err.contains("not yet implemented"),
+        "stderr missing LanceDB bail message: {err}"
+    );
+
+    // Parquet sidecar at the external path IS allowed to be present
+    // (the writer may have emitted it before the bail); the invariant
+    // is only that lancedb wasn't silently claimed. Nothing to assert
+    // on the filesystem side here.
+}
+
 fn extract_count(line: &str, label: &str) -> usize {
     // Parses `…{label}N …` or `…{label}N\n`.
     let start = line

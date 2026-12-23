@@ -1,14 +1,21 @@
 //! `tzip graphrag ingest` end-to-end, stub-based (no network, no LLM).
 //!
-//! The tests swap out upstream's Python `graphrag` with a bash stub
-//! that mimics its contract: read `<root>/input/*.txt`, emit the six
-//! expected `<root>/output/<name>.parquet` files with the minimal
-//! schema upstream produces. Zero API calls, deterministic, runnable
-//! in any CI environment.
+//! The tests swap out upstream's Python `graphrag` with a canned
+//! stub that mimics its contract: read `<root>/input/*.txt`, emit
+//! the six expected `<root>/output/<name>.parquet` files with the
+//! minimal schema upstream produces. Zero API calls, deterministic,
+//! runnable on any CI environment that has Python + pyarrow.
+//!
+//! Cross-platform (#264): the stub itself is Python, but the
+//! executable we hand to `--graphrag-bin` is platform-shaped \u2014 a
+//! shebanged `.py` on Unix, a `.cmd` wrapper invoking `python` on
+//! Windows. The helper `write_graphrag_stub` + `write_shell_stub`
+//! hide that behind one call shape; the test bodies stay identical.
 
-#![cfg(all(feature = "rag", unix))]
+#![cfg(feature = "rag")]
 
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -30,22 +37,24 @@ fn run(cwd: &Path, args: &[&str]) -> (bool, String, String) {
     )
 }
 
-/// Build a Python stub that stands in for the real `graphrag` CLI.
+/// Build a graphrag-shaped stub at `base_path.py` and return the
+/// executable path the test should pass to `--graphrag-bin`.
 ///
-/// The stub:
-///   * accepts `index --root <ROOT>` argv (upstream's actual shape)
-///   * reads every `<ROOT>/input/*.txt` to learn the chunk_ids
-///   * writes `<ROOT>/output/{documents,text_units,entities,
-///     relationships,communities,community_reports}.parquet`
-///   * exits 0
+/// The stub itself (Python) accepts `index --root <ROOT>`, reads
+/// `<ROOT>/input/*.txt`, and writes `<ROOT>/output/{documents,
+/// text_units,entities,relationships,communities,community_reports
+/// }.parquet` with the minimal schema upstream produces. Docs carry
+/// `id`+`title`; text_units carry `id`+`document_id`+`n_tokens`.
+/// The remaining four files ship a one-row placeholder schema \u2014
+/// enough for the rewrite pass to pick them up and inject.
 ///
-/// `documents.parquet` carries `id` + `title` columns where title is
-/// the input filename sans `.txt` (= chunk_id). `text_units.parquet`
-/// carries `id` + `document_id` + `n_tokens`, one row per input doc
-/// linked to that doc's id. The remaining four tables are present
-/// but empty-schema parquets — enough for the rewrite pass to pick
-/// them up and inject.
-fn write_graphrag_stub(dest: &Path) {
+/// Cross-platform (#264): Unix gets the `.py` with a shebang +
+/// chmod 755 as the executable. Windows gets the `.py` AND a
+/// `.cmd` wrapper (`@python "<stub.py>" %*`); the `.cmd` is what
+/// goes to `--graphrag-bin` so `Command::new` on Windows dispatches
+/// through cmd.exe.
+fn write_graphrag_stub(dir: &Path) -> PathBuf {
+    let py_path = dir.join("graphrag-stub.py");
     // The stub uses Python because we need to write valid parquet
     // and bash alone can't. Python 3 is universally present on CI
     // runners we target.
@@ -103,20 +112,92 @@ for name in ("entities", "relationships", "communities", "community_reports"):
 
 print("stub: done", file=sys.stderr)
 "#;
-    fs::write(dest, py).unwrap();
-    let mut perm = fs::metadata(dest).unwrap().permissions();
+    fs::write(&py_path, py).unwrap();
+    make_executable(&py_path);
+    wrap_in_shim(&py_path)
+}
+
+/// Platform shim for a Python stub: on Unix the `.py` with shebang
+/// already works as the executable; on Windows we add a `.cmd`
+/// wrapper next to it (`@python "<py>" %*`) so `Command::new(cmd)`
+/// dispatches through cmd.exe. Returns the path to pass to
+/// `--graphrag-bin`.
+#[cfg(unix)]
+fn wrap_in_shim(py_path: &Path) -> PathBuf {
+    py_path.to_path_buf()
+}
+
+#[cfg(windows)]
+fn wrap_in_shim(py_path: &Path) -> PathBuf {
+    let cmd_path = py_path.with_extension("cmd");
+    let script = format!("@python \"{}\" %*\r\n", py_path.display());
+    fs::write(&cmd_path, script).unwrap();
+    cmd_path
+}
+
+/// Mark a file as executable on Unix; no-op on Windows (the extension
+/// does the dispatch there).
+#[cfg(unix)]
+fn make_executable(path: &Path) {
+    let mut perm = fs::metadata(path).unwrap().permissions();
     perm.set_mode(0o755);
-    fs::set_permissions(dest, perm).unwrap();
+    fs::set_permissions(path, perm).unwrap();
+}
+
+#[cfg(windows)]
+fn make_executable(_path: &Path) {}
+
+/// Write a trivial shell stub (`exit N`, `echo ... >&2`) as a
+/// platform-shaped executable. `label` is the base file name (no
+/// extension); `exit_code` is the exit status; `stderr_line` is
+/// an optional single line to echo to stderr first. Returns the
+/// path to pass to `--graphrag-bin`.
+fn write_shell_stub(
+    dir: &Path,
+    label: &str,
+    stderr_line: Option<&str>,
+    exit_code: i32,
+) -> PathBuf {
+    #[cfg(unix)]
+    {
+        let path = dir.join(format!("{}.sh", label));
+        let mut body = String::from("#!/bin/sh\n");
+        if let Some(line) = stderr_line {
+            body.push_str(&format!("echo \"{}\" >&2\n", line));
+        }
+        body.push_str(&format!("exit {}\n", exit_code));
+        fs::write(&path, body).unwrap();
+        make_executable(&path);
+        path
+    }
+    #[cfg(windows)]
+    {
+        let path = dir.join(format!("{}.cmd", label));
+        let mut body = String::from("@echo off\r\n");
+        if let Some(line) = stderr_line {
+            body.push_str(&format!("echo {} 1>&2\r\n", line));
+        }
+        body.push_str(&format!("exit /b {}\r\n", exit_code));
+        fs::write(&path, body).unwrap();
+        path
+    }
 }
 
 fn pyarrow_available() -> bool {
-    let out = Command::new("python3")
-        .args(["-c", "import pyarrow"])
-        .output();
-    match out {
-        Ok(o) => o.status.success(),
-        Err(_) => false,
+    // Windows ships `python`, not `python3`; CI runners may have
+    // either. Try both so the test-skip gate is interpreter-
+    // agnostic.
+    for interp in ["python3", "python"] {
+        let out = Command::new(interp)
+            .args(["-c", "import pyarrow"])
+            .output();
+        if let Ok(o) = out {
+            if o.status.success() {
+                return true;
+            }
+        }
     }
+    false
 }
 
 /// Happy-path end-to-end: build an archive, chunk --with-manifest,
@@ -144,8 +225,7 @@ fn graphrag_ingest_stub_round_trip() {
     assert!(ok, "chunk failed: {err}");
 
     // Stub binary.
-    let stub = cwd.join("graphrag-stub.py");
-    write_graphrag_stub(&stub);
+    let stub = write_graphrag_stub(cwd);
 
     // Run ingest.
     let (ok, _, err) = run(
@@ -208,15 +288,7 @@ fn graphrag_ingest_subprocess_fails() {
     let (ok, _, _) = run(cwd, &["chunk", "out.zip", "--with-manifest", "--quiet"]);
     assert!(ok);
 
-    let stub = cwd.join("fail.sh");
-    fs::write(
-        &stub,
-        "#!/bin/sh\necho \"catastrophic failure\" >&2\nexit 7\n",
-    )
-    .unwrap();
-    let mut perm = fs::metadata(&stub).unwrap().permissions();
-    perm.set_mode(0o755);
-    fs::set_permissions(&stub, perm).unwrap();
+    let stub = write_shell_stub(cwd, "fail", Some("catastrophic failure"), 7);
 
     let (ok, _, err) = run(
         cwd,
@@ -260,11 +332,7 @@ fn graphrag_ingest_missing_chunks_sidecar() {
     // Deliberately skip `tzip chunk`.
     // Still need a stub so bin resolution passes — we're testing a
     // different error path.
-    let stub = cwd.join("stub.sh");
-    fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();
-    let mut perm = fs::metadata(&stub).unwrap().permissions();
-    perm.set_mode(0o755);
-    fs::set_permissions(&stub, perm).unwrap();
+    let stub = write_shell_stub(cwd, "stub", None, 0);
 
     let (ok, _, err) = run(
         cwd,
@@ -387,8 +455,7 @@ fn with_manifest_preserves_prior_rag_sidecars_across_pipeline() {
     let (ok, _, err) = run(cwd, &["embed", "out.zip", "--with-manifest", "--quiet"]);
     assert!(ok, "embed --with-manifest: {err}");
 
-    let stub = cwd.join("graphrag-stub.py");
-    write_graphrag_stub(&stub);
+    let stub = write_graphrag_stub(cwd);
     let (ok, _, err) = run(
         cwd,
         &[
@@ -452,8 +519,7 @@ fn graphrag_incremental_noop_skips_subprocess() {
     let (ok, _, err) = run(cwd, &["chunk", "out.zip", "--with-manifest", "--quiet"]);
     assert!(ok, "chunk: {err}");
 
-    let stub = cwd.join("graphrag-stub.py");
-    write_graphrag_stub(&stub);
+    let stub = write_graphrag_stub(cwd);
 
     let (ok, _, err) = run(
         cwd,
@@ -467,12 +533,10 @@ fn graphrag_incremental_noop_skips_subprocess() {
     );
     assert!(ok, "baseline ingest: {err}");
 
-    // Replace stub with one that exits non-zero — proves the
-    // incremental path never calls it.
-    fs::write(&stub, "#!/bin/sh\necho stub-should-not-run >&2\nexit 7\n").unwrap();
-    let mut perm = fs::metadata(&stub).unwrap().permissions();
-    perm.set_mode(0o755);
-    fs::set_permissions(&stub, perm).unwrap();
+    // Swap in a stub that exits non-zero \u2014 proves the incremental
+    // path never calls it. Use a fresh file (not in-place overwrite)
+    // so the Windows `.cmd` + `.py` shim pair stays coherent.
+    let fail_stub = write_shell_stub(cwd, "stub-should-not-run", Some("stub-should-not-run"), 7);
 
     let (ok, _, err) = run(
         cwd,
@@ -480,7 +544,7 @@ fn graphrag_incremental_noop_skips_subprocess() {
             "graphrag", "ingest", "out.zip",
             "--llm-url", "https://not-used.example.com/v1",
             "--llm-model", "stub-model",
-            "--graphrag-bin", stub.to_str().unwrap(),
+            "--graphrag-bin", fail_stub.to_str().unwrap(),
             "--incremental",
         ],
     );
@@ -513,8 +577,7 @@ fn graphrag_incremental_drift_bails() {
     let (ok, _, err) = run(cwd, &["chunk", "out.zip", "--with-manifest", "--quiet"]);
     assert!(ok, "chunk: {err}");
 
-    let stub = cwd.join("graphrag-stub.py");
-    write_graphrag_stub(&stub);
+    let stub = write_graphrag_stub(cwd);
 
     let (ok, _, err) = run(
         cwd,

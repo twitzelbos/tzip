@@ -1009,7 +1009,7 @@ fn run_update_rebuild(
             arr.copy_from_slice(&digest);
             re.sha256_digest = Some(arr);
             hashed += 1;
-            if !opts.quiet && hashed % 500 == 0 {
+            if !opts.quiet && hashed.is_multiple_of(500) {
                 eprintln!("  hashed {}/{}", hashed, total_missing);
             }
         }

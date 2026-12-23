@@ -68,6 +68,41 @@ tzip embed corpus.zip \
 Never put the key directly on argv — pass the **env var name**, not
 the value. tzip reads the variable itself.
 
+## Embed with the local BGE backend (candle)
+
+Zero external dependencies after the first run: candle BERT inference
+against BAAI's BGE-small-en-v1.5 model weights. 384-dim L2-normalised
+output matches the API-backend contract, so vectors from the two
+backends are drop-in interchangeable for cosine retrieval.
+
+Build with the `rag-local-embed` feature:
+
+```
+cargo install --features rag,rag-local-embed tzip
+```
+
+First invocation downloads the tokenizer, config, and model weights
+(~130 MB) from huggingface.co into a user cache dir. Subsequent
+invocations run entirely offline.
+
+```
+tzip embed corpus.zip \
+    -o vectors.parquet \
+    --embedder local \
+    --batch-size 32
+```
+
+Cache dir precedence (first match wins):
+
+1. `$TZIP_CACHE_DIR/models/` — explicit override.
+2. `$XDG_CACHE_HOME/tzip/models/` — XDG users.
+3. `$HOME/.cache/tzip/models/` — default on Unix.
+
+Air-gapped install: pre-seed the cache dir on a networked machine
+(`tzip embed tiny.zip --embedder local -o /tmp/_warmup.parquet`), then
+copy `$HOME/.cache/tzip/models/` to the target host. No HTTP at
+inference time.
+
 ## Store the sidecar inside the archive
 
 `--with-manifest` injects the parquet as `.tzip/vectors.v1.parquet`
@@ -116,9 +151,9 @@ what changed.
 - The mock embedder is a BLAKE3-seeded LCG, not a real model — great
   for determinism and offline tests, meaningless for actual semantic
   retrieval.
-- Local inference via candle (`rag-local-embed` feature) is a planned
-  follow-up; the dep is already carved out in `Cargo.toml` behind the
-  feature flag.
+- Local inference via candle lands with the `rag-local-embed`
+  feature (see "Embed with the local BGE backend" above). Build size
+  grows ~30 crates; keep the flag off if you only need mock + API.
 - LanceDB mirror (`rag-lancedb` feature) is a planned follow-up; the
   canonical `.tzip/vectors.v1.parquet` ships regardless and covers the
   provenance story on its own.
@@ -128,10 +163,12 @@ what changed.
 - `tzip-rag::embed::MockEmbedder` — BLAKE3 → LCG → L2-normalised f32
   vectors.
 - `tzip-rag::embed::ApiEmbedder` — ureq + rustls, OpenAI-shape POST.
+- `tzip-rag::embed::LocalEmbedder` (feature `local-embed`) — candle
+  BERT + hf-hub cache + tokenizers; CLS pooling + L2 normalise.
 - `tzip-rag::store::write_vectors_parquet` — arrow FixedSizeList
   column + SNAPPY compression + file-level key_value_metadata.
-- `tzip-core::embed_cmd` — the CLI shim over the two embedders and the
-  parquet writer. Reuses `tzip chunk`'s inline chunker machinery.
+- `tzip-core::embed_cmd` — the CLI shim over the three embedders and
+  the parquet writer. Reuses `tzip chunk`'s inline chunker machinery.
 - Links: design doc at `docs/design/tzip-rag-foundation.md`, scenario
   for increment 1 at `docs/scenarios/rag-foundation.md`, PRs #256 (design)
   and #257 (increment 1).

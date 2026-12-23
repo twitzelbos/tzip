@@ -154,6 +154,11 @@ pub enum EmbedderKindArg {
     Mock,
     /// OpenAI-compatible HTTP endpoint.
     Api,
+    /// Local candle BGE-small-en-v1.5. Requires `--features
+    /// rag-local-embed` at build time. First invocation downloads the
+    /// ~130 MB model into `$HOME/.cache/tzip/models/`; later
+    /// invocations run entirely offline.
+    Local,
 }
 
 pub fn run(args: EmbedArgs) -> Result<()> {
@@ -265,7 +270,25 @@ fn build_embedder(args: &EmbedArgs) -> Result<Box<dyn Embedder>> {
                 .with_timeout(args.api_timeout_secs);
             Ok(Box::new(emb))
         }
+        EmbedderKindArg::Local => build_local_embedder(),
     }
+}
+
+#[cfg(feature = "rag-local-embed")]
+fn build_local_embedder() -> Result<Box<dyn Embedder>> {
+    let emb = tzip_rag::LocalEmbedder::bge_small_en_v15()
+        .context("tzip embed --embedder local: load BGE-small-en-v1.5")?;
+    Ok(Box::new(emb))
+}
+
+#[cfg(not(feature = "rag-local-embed"))]
+fn build_local_embedder() -> Result<Box<dyn Embedder>> {
+    bail!(
+        "tzip embed --embedder local: build was compiled without \
+         `--features rag-local-embed`. Rebuild with \
+         `cargo install --features rag,rag-local-embed tzip` to enable \
+         the local candle BGE-small-en-v1.5 backend. #260."
+    );
 }
 
 fn inline_chunk(args: &EmbedArgs) -> Result<(Option<String>, Vec<Chunk>)> {

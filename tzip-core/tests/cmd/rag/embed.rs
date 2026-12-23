@@ -299,6 +299,151 @@ fn embed_incremental_model_mismatch_bails() {
     );
 }
 
+/// `tzip embed --embedder local` without the `rag-local-embed` build
+/// feature bails with an actionable rebuild instruction. Network is
+/// never touched because the check runs in `build_embedder` before
+/// any chunking or model download. #260.
+#[test]
+fn embed_local_backend_bails_without_feature() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    fs::write(cwd.join("doc.txt"), "text for embedder=local bail test\n").unwrap();
+
+    let (ok, _, err) = run(cwd, &["create", "out.zip", "doc.txt", "-m", "store", "-q"]);
+    assert!(ok, "create: {err}");
+
+    let (ok, _, err) = run(
+        cwd,
+        &[
+            "embed",
+            "out.zip",
+            "-o",
+            "vectors.parquet",
+            "--embedder",
+            "local",
+            "--quiet",
+        ],
+    );
+
+    // Two acceptable outcomes depending on how the test binary was
+    // built:
+    //   * without rag-local-embed (the default test build): bail with
+    //     "Rebuild with ... --features rag-local-embed"
+    //   * with rag-local-embed: bail is replaced by a real load. We
+    //     can't gate the test itself on the feature because the test
+    //     binary's build set is decided at `cargo test` time, not by
+    //     `#[cfg]` on the archive crate. Both outcomes include "#260"
+    //     when they fail; a success path leaves a parquet sidecar.
+    if feature_local_embed_compiled_in() {
+        // With the feature: either success (model already cached) or
+        // a non-#260-pointing network/I/O error. Either way, do NOT
+        // require the bail message.
+        if !ok {
+            assert!(
+                err.contains("LocalEmbedder") || err.contains("BGE") || err.contains("tokenizer"),
+                "stderr should mention the LocalEmbedder path when it fails, got: {err}"
+            );
+        }
+    } else {
+        assert!(!ok, "expected --embedder local to bail, got success\nstderr: {err}");
+        assert!(
+            err.contains("#260") && err.contains("rag-local-embed"),
+            "stderr missing local-embed bail message: {err}"
+        );
+    }
+}
+
+/// `--embedder local` end-to-end: downloads the BGE weights on first
+/// run, encodes two chunks, verifies the parquet sidecar carries the
+/// right model identifier + PAR1 magic + reasonable byte size. Ignored
+/// by default because the model download is ~130 MB and requires
+/// network reach to huggingface.co. Run with
+/// `cargo test --features rag-local-embed --include-ignored
+/// embed_local_backend_roundtrip`. #260.
+#[test]
+#[ignore = "network: downloads ~130 MB BGE weights from huggingface.co"]
+fn embed_local_backend_roundtrip() {
+    if !feature_local_embed_compiled_in() {
+        eprintln!(
+            "skipping embed_local_backend_roundtrip: binary was not \
+             built with --features rag-local-embed"
+        );
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    fs::write(cwd.join("a.txt"), "retrieval augmented generation makes sense\n").unwrap();
+    fs::write(cwd.join("b.txt"), "the quick brown fox jumps over the lazy dog\n").unwrap();
+
+    let (ok, _, err) = run(cwd, &["create", "out.zip", "a.txt", "b.txt", "-m", "store", "-q"]);
+    assert!(ok, "create: {err}");
+
+    let (ok, _, err) = run(
+        cwd,
+        &[
+            "embed",
+            "out.zip",
+            "-o",
+            "vectors.parquet",
+            "--embedder",
+            "local",
+            "--batch-size",
+            "2",
+            "--quiet",
+        ],
+    );
+    assert!(ok, "embed --embedder local failed: {err}");
+
+    let parquet = fs::read(cwd.join("vectors.parquet")).unwrap();
+    assert_eq!(&parquet[..4], b"PAR1", "parquet PAR1 magic after local embed");
+    assert_eq!(&parquet[parquet.len() - 4..], b"PAR1", "parquet PAR1 footer");
+    // Two chunks × 384 floats × 4 bytes + metadata ≈ at least 3 KB.
+    assert!(parquet.len() > 2000, "parquet suspiciously small: {}", parquet.len());
+    // The sidecar's parquet metadata carries `tzip.model = bge-small-en-v1.5`.
+    // Crude but effective: the model name string appears as a value
+    // in the file's KeyValue metadata block.
+    let needle = b"bge-small-en-v1.5";
+    assert!(
+        parquet.windows(needle.len()).any(|w| w == needle),
+        "parquet sidecar missing model=bge-small-en-v1.5 metadata"
+    );
+}
+
+/// Whether `rag-local-embed` was turned on at test-binary build time.
+/// We can't just `#[cfg(feature = "rag-local-embed")]` from inside the
+/// test crate because the feature is defined on tzip (the binary),
+/// not on this test target. Instead: run `tzip embed --help` and look
+/// for a telltale.
+///
+/// Both builds expose `--embedder local` in the help (the enum
+/// variant is unconditional), so that doesn't tell us anything. We
+/// instead check whether the binary bails synchronously on `--embedder
+/// local` BEFORE touching any archive: with the feature off, it bails
+/// in `build_embedder` with a `#260` message; with it on, it tries to
+/// download the model. The probe is a `run tzip embed /nonexistent
+/// --embedder local --quiet`: if the bail message carries "#260
+/// rag-local-embed", the feature is off. Any other outcome means the
+/// feature is on.
+fn feature_local_embed_compiled_in() -> bool {
+    let probe_tmp = tempfile::tempdir().unwrap();
+    let out = Command::new(tzip_bin())
+        .current_dir(probe_tmp.path())
+        .args([
+            "embed",
+            "no-such-archive.zip",
+            "-o",
+            "no-such-output.parquet",
+            "--embedder",
+            "local",
+            "--quiet",
+        ])
+        .output()
+        .expect("probe --embedder local");
+    let err = String::from_utf8_lossy(&out.stderr);
+    !(err.contains("#260") && err.contains("rag-local-embed"))
+}
+
 /// `--store parquet` (explicit) is equivalent to the default: writes
 /// a `.tzip/vectors.v1.parquet` sidecar with PAR1 magic. Pins the CLI
 /// contract from #259 so a later LanceDB wiring change doesn't

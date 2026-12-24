@@ -170,93 +170,211 @@ pub fn find_deflate_streams(pdf: &[u8]) -> Vec<DeflateStream> {
 const PREFLATE_BLOB_ZSTD_LEVEL: i32 = 10;
 
 const BLOB_MAGIC: &[u8; 4] = b"TPDF";
-const BLOB_VERSION: u16 = 1;
+const BLOB_VERSION: u16 = 2;
+
+const STREAM_TAG_PREFLATED: u8 = 0;
+const STREAM_TAG_VERBATIM: u8 = 1;
+
+/// One stream's encoding plan during `encode_preflated_pdf`.
+enum StreamPlan {
+    /// Successfully preflated. `plaintext` sits in `splice_out_pdf`;
+    /// `zlib_header` and `corrections` are needed on decode to
+    /// reconstruct the original zlib-wrapped body.
+    Preflated {
+        zlib_header: [u8; 2],
+        plaintext: Vec<u8>,
+        corrections: Vec<u8>,
+    },
+    /// Fallback: the original body sits in `splice_out_pdf` untouched.
+    /// Decode is a no-op (bytes are already correct at `splice_offset`).
+    Verbatim,
+}
 
 /// Encode a PDF into the tzip-native preflate blob (zstd-wrapped).
-/// `Ok(None)` when the PDF carries no FlateDecode streams the
-/// encoder can handle — caller should fall back to regular
-/// compression.
+/// `Ok(None)` when the PDF carries no FlateDecode streams, or when
+/// every stream fell back to verbatim (no preflate payoff to pay for
+/// the per-stream metadata).
 ///
-/// The on-disk format (pre-zstd):
+/// ## Blob format v2 (fixes #290)
+///
+/// v1 handed the full FlateDecode body straight to preflate-rs, which
+/// expects raw DEFLATE (RFC 1951). PDF `/Filter /FlateDecode` is
+/// **zlib** (RFC 1950): a 2-byte CMF/FLG header + raw DEFLATE +
+/// 4-byte Adler-32 trailer. v1 silently fell back to `store` on every
+/// real-world PDF; v2 strips + re-wraps per stream and allows a
+/// per-stream fallback so one hostile stream doesn't kill the PDF.
 ///
 /// ```text
-/// Magic:       4 bytes  "TPDF"
-/// Version:     2 bytes  u16 LE (currently 1)
-/// N streams:   4 bytes  u32 LE
+/// Magic:        4 bytes  "TPDF"
+/// Version:      u16 LE   (2)
+/// N streams:    u32 LE
 /// For each stream:
-///   splice_offset:  8 bytes u64 LE — offset in splice_out_pdf
-///   plaintext_len:  4 bytes u32 LE — bytes starting at splice_offset
-///   corr_len:       4 bytes u32 LE
-///   corrections:    corr_len bytes
+///   tag:              u8   — 0 = preflated, 1 = verbatim
+///   splice_offset:    u64 LE — offset in splice_out_pdf
+///   inner_len:        u32 LE — bytes at splice_offset
+///                              (plaintext len for preflated;
+///                               compressed len for verbatim)
+///   if tag == 0 (preflated):
+///     zlib_header:    2 bytes (CMF, FLG from the original stream)
+///     corr_len:       u32 LE
+///     corrections:    corr_len bytes
+///   // verbatim streams need no extra fields
 /// Trailer:
-///   splice_out_pdf — the input PDF with each FlateDecode stream body
-///                    replaced by its preflate plaintext (variable len).
+///   splice_out_pdf — input PDF with preflated stream bodies replaced
+///                    by their plaintext and verbatim stream bodies
+///                    left exactly as they were.
 /// ```
 ///
-/// The result is zstd-compressed before being stored in the entry
-/// body because the splice-out PDF is HIGHLY compressible (it's
-/// text + plaintext DEFLATE inflations).
+/// The whole blob is zstd-compressed; the splice-out PDF is highly
+/// compressible because plaintext streams are text and un-DEFLATEd
+/// binary, and verbatim streams were already compressed so zstd just
+/// passes them through.
+///
+/// Set `TZIP_PDF_LOG=1` for per-stream decode/verbatim decisions on
+/// stderr — useful when debugging a PDF that falls through to `store`.
 pub fn encode_preflated_pdf(pdf: &[u8]) -> Result<Option<Vec<u8>>> {
+    let log = std::env::var_os("TZIP_PDF_LOG").is_some();
     let streams = find_deflate_streams(pdf);
+    if log {
+        eprintln!(
+            "TZIP_PDF_LOG: pdf {} bytes, find_deflate_streams found {} candidates",
+            pdf.len(),
+            streams.len()
+        );
+    }
     if streams.is_empty() {
         return Ok(None);
     }
 
-    // Decompose every stream. If any fails, bail out whole (the
-    // caller falls back to a regular store/deflate entry).
-    let mut plaintexts: Vec<Vec<u8>> = Vec::with_capacity(streams.len());
-    let mut corrections: Vec<Vec<u8>> = Vec::with_capacity(streams.len());
-    for s in &streams {
-        let body = &pdf[s.offset..s.offset + s.len];
-        match preflate_decompose(body) {
-            Ok((p, c)) => {
-                plaintexts.push(p);
-                corrections.push(c);
+    let mut plans: Vec<StreamPlan> = Vec::with_capacity(streams.len());
+    let mut n_preflated = 0usize;
+    let mut n_verbatim = 0usize;
+    for (i, s) in streams.iter().enumerate() {
+        let full = &pdf[s.offset..s.offset + s.len];
+        // PDF FlateDecode = zlib (RFC 1950). Need ≥6 bytes (2 header
+        // + ≥0 DEFLATE + 4 Adler-32) and a valid CMF/FLG header to
+        // even try preflate.
+        if full.len() < 6 || !is_valid_zlib_header(full) {
+            if log {
+                eprintln!(
+                    "TZIP_PDF_LOG:   stream #{i} off={} len={} → verbatim (not a valid zlib stream)",
+                    s.offset, s.len
+                );
             }
-            // preflate couldn't model this stream (unusual
-            // compressor settings, truncated, …). Fall back.
-            Err(_) => return Ok(None),
+            plans.push(StreamPlan::Verbatim);
+            n_verbatim += 1;
+            continue;
+        }
+        let zlib_header = [full[0], full[1]];
+        let raw_deflate = &full[2..full.len() - 4];
+        match preflate_decompose(raw_deflate) {
+            Ok((plaintext, corrections)) => {
+                if log {
+                    eprintln!(
+                        "TZIP_PDF_LOG:   stream #{i} off={} len={} → plaintext {} B, corrections {} B",
+                        s.offset, s.len, plaintext.len(), corrections.len()
+                    );
+                }
+                plans.push(StreamPlan::Preflated { zlib_header, plaintext, corrections });
+                n_preflated += 1;
+            }
+            Err(e) => {
+                if log {
+                    eprintln!(
+                        "TZIP_PDF_LOG:   stream #{i} off={} len={} → verbatim (preflate_decompose: {})",
+                        s.offset, s.len, e
+                    );
+                }
+                plans.push(StreamPlan::Verbatim);
+                n_verbatim += 1;
+            }
         }
     }
+    if log {
+        eprintln!(
+            "TZIP_PDF_LOG: summary: {}/{} preflated, {} verbatim fallback",
+            n_preflated, streams.len(), n_verbatim
+        );
+    }
+    // No preflated streams → nothing to save. Metadata overhead +
+    // zstd of already-compressed bodies would be worse than `store`.
+    if n_preflated == 0 {
+        return Ok(None);
+    }
 
-    // Splice in the plaintexts.
-    let splice_out = splice_streams(pdf, &streams, &plaintexts)?;
+    // Build splice_out_pdf: original with plaintexts spliced in for
+    // preflated streams, verbatim bodies left as-is for the rest.
+    let replacements: Vec<Vec<u8>> = streams
+        .iter()
+        .zip(plans.iter())
+        .map(|(s, plan)| match plan {
+            StreamPlan::Preflated { plaintext, .. } => plaintext.clone(),
+            StreamPlan::Verbatim => pdf[s.offset..s.offset + s.len].to_vec(),
+        })
+        .collect();
+    let splice_out = splice_streams(pdf, &streams, &replacements)?;
 
-    // Compute each stream's offset in the splice_out PDF.
+    // Compute each stream's offset in splice_out (accounting for
+    // length changes from preflated plaintexts).
     let mut cursor_shift: i64 = 0;
     let splice_offsets: Vec<u64> = streams
         .iter()
-        .zip(plaintexts.iter())
-        .map(|(s, p)| {
+        .zip(replacements.iter())
+        .map(|(s, r)| {
             let out_off = (s.offset as i64 + cursor_shift) as u64;
-            cursor_shift += p.len() as i64 - s.len as i64;
+            cursor_shift += r.len() as i64 - s.len as i64;
             out_off
         })
         .collect();
 
-    // Build the pre-zstd blob.
+    // Serialize the blob.
     let mut blob: Vec<u8> = Vec::new();
     blob.extend_from_slice(BLOB_MAGIC);
     blob.extend_from_slice(&BLOB_VERSION.to_le_bytes());
     blob.extend_from_slice(&(streams.len() as u32).to_le_bytes());
-    for (i, _s) in streams.iter().enumerate() {
-        blob.extend_from_slice(&splice_offsets[i].to_le_bytes());
-        blob.extend_from_slice(&(plaintexts[i].len() as u32).to_le_bytes());
-        blob.extend_from_slice(&(corrections[i].len() as u32).to_le_bytes());
-        blob.extend_from_slice(&corrections[i]);
+    for (i, plan) in plans.iter().enumerate() {
+        let inner_len = replacements[i].len() as u32;
+        match plan {
+            StreamPlan::Preflated { zlib_header, corrections, .. } => {
+                blob.push(STREAM_TAG_PREFLATED);
+                blob.extend_from_slice(&splice_offsets[i].to_le_bytes());
+                blob.extend_from_slice(&inner_len.to_le_bytes());
+                blob.extend_from_slice(zlib_header);
+                blob.extend_from_slice(&(corrections.len() as u32).to_le_bytes());
+                blob.extend_from_slice(corrections);
+            }
+            StreamPlan::Verbatim => {
+                blob.push(STREAM_TAG_VERBATIM);
+                blob.extend_from_slice(&splice_offsets[i].to_le_bytes());
+                blob.extend_from_slice(&inner_len.to_le_bytes());
+            }
+        }
     }
     blob.extend_from_slice(&splice_out);
 
-    // Compress with zstd.
     let compressed = zstd::stream::encode_all(&blob[..], PREFLATE_BLOB_ZSTD_LEVEL)
         .context("zstd-compress preflated PDF blob")?;
     Ok(Some(compressed))
 }
 
-/// Reverse `encode_preflated_pdf`. Returns the ORIGINAL PDF bytes
-/// — byte-identical, or it's a bug. Any blob parse failure is a
-/// hard error (readers that can't decode a tzip-native method
-/// payload shouldn't silently paper over the issue).
+/// One stream's parsed record during `decode_preflated_pdf`.
+enum StreamRecord {
+    Preflated {
+        splice_offset: u64,
+        inner_len: u32,
+        zlib_header: [u8; 2],
+        corrections: Vec<u8>,
+    },
+    Verbatim {
+        splice_offset: u64,
+        inner_len: u32,
+    },
+}
+
+/// Reverse `encode_preflated_pdf`. Returns the ORIGINAL PDF bytes —
+/// byte-identical, or it's a bug. Any blob parse failure is a hard
+/// error (readers that can't decode a tzip-native method payload
+/// shouldn't silently paper over the issue).
 pub fn decode_preflated_pdf(zstd_blob: &[u8]) -> Result<Vec<u8>> {
     let blob = zstd::stream::decode_all(zstd_blob)
         .context("zstd-decompress preflated PDF blob")?;
@@ -269,71 +387,137 @@ pub fn decode_preflated_pdf(zstd_blob: &[u8]) -> Result<Vec<u8>> {
     let version = u16::from_le_bytes([blob[cursor], blob[cursor + 1]]);
     anyhow::ensure!(
         version == BLOB_VERSION,
-        "preflated-PDF blob: unsupported version {version}"
+        "preflated-PDF blob: unsupported version {version} (want {BLOB_VERSION})"
     );
     cursor += 2;
     let n_streams = u32::from_le_bytes([
-        blob[cursor],
-        blob[cursor + 1],
-        blob[cursor + 2],
-        blob[cursor + 3],
+        blob[cursor], blob[cursor + 1], blob[cursor + 2], blob[cursor + 3],
     ]) as usize;
     cursor += 4;
 
-    let mut streams: Vec<(u64, u32, u32, Vec<u8>)> = Vec::with_capacity(n_streams);
+    let mut records: Vec<StreamRecord> = Vec::with_capacity(n_streams);
     for i in 0..n_streams {
         anyhow::ensure!(
-            cursor + 16 <= blob.len(),
+            cursor + 13 <= blob.len(),
             "preflated-PDF blob: truncated header for stream {i}"
         );
-        let splice_off = u64::from_le_bytes([
+        let tag = blob[cursor];
+        cursor += 1;
+        let splice_offset = u64::from_le_bytes([
             blob[cursor], blob[cursor + 1], blob[cursor + 2], blob[cursor + 3],
             blob[cursor + 4], blob[cursor + 5], blob[cursor + 6], blob[cursor + 7],
         ]);
         cursor += 8;
-        let plaintext_len = u32::from_le_bytes([
+        let inner_len = u32::from_le_bytes([
             blob[cursor], blob[cursor + 1], blob[cursor + 2], blob[cursor + 3],
         ]);
         cursor += 4;
-        let corr_len = u32::from_le_bytes([
-            blob[cursor], blob[cursor + 1], blob[cursor + 2], blob[cursor + 3],
-        ]);
-        cursor += 4;
-        anyhow::ensure!(
-            cursor + corr_len as usize <= blob.len(),
-            "preflated-PDF blob: truncated corrections for stream {i}"
-        );
-        let corrections = blob[cursor..cursor + corr_len as usize].to_vec();
-        cursor += corr_len as usize;
-        streams.push((splice_off, plaintext_len, corr_len, corrections));
+        match tag {
+            STREAM_TAG_PREFLATED => {
+                anyhow::ensure!(
+                    cursor + 6 <= blob.len(),
+                    "preflated-PDF blob: truncated preflated-stream fields for stream {i}"
+                );
+                let zlib_header = [blob[cursor], blob[cursor + 1]];
+                cursor += 2;
+                let corr_len = u32::from_le_bytes([
+                    blob[cursor], blob[cursor + 1], blob[cursor + 2], blob[cursor + 3],
+                ]) as usize;
+                cursor += 4;
+                anyhow::ensure!(
+                    cursor + corr_len <= blob.len(),
+                    "preflated-PDF blob: truncated corrections for stream {i}"
+                );
+                let corrections = blob[cursor..cursor + corr_len].to_vec();
+                cursor += corr_len;
+                records.push(StreamRecord::Preflated {
+                    splice_offset, inner_len, zlib_header, corrections,
+                });
+            }
+            STREAM_TAG_VERBATIM => {
+                records.push(StreamRecord::Verbatim { splice_offset, inner_len });
+            }
+            other => anyhow::bail!(
+                "preflated-PDF blob: unknown stream tag {other} for stream {i}"
+            ),
+        }
     }
 
     let splice_out = &blob[cursor..];
 
-    // Reconstruct each DEFLATE stream from its preflate plaintext
-    // + corrections, then splice back into the splice_out PDF (at
-    // the splice_out offsets). Because splice_streams takes the
-    // ranges inside the splice_out, we hand it offsets rooted in
-    // splice_out — not the original PDF.
-    let mut reconstructed: Vec<Vec<u8>> = Vec::with_capacity(streams.len());
-    let mut splice_ranges: Vec<DeflateStream> = Vec::with_capacity(streams.len());
-    for (splice_off, plain_len, _corr_len, corr) in &streams {
-        let start = *splice_off as usize;
-        let end = start + *plain_len as usize;
+    // For verbatim streams the body in splice_out already equals the
+    // original; the replacement is identical and `splice_streams` is
+    // a no-op at that range. For preflated streams we reconstruct
+    // raw DEFLATE, prepend the stored zlib header, and append a
+    // freshly-computed Adler-32 of the plaintext.
+    let mut reconstructed: Vec<Vec<u8>> = Vec::with_capacity(records.len());
+    let mut splice_ranges: Vec<DeflateStream> = Vec::with_capacity(records.len());
+    for rec in &records {
+        let (splice_offset, inner_len) = match rec {
+            StreamRecord::Preflated { splice_offset, inner_len, .. }
+            | StreamRecord::Verbatim { splice_offset, inner_len } => (*splice_offset, *inner_len),
+        };
+        let start = splice_offset as usize;
+        let end = start + inner_len as usize;
         anyhow::ensure!(
             end <= splice_out.len(),
-            "preflated-PDF blob: stream plaintext past splice_out end"
+            "preflated-PDF blob: stream body past splice_out end"
         );
-        let plaintext = &splice_out[start..end];
-        let deflate = preflate_reconstruct(plaintext, corr)?;
-        reconstructed.push(deflate);
-        splice_ranges.push(DeflateStream {
-            offset: start,
-            len: *plain_len as usize,
-        });
+        match rec {
+            StreamRecord::Preflated { zlib_header, corrections, .. } => {
+                let plaintext = &splice_out[start..end];
+                let raw_deflate = preflate_reconstruct(plaintext, corrections)?;
+                let adler = adler32(plaintext).to_be_bytes();
+                let mut full = Vec::with_capacity(2 + raw_deflate.len() + 4);
+                full.extend_from_slice(zlib_header);
+                full.extend_from_slice(&raw_deflate);
+                full.extend_from_slice(&adler);
+                reconstructed.push(full);
+            }
+            StreamRecord::Verbatim { .. } => {
+                reconstructed.push(splice_out[start..end].to_vec());
+            }
+        }
+        splice_ranges.push(DeflateStream { offset: start, len: inner_len as usize });
     }
 
     splice_streams(splice_out, &splice_ranges, &reconstructed)
+}
+
+/// Validate a zlib header per RFC 1950:
+/// - low nibble of CMF is 8 (DEFLATE)
+/// - CINFO (high nibble of CMF) ≤ 7 (window ≤ 32 KiB)
+/// - (CMF*256 + FLG) is a multiple of 31
+/// - FDICT (bit 5 of FLG) is 0 — PDF spec §7.4.4 forbids a preset dict
+fn is_valid_zlib_header(data: &[u8]) -> bool {
+    if data.len() < 2 {
+        return false;
+    }
+    let cmf = data[0];
+    let flg = data[1];
+    if cmf & 0x0f != 8 {
+        return false;
+    }
+    if cmf >> 4 > 7 {
+        return false;
+    }
+    if flg & 0x20 != 0 {
+        return false;
+    }
+    (((cmf as u32) << 8) | flg as u32) % 31 == 0
+}
+
+/// Adler-32 per RFC 1950 §9. Used to compute the trailer when
+/// reconstructing a zlib-wrapped FlateDecode body on decode.
+fn adler32(data: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65521;
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in data {
+        a = (a + byte as u32) % MOD_ADLER;
+        b = (b + a) % MOD_ADLER;
+    }
+    (b << 16) | a
 }
 
 /// Replace each `(src[streams[i].offset..][..streams[i].len])` with
@@ -854,9 +1038,14 @@ mod tests {
         out
     }
 
-    fn deflate(body: &[u8], level: flate2::Compression) -> Vec<u8> {
+    /// Build a PDF-spec-conformant FlateDecode body: zlib (RFC 1950).
+    /// Pre-fix tests used `DeflateEncoder` (raw DEFLATE) and matched
+    /// the broken v1 encoder, which is why #290 (silent fallback on
+    /// every real PDF) didn't surface in CI. Use this helper for any
+    /// test that goes through `encode_preflated_pdf`.
+    fn zlib(body: &[u8], level: flate2::Compression) -> Vec<u8> {
         use std::io::Write;
-        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), level);
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), level);
         enc.write_all(body).unwrap();
         enc.finish().unwrap()
     }
@@ -866,7 +1055,7 @@ mod tests {
         let payload: Vec<u8> =
             b"PDF-ish text content: lots of words that deflate compresses nicely. "
                 .repeat(50);
-        let stream = deflate(&payload, flate2::Compression::default());
+        let stream = zlib(&payload, flate2::Compression::default());
         let pdf = make_pdf_with_streams(&[&stream]);
 
         let encoded = encode_preflated_pdf(&pdf).unwrap().expect("some blob");
@@ -876,14 +1065,48 @@ mod tests {
 
     #[test]
     fn encode_decode_multiple_streams_roundtrip() {
-        let a = deflate(&b"first stream body ".repeat(80), flate2::Compression::best());
-        let b = deflate(&b"second stream, different Huffman table ".repeat(60), flate2::Compression::fast());
-        let c = deflate(&b"third stream".repeat(5), flate2::Compression::default());
+        let a = zlib(&b"first stream body ".repeat(80), flate2::Compression::best());
+        let b = zlib(&b"second stream, different Huffman table ".repeat(60), flate2::Compression::fast());
+        let c = zlib(&b"third stream".repeat(5), flate2::Compression::default());
         let pdf = make_pdf_with_streams(&[&a, &b, &c]);
 
         let encoded = encode_preflated_pdf(&pdf).unwrap().expect("some blob");
         let decoded = decode_preflated_pdf(&encoded).unwrap();
         assert_eq!(decoded, pdf, "multi-stream PDF must roundtrip byte-identical");
+    }
+
+    /// #290: a PDF with a mix of preflate-friendly and preflate-hostile
+    /// streams must still recompress the friendly ones. v1's per-PDF
+    /// all-or-nothing policy failed the whole PDF on one bad stream.
+    #[test]
+    fn encode_decode_verbatim_fallback_preserves_good_streams() {
+        let good = zlib(&b"well-formed FlateDecode body ".repeat(80), flate2::Compression::default());
+        // A body that *looks* like a FlateDecode stream (valid zlib
+        // header) but has corrupt DEFLATE payload — simulates the
+        // real-world streams preflate-rs refuses to model.
+        let mut hostile = good.clone();
+        let mid = 4 + hostile.len() / 2;
+        for b in hostile.iter_mut().take(mid).skip(4) { *b ^= 0x5a; }
+        let pdf = make_pdf_with_streams(&[&good, &hostile]);
+        let encoded = encode_preflated_pdf(&pdf).unwrap().expect("blob — one good stream pays off");
+        let decoded = decode_preflated_pdf(&encoded).unwrap();
+        assert_eq!(
+            decoded, pdf,
+            "roundtrip must be byte-identical even with mixed preflate / verbatim streams",
+        );
+    }
+
+    /// Invalid zlib header → verbatim fallback → entire PDF falls
+    /// back to `store` (no preflated streams, no payoff).
+    #[test]
+    fn encode_returns_none_when_every_stream_has_bad_zlib_header() {
+        // Bodies that don't start with a valid zlib CMF/FLG header.
+        let garbage = b"\x00\x00this is not a zlib stream at all".to_vec();
+        let pdf = make_pdf_with_streams(&[&garbage]);
+        assert!(
+            encode_preflated_pdf(&pdf).unwrap().is_none(),
+            "no preflated streams → Ok(None) so caller falls back to store/deflate",
+        );
     }
 
     #[test]
@@ -900,7 +1123,7 @@ mod tests {
         // original deflate size — that's the whole point.
         let payload: Vec<u8> =
             b"the quick brown fox jumps over the lazy dog ".repeat(2000);
-        let stream = deflate(&payload, flate2::Compression::default());
+        let stream = zlib(&payload, flate2::Compression::default());
         let pdf = make_pdf_with_streams(&[&stream]);
         let encoded = encode_preflated_pdf(&pdf).unwrap().unwrap();
         assert!(

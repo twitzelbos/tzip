@@ -30,21 +30,23 @@ fn run(cwd: &Path, args: &[&str]) -> std::process::Output {
     out
 }
 
-/// Build a synthetic PDF with one real DEFLATE stream containing
+/// Build a synthetic PDF with one real FlateDecode stream containing
 /// ~40 KiB of compressible text. Reflects the shape of a real
 /// PDF's `/Contents` stream well enough to exercise the full
 /// find → decompose → store → extract → reconstruct pipeline.
+///
+/// #290: PDF spec §7.4.4 defines FlateDecode as zlib (RFC 1950), so
+/// we use `ZlibEncoder`. The earlier `DeflateEncoder` produced raw
+/// DEFLATE, which matched the v1 encoder's broken shape but no real
+/// PDF.
 fn make_synthetic_pdf() -> Vec<u8> {
-    use flate2::{write::DeflateEncoder, Compression};
+    use flate2::{write::ZlibEncoder, Compression};
     use std::io::Write;
 
-    // ~40 KiB of PDF-ish text content. The payload matters only
-    // insofar as it compresses well under DEFLATE AND the preflate
-    // round-trip stays byte-identical.
     let body: Vec<u8> =
         b"BT /F1 12 Tf 72 700 Td (The quick brown fox jumps over the lazy dog) Tj ET "
             .repeat(500);
-    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
     enc.write_all(&body).unwrap();
     let stream = enc.finish().unwrap();
 
@@ -131,21 +133,19 @@ fn pdf_recompress_roundtrip_sha256_equal() {
     assert_eq!(extracted, pdf);
 }
 
-/// Build a PDF with `n_streams` DEFLATE streams, each compressed
-/// at `level` and carrying `body_len` bytes of compressible text.
-/// Lets the corpus test exercise the find-splice-encode-decode
-/// pipeline against a range of PDF shapes a real corpus throws at
-/// it (single-stream `/Contents`, multi-stream fonts+pages, varying
-/// zlib level, varying body size).
+/// Build a PDF with `n_streams` zlib-wrapped FlateDecode streams,
+/// each compressed at `level` and carrying `body_len` bytes of
+/// compressible text. Lets the corpus test exercise the
+/// find-splice-encode-decode pipeline against a range of PDF shapes
+/// a real corpus throws at it (single-stream `/Contents`,
+/// multi-stream fonts+pages, varying zlib level, varying body size).
 fn make_pdf_variant(n_streams: usize, body_len: usize, level: u32) -> Vec<u8> {
-    use flate2::{write::DeflateEncoder, Compression};
+    use flate2::{write::ZlibEncoder, Compression};
     use std::io::Write;
 
     let mut pdf = Vec::new();
     pdf.extend_from_slice(b"%PDF-1.4\n");
     for obj_id in 1..=n_streams {
-        // Each stream's body is unique so coincidental SHA-256
-        // collisions can't mask a real corruption.
         let body: Vec<u8> = format!(
             "BT /F1 12 Tf 72 700 Td \
              (object {obj_id} filler line — variant data to defeat compression collisions) Tj ET "
@@ -155,7 +155,7 @@ fn make_pdf_variant(n_streams: usize, body_len: usize, level: u32) -> Vec<u8> {
         .cycle()
         .take(body_len)
         .collect();
-        let mut enc = DeflateEncoder::new(Vec::new(), Compression::new(level));
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::new(level));
         enc.write_all(&body).unwrap();
         let stream = enc.finish().unwrap();
         pdf.extend_from_slice(format!("{obj_id} 0 obj\n").as_bytes());

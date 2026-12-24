@@ -55,6 +55,45 @@ where
 {
     use std::collections::HashMap;
 
+    // ── 0. Refuse to run on an already-deduped archive ─────────
+    //
+    // The kept-span algorithm below computes `source_end` as the
+    // next CDR entry's `lfh_offset` — which is only correct when
+    // the CDR is strictly increasing in `lfh_offset` (bodies
+    // contiguous in CDR order, each entry owning one). A prior
+    // content-addressed rebuild leaves multiple CDR records
+    // pointing at one shared body offset; re-running against that
+    // shape produced underflowed `source_end - lfh_offset`
+    // subtractions and corrupted the archive on a real run
+    // against 10 GB / 3500 PDFs (data-loss incident). We now
+    // detect either shape — equal-or-backward adjacent offsets
+    // among non-sentinel entries — and no-op.
+    let mut prev_off: Option<u64> = None;
+    for (i, entry) in existing.iter().enumerate() {
+        if entry.name == crate::manifest::MANIFEST_ENTRY_NAME
+            || entry.name == crate::manifest::MANIFEST_V2_ENTRY_NAME
+        {
+            continue;
+        }
+        if let Some(prev) = prev_off {
+            if entry.lfh_offset <= prev {
+                if !opts.quiet {
+                    eprintln!(
+                        "tzip u s3 --content-addressed: archive CDR is not strictly \
+                         increasing in LFH offsets (entry {:?} at index {} has offset {} \
+                         ≤ previous {}). This is the signature of a prior \
+                         content-addressed rebuild — further collapse would be a no-op \
+                         AND the keep-range algorithm cannot represent the layout safely. \
+                         Object {} left unchanged.",
+                        entry.name, i, entry.lfh_offset, prev, object_url,
+                    );
+                }
+                return Ok(());
+            }
+        }
+        prev_off = Some(entry.lfh_offset);
+    }
+
     // ── 1. Decide kept vs duplicate, in CDR order ──────────────
     //
     // Walk `existing`. For each entry compute `source_end` (next
@@ -160,19 +199,39 @@ where
     }
 
     if !opts.quiet {
+        let prefix = if opts.dedup_dry_run { "would " } else { "" };
         eprintln!(
-            "tzip: s3 dedup — object {} ({} bytes, etag {}): keep {}, \
-             collapse {} duplicate bodies ({} bytes), drop {} stale manifest(s); \
+            "tzip: s3 dedup — object {} ({} bytes, etag {}): {}keep {}, \
+             {}collapse {} duplicate bodies ({} bytes), {}drop {} stale manifest(s); \
              keep-ranges={}",
             object_url,
             orig_file_size,
             source_etag,
+            prefix,
             kept_spans.len(),
+            prefix,
             dup_count,
             dup_bytes,
+            prefix,
             dropped_sentinels,
             keep_ranges.len(),
         );
+    }
+
+    // ── 3.5. Dry-run short-circuit: plan + report only ────────
+    //
+    // `--dedup-dry-run` lets an operator see the planned savings
+    // without committing to an MPU — meant for cost planning and
+    // for confirming idempotence on archives suspected of being
+    // already deduped.
+    if opts.dedup_dry_run {
+        if !opts.quiet {
+            eprintln!(
+                "tzip: s3 dedup --dedup-dry-run — no rebuild performed. \
+                 Re-run without the flag to apply.",
+            );
+        }
+        return Ok(());
     }
 
     // ── 4. Encode the new tail: fresh CDR + fresh manifests ───

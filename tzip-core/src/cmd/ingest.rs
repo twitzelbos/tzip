@@ -225,6 +225,7 @@ fn build_ingest_options(
         pdf_recompress: have_pdf_preflate && !opts.no_pdf_recompress,
         pdf_metadata: have_pdf_metadata,
         content_addressed: opts.dedup,
+        dedup_dry_run: false,
         // `tzip ingest` is the "do the right thing for a PDF corpus"
         // front-end, so full-text indexing is on by default when the
         // feature is built. Users who don't want it can drop to

@@ -348,6 +348,74 @@ fn update_content_addressed_s3_dispatches_without_cli_bail() {
     );
 }
 
+/// `tzip u --content-addressed --dedup-dry-run` reports planned
+/// savings without touching the archive. Local-path mirror of the
+/// s3 dry-run behaviour (same flag semantics).
+#[test]
+fn update_content_addressed_dedup_dry_run_reports_without_writing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("corpus");
+    let _body = make_dup_corpus(&src);
+    run_tzip(
+        tmp.path(),
+        &["create", "plain.zip", "corpus", "-m", "store", "-q"],
+    );
+    let before_bytes = fs::read(tmp.path().join("plain.zip")).unwrap();
+
+    let out = Command::new(tzip_bin())
+        .current_dir(tmp.path())
+        .args(["u", "plain.zip", "--content-addressed", "--dedup-dry-run"])
+        .output()
+        .expect("run tzip u --dedup-dry-run");
+    assert!(
+        out.status.success(),
+        "dry-run failed: {}",
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("would collapse"),
+        "expected `would collapse` in local dry-run output: {stderr}"
+    );
+    assert!(
+        stderr.contains("--dedup-dry-run"),
+        "expected dry-run marker: {stderr}"
+    );
+
+    // Archive file must be byte-identical.
+    let after_bytes = fs::read(tmp.path().join("plain.zip")).unwrap();
+    assert_eq!(
+        before_bytes, after_bytes,
+        "dry-run must not mutate the archive file",
+    );
+}
+
+/// `--dedup-dry-run` requires `--content-addressed` — CLI rejects
+/// the orphan flag.
+#[test]
+fn update_dedup_dry_run_requires_content_addressed() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("a.txt"), b"alpha\n").unwrap();
+    run_tzip(
+        tmp.path(),
+        &["create", "out.zip", "a.txt", "-q"],
+    );
+    let out = Command::new(tzip_bin())
+        .current_dir(tmp.path())
+        .args(["u", "out.zip", "--dedup-dry-run"])
+        .output()
+        .expect("run tzip u --dedup-dry-run (no --content-addressed)");
+    assert!(
+        !out.status.success(),
+        "orphan --dedup-dry-run should be rejected",
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("content-addressed") || stderr.contains("content_addressed"),
+        "expected CLI error naming content-addressed: {stderr}"
+    );
+}
+
 /// Dedup-aware `tzip u` on an archive that was NOT created with
 /// `--content-addressed` still works — kept entries without
 /// stamped SHA-256 are simply copied, new entries dedup among

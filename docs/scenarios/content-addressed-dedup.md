@@ -174,6 +174,14 @@ tzip u pdfs.zip --content-addressed
   server-side (zero egress), small kept ranges are client-buffered
   and uploaded. The composed object lands atomically via
   `CompleteMultipartUpload`.
+- Idempotent: a second `tzip u --content-addressed` against an
+  already-deduped archive detects the non-monotonic CDR left by
+  the prior rebuild and no-ops rather than attempting a redundant
+  (and previously destructive) rebuild.
+- Preview before committing: add `--dedup-dry-run` to get the
+  "would collapse N bodies" summary without actually rewriting
+  anything. Works on the local and s3 paths; useful when you
+  want to see egress cost before paying it.
 
 ## Related
 

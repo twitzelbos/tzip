@@ -1597,3 +1597,129 @@ fn s3_content_addressed_rebuild_noop_when_no_duplicates() {
         "no-op must not mutate the object",
     );
 }
+
+/// Regression test for the 2026-12-23 data-loss incident:
+/// running `tzip u s3://... --content-addressed` on an archive
+/// that was ALREADY deduped once must not mutate the object. The
+/// first-pass dedup leaves the CDR non-monotonic in `lfh_offset`
+/// (multiple entries point at one shared body); the keep-range
+/// planner assumed monotonic ordering and produced underflowed
+/// byte-range math that corrupted a real 9.78 GB archive down
+/// to 1.15 GB. The fix: detect the non-monotonic shape up-front
+/// and no-op with a clear message.
+#[test]
+fn s3_content_addressed_rebuild_idempotent_on_already_deduped_archive() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Build a corpus with real duplicates so the first pass has
+    // something to collapse.
+    let body: Vec<u8> = (0..(256 * 1024u32))
+        .map(|i| i.wrapping_mul(2_654_435_761) as u8)
+        .collect();
+    fs::create_dir_all(tmp.path().join("corpus")).unwrap();
+    fs::write(tmp.path().join("corpus/a.bin"), &body).unwrap();
+    fs::write(tmp.path().join("corpus/b.bin"), &body).unwrap();
+    fs::write(tmp.path().join("corpus/c.bin"), &body).unwrap();
+    fs::write(tmp.path().join("corpus/u.txt"), b"unique\n").unwrap();
+    run_tzip_create(
+        tmp.path(),
+        &["create", "out.zip", "corpus", "-m", "store", "-q"],
+    );
+    let initial_body = fs::read(tmp.path().join("out.zip")).unwrap();
+    let server = serve_mock_s3_mpu("mybucket", "out.zip", initial_body);
+    let env = env_s3(&server);
+    let env_ref = env_s3_refs(&env);
+
+    // First pass: real dedup. Leaves the archive with a
+    // non-monotonic CDR (duplicates share lfh_offset with their
+    // first-occurrence winner).
+    let (ok, _stdout, stderr) = run_tzip(
+        tmp.path(),
+        &["u", "s3://mybucket/out.zip", "--content-addressed"],
+        &env_ref,
+    );
+    assert!(ok, "first pass failed: {stderr}");
+    assert!(
+        stderr.contains("s3 dedup"),
+        "first pass should actually dedup: {stderr}"
+    );
+    let etag_after_first = server.current_etag();
+    let size_after_first = server.current_body().len();
+
+    // Second pass: must bail out early and leave the object alone.
+    let (ok, _stdout, stderr) = run_tzip(
+        tmp.path(),
+        &["u", "s3://mybucket/out.zip", "--content-addressed"],
+        &env_ref,
+    );
+    assert!(ok, "second pass must succeed as a no-op: {stderr}");
+    assert!(
+        stderr.contains("not strictly increasing")
+            || stderr.contains("already"),
+        "expected idempotent no-op message, got: {stderr}"
+    );
+    // Object must be bit-for-bit identical after the second pass.
+    assert_eq!(
+        server.current_etag(),
+        etag_after_first,
+        "second-pass dedup must not change the object's ETag"
+    );
+    assert_eq!(
+        server.current_body().len(),
+        size_after_first,
+        "second-pass dedup must not change the object size \
+         (size_after_first={size_after_first}, now={})",
+        server.current_body().len(),
+    );
+}
+
+/// `--dedup-dry-run` on the s3 path prints the plan with "would"
+/// prefixes and leaves the object untouched.
+#[test]
+fn s3_content_addressed_dedup_dry_run_reports_without_mutating() {
+    let tmp = tempfile::tempdir().unwrap();
+    let body: Vec<u8> = (0..(256 * 1024u32))
+        .map(|i| i.wrapping_mul(2_654_435_761) as u8)
+        .collect();
+    fs::create_dir_all(tmp.path().join("corpus")).unwrap();
+    fs::write(tmp.path().join("corpus/a.bin"), &body).unwrap();
+    fs::write(tmp.path().join("corpus/b.bin"), &body).unwrap();
+    fs::write(tmp.path().join("corpus/u.txt"), b"unique\n").unwrap();
+    run_tzip_create(
+        tmp.path(),
+        &["create", "out.zip", "corpus", "-m", "store", "-q"],
+    );
+    let initial_body = fs::read(tmp.path().join("out.zip")).unwrap();
+    let server = serve_mock_s3_mpu("mybucket", "out.zip", initial_body);
+    let initial_etag = server.current_etag();
+    let initial_size = server.current_body().len();
+
+    let env = env_s3(&server);
+    let env_ref = env_s3_refs(&env);
+    let (ok, _stdout, stderr) = run_tzip(
+        tmp.path(),
+        &[
+            "u", "s3://mybucket/out.zip",
+            "--content-addressed", "--dedup-dry-run",
+        ],
+        &env_ref,
+    );
+    assert!(ok, "dry-run failed: {stderr}");
+    assert!(
+        stderr.contains("would collapse"),
+        "expected `would collapse` phrase in dry-run output: {stderr}"
+    );
+    assert!(
+        stderr.contains("--dedup-dry-run"),
+        "expected dry-run footer: {stderr}"
+    );
+    assert_eq!(
+        server.current_etag(),
+        initial_etag,
+        "dry-run must not mutate the object ETag",
+    );
+    assert_eq!(
+        server.current_body().len(),
+        initial_size,
+        "dry-run must not mutate the object size",
+    );
+}

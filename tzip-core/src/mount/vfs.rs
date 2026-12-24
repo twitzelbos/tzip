@@ -1444,6 +1444,7 @@ impl VirtualFs {
             pdf_recompress: false,
             pdf_metadata: false,
             content_addressed: false,
+            dedup_dry_run: false,
             pdf_fulltext: false,
             // #238: writable + --identity mounts load this via the
             // FUSE adapter from mount-time `--recipient` keys and

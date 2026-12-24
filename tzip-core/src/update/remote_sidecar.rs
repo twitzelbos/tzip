@@ -162,6 +162,7 @@ fn update_options_for_sidecar(
         pdf_recompress: false,
         pdf_metadata: false,
         content_addressed: false,
+        dedup_dry_run: false,
         pdf_fulltext: false,
         recipients: vec![],
         pqc_recipient_overrides: HashMap::new(),

@@ -438,6 +438,14 @@ pub struct UpdateArgs {
     /// `tzip create --content-addressed`.
     #[arg(long)]
     pub content_addressed: bool,
+    /// Plan the content-addressed rebuild and print the "would
+    /// collapse N bodies" summary without actually rewriting the
+    /// archive. Only meaningful with `--content-addressed` and no
+    /// positional paths / `--delete`. Use to confirm savings — or
+    /// confirm idempotence on an already-deduped archive — before
+    /// committing the rebuild. #283.
+    #[arg(long, requires = "content_addressed")]
+    pub dedup_dry_run: bool,
     /// Per-page PDF full-text index for newly-added entries;
     /// emits `.tzip/pdf-pages.v1.segN`. See `tzip create
     /// --pdf-fulltext` (#182).
@@ -1188,6 +1196,7 @@ impl CreateArgs {
             write_columnar: if self.write_columnar { Some(self.columnar_schema.unwrap_or_default()) } else { None },
             strict_columnar: self.strict_columnar, pdf_recompress: self.pdf_recompress,
             pdf_metadata: self.pdf_metadata, content_addressed: self.content_addressed,
+            dedup_dry_run: false,
             pdf_fulltext: self.pdf_fulltext, recipients: self.recipient,
             pqc_recipient_overrides: std::collections::HashMap::new(),
             rewrap: false, pqc_rewrap_identities: Vec::new(),
@@ -1252,6 +1261,7 @@ impl UpdateArgs {
             write_columnar: if self.write_columnar { Some(self.columnar_schema.unwrap_or_default()) } else { None },
             strict_columnar: self.strict_columnar, pdf_recompress: self.pdf_recompress,
             pdf_metadata: self.pdf_metadata, content_addressed: self.content_addressed,
+            dedup_dry_run: self.dedup_dry_run,
             pdf_fulltext: self.pdf_fulltext, recipients: self.recipient,
             pqc_recipient_overrides: std::collections::HashMap::new(),
             rewrap: self.rewrap, pqc_rewrap_identities: self.identity,

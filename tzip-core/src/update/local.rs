@@ -677,8 +677,88 @@ pub fn run_update(mut opts: Options) -> Result<()> {
                 .with_context(|| format!("probe LFH for carried entry {}", name))?;
             kept.push(arch.entry(idx).clone());
         }
+        if opts.dedup_dry_run && opts.content_addressed {
+            return local_dedup_dry_run_report(&opts, &mut arch, &kept);
+        }
         run_update_rebuild(&opts, arch, kept, new_items)
     }
+}
+
+/// #283 follow-up: plan the content-addressed rebuild (count
+/// would-be collapsed bodies) and print the summary without
+/// touching the archive file. Parallels the s3 path's
+/// `--dedup-dry-run` behaviour.
+fn local_dedup_dry_run_report(
+    opts: &Options,
+    arch: &mut Archive,
+    kept: &[ReadEntry],
+) -> Result<()> {
+    use sha2::{Digest as _, Sha256};
+    use std::collections::HashMap;
+
+    struct Sha256Sink(Sha256);
+    impl std::io::Write for Sha256Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.update(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let pw = opts.password.as_deref();
+    let mut seen: HashMap<([u8; 32], u16, bool), ()> = HashMap::new();
+    let mut unique_count: u64 = 0;
+    let mut dup_count: u64 = 0;
+    let mut dup_bytes: u64 = 0;
+
+    for (idx, re) in kept.iter().enumerate() {
+        // Skip manifest sentinels — their bodies regenerate on
+        // any real rebuild and don't count as dedupable payload.
+        if re.name == crate::manifest::MANIFEST_ENTRY_NAME
+            || re.name == crate::manifest::MANIFEST_V2_ENTRY_NAME
+        {
+            continue;
+        }
+        // Use stored digest when available; otherwise stream-hash
+        // just like the real rebuild would.
+        let digest = if let Some(d) = re.sha256_digest {
+            d
+        } else if re.encrypted && pw.is_none() {
+            // Can't hash; treat as unique.
+            unique_count += 1;
+            continue;
+        } else {
+            let mut sink = Sha256Sink(Sha256::new());
+            arch.stream_entry_to(idx, pw, &mut sink)
+                .with_context(|| format!("dry-run hash entry {:?}", re.name))?;
+            let h = sink.0.finalize();
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&h);
+            arr
+        };
+        let key = (digest, re.method_on_wire, re.encrypted);
+        if seen.insert(key, ()).is_none() {
+            unique_count += 1;
+        } else {
+            dup_count += 1;
+            dup_bytes += re.comp_size;
+        }
+    }
+
+    if !opts.quiet {
+        eprintln!(
+            "tzip: local dedup --dedup-dry-run — would keep {} unique bodies, \
+             would collapse {} duplicates ({} bytes). \
+             Archive {} left unchanged.",
+            unique_count,
+            dup_count,
+            dup_bytes,
+            opts.archive.display(),
+        );
+    }
+    Ok(())
 }
 
 // ── Append mode ─────────────────────────────────────────────────────────────

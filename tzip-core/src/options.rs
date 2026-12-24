@@ -154,6 +154,14 @@ pub struct Options {
     /// extraction reads the shared body N times (one per entry
     /// name). Default: false; opt-in via `--content-addressed`.
     pub content_addressed: bool,
+    /// #283/#287 follow-up: when set together with
+    /// `content_addressed` on an update-mode run with no new entries
+    /// and no `--delete`, the dedup planner runs through to its
+    /// "would collapse N bodies" summary and then exits without
+    /// touching the archive. Lets operators inspect savings (or
+    /// confirm idempotence on an already-deduped object) before
+    /// committing to the rebuild.
+    pub dedup_dry_run: bool,
     /// #182 phase 2: per-page full-text indexing for `.pdf` entries.
     /// When on (and the `pdf-metadata` feature is built), the encode
     /// worker extracts page text via lopdf and emits a

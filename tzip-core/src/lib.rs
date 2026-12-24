@@ -25,6 +25,8 @@ pub mod update;
 pub mod update_s3;
 #[path = "update/s3_dedup.rs"]
 pub mod update_s3_dedup;
+#[path = "update/s3_prehash.rs"]
+pub mod update_s3_prehash;
 #[path = "update/http.rs"]
 pub mod update_http;
 #[path = "update/rewrap.rs"]

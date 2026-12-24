@@ -355,65 +355,56 @@ fn run_update_remote_mpu(opts: Options, backend: RemoteBackend) -> Result<()> {
     // the local append path in `update/local.rs` (#201 regression).
     let parent_gen = crate::update::parent_generation(&mut arch);
 
-    // #283: when we're about to dispatch to the dedup rebuild
-    // path, pre-compute SHA-256 for any `existing` entry whose
-    // CDR doesn't carry a stored digest. Archives built without
-    // `--write-sha256` land here. Stream each body via
-    // `arch.stream_entry_to` (Range-GET on s3://) through a
-    // Sha256 sink; attach the result back to the snapshot used
-    // by `run_update_s3_dedup` below.
+    drop(arch);
+
+    // #283 pre-hash pass: on an archive whose CDR carries no
+    // `--write-sha256` digests, the dedup rebuild below needs one
+    // per entry. #287 fans this out — each worker opens its own
+    // source for independent HTTP connection → Range GETs in
+    // parallel instead of serializing on round-trip latency.
+    // Workers live in `update_s3_prehash`; s3.rs just picks the
+    // pool size and hands over the opened handles.
     let dedup_mode =
         opts.content_addressed && new_items.is_empty() && delete_matches.is_empty();
     let mut existing = existing;
     if dedup_mode {
-        use sha2::{Digest as _, Sha256};
-        struct Sha256Sink(Sha256);
-        impl std::io::Write for Sha256Sink {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.update(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
-        }
         let pw_ref = opts.password.as_deref();
         let missing_count = existing
             .iter()
-            .filter(|e| e.sha256_digest.is_none() && !(e.encrypted && pw_ref.is_none()))
+            .filter(|e| {
+                e.sha256_digest.is_none() && !(e.encrypted && pw_ref.is_none())
+            })
             .count();
-        if missing_count > 0 && !opts.quiet {
-            eprintln!(
-                "tzip u --content-addressed: hashing {} entries from {} \
-                 (no --write-sha256 digest in CDR) …",
-                missing_count, archive_url,
-            );
-        }
-        let mut hashed = 0usize;
-        for (idx, re) in existing.iter_mut().enumerate() {
-            if re.sha256_digest.is_some() {
-                continue;
+        if missing_count > 0 {
+            // Cap workers at 16: beyond that, per-connection
+            // overhead + server-side rate limits usually swamp
+            // the RTT savings. `opts.read_jobs` (user-tunable) is
+            // the ceiling; `missing_count` is the floor so we don't
+            // burn connections we can't feed.
+            let n_workers = opts.read_jobs.min(missing_count).clamp(1, 16);
+            let mut sources: Vec<Box<dyn crate::sources::ReadSeek>> =
+                Vec::with_capacity(n_workers);
+            for _ in 0..n_workers {
+                sources.push(
+                    backend.open_source_with_len(orig_file_size).with_context(
+                        || {
+                            format!(
+                                "open parallel pre-hash source for {}",
+                                archive_url
+                            )
+                        },
+                    )?,
+                );
             }
-            if re.encrypted && pw_ref.is_none() {
-                continue;
-            }
-            let mut sink = Sha256Sink(Sha256::new());
-            arch.stream_entry_to(idx, pw_ref, &mut sink)
-                .with_context(|| {
-                    format!(
-                        "s3 content-addressed hash pass: stream-hash entry {:?}",
-                        re.name,
-                    )
-                })?;
-            let digest = sink.0.finalize();
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&digest);
-            re.sha256_digest = Some(arr);
-            hashed += 1;
-            if !opts.quiet && hashed.is_multiple_of(500) {
-                eprintln!("  hashed {}/{}", hashed, missing_count);
-            }
+            crate::update_s3_prehash::parallel_prehash_sha256(
+                &mut existing,
+                sources,
+                pw_ref,
+                opts.quiet,
+                &archive_url,
+            )?;
         }
     }
-    drop(arch);
 
     // ── #283: content-addressed rebuild path ──────────────────
     // `tzip u s3://... --content-addressed` with no new entries

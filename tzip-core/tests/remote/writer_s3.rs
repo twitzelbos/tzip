@@ -1457,6 +1457,10 @@ fn s3_content_addressed_rebuild_collapses_existing_duplicates() {
         "expected pre-hash progress line, got: {stderr}"
     );
     assert!(
+        stderr.contains("parallel readers"),
+        "expected #287 parallel pre-hash phrasing, got: {stderr}"
+    );
+    assert!(
         stderr.contains("s3 dedup"),
         "expected s3 dedup summary, got: {stderr}"
     );

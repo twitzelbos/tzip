@@ -176,18 +176,6 @@ pub fn is_s3_archive(archive: &Path) -> bool {
 /// that builds the `RemoteBackend::S3` variant and delegates to
 /// `run_update_remote_mpu`.
 pub fn run_update_s3(mut opts: Options) -> Result<()> {
-    // #283: in-place CAS rebuild (`--content-addressed` with no new
-    // entries + no delete) on s3:// isn't wired yet — the
-    // UploadPartCopy-driven server-side rebuild needs its own
-    // 5-MiB-min-part batching math. Bail with a #283 pointer so
-    // operators can script around it rather than hit a silent no-op.
-    if opts.content_addressed && opts.paths.is_empty() && opts.delete.is_empty() {
-        anyhow::bail!(
-            "tzip u --content-addressed on s3://: in-place CAS rebuild not yet \
-             supported (#283). Workaround: `aws s3 cp s3://... /local/archive.zip`, \
-             `tzip u /local/archive.zip --content-addressed`, `aws s3 cp ... s3://...`."
-        );
-    }
     // #183: content-addressed dedup needs plaintext SHA-256 on
     // every new entry so the main thread can detect duplicates;
     // force write_sha256 regardless of what the user passed.
@@ -331,7 +319,7 @@ fn run_update_remote_mpu(opts: Options, backend: RemoteBackend) -> Result<()> {
         }
     }
 
-    if new_items.is_empty() && delete_matches.is_empty() {
+    if new_items.is_empty() && delete_matches.is_empty() && !opts.content_addressed {
         if !opts.quiet {
             eprintln!("tzip: nothing to do");
         }
@@ -366,7 +354,101 @@ fn run_update_remote_mpu(opts: Options, backend: RemoteBackend) -> Result<()> {
     // leaves the parent's manifests in place. See the rationale on
     // the local append path in `update/local.rs` (#201 regression).
     let parent_gen = crate::update::parent_generation(&mut arch);
+
+    // #283: when we're about to dispatch to the dedup rebuild
+    // path, pre-compute SHA-256 for any `existing` entry whose
+    // CDR doesn't carry a stored digest. Archives built without
+    // `--write-sha256` land here. Stream each body via
+    // `arch.stream_entry_to` (Range-GET on s3://) through a
+    // Sha256 sink; attach the result back to the snapshot used
+    // by `run_update_s3_dedup` below.
+    let dedup_mode =
+        opts.content_addressed && new_items.is_empty() && delete_matches.is_empty();
+    let mut existing = existing;
+    if dedup_mode {
+        use sha2::{Digest as _, Sha256};
+        struct Sha256Sink(Sha256);
+        impl std::io::Write for Sha256Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.update(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let pw_ref = opts.password.as_deref();
+        let missing_count = existing
+            .iter()
+            .filter(|e| e.sha256_digest.is_none() && !(e.encrypted && pw_ref.is_none()))
+            .count();
+        if missing_count > 0 && !opts.quiet {
+            eprintln!(
+                "tzip u --content-addressed: hashing {} entries from {} \
+                 (no --write-sha256 digest in CDR) …",
+                missing_count, archive_url,
+            );
+        }
+        let mut hashed = 0usize;
+        for (idx, re) in existing.iter_mut().enumerate() {
+            if re.sha256_digest.is_some() {
+                continue;
+            }
+            if re.encrypted && pw_ref.is_none() {
+                continue;
+            }
+            let mut sink = Sha256Sink(Sha256::new());
+            arch.stream_entry_to(idx, pw_ref, &mut sink)
+                .with_context(|| {
+                    format!(
+                        "s3 content-addressed hash pass: stream-hash entry {:?}",
+                        re.name,
+                    )
+                })?;
+            let digest = sink.0.finalize();
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&digest);
+            re.sha256_digest = Some(arr);
+            hashed += 1;
+            if !opts.quiet && hashed.is_multiple_of(500) {
+                eprintln!("  hashed {}/{}", hashed, missing_count);
+            }
+        }
+    }
     drop(arch);
+
+    // ── #283: content-addressed rebuild path ──────────────────
+    // `tzip u s3://... --content-addressed` with no new entries
+    // (and no --delete) rebuilds the object in place with
+    // same-SHA256 bodies collapsed. Hybrid UploadPartCopy +
+    // UploadPart via `multipart_rebuild_with_deletes` — the same
+    // machinery the delete path uses.
+    if opts.content_addressed && new_items.is_empty() && delete_matches.is_empty() {
+        let target = backend
+            .open_target()
+            .with_context(|| format!("open remote target for {}", archive_url))?;
+        let quiet = opts.quiet;
+        return crate::update_s3_dedup::run_update_s3_dedup(
+            &opts,
+            &object_url,
+            &source_etag,
+            orig_file_size,
+            cd_offset,
+            &existing,
+            parent_gen,
+            |keep_ranges, temp, tail_len| {
+                multipart_rebuild_with_deletes(
+                    &target,
+                    &object_url,
+                    &source_etag,
+                    &backend,
+                    orig_file_size,
+                    keep_ranges,
+                    temp,
+                    tail_len,
+                    quiet,
+                )
+            },
+        );
+    }
 
     // ── Delete path — takes over whenever at least one entry matched ──
     if !delete_matches.is_empty() {

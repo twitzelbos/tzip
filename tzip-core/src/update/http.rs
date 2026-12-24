@@ -41,15 +41,17 @@ pub fn is_http_archive(path: &Path) -> bool {
 /// what the server advertises and what `opts` describes (see
 /// module docs).
 pub fn run_update_http_serve(opts: Options) -> Result<()> {
-    // #283: in-place CAS rebuild on http(s):// isn't wired yet —
-    // same shape as the s3:// bail. Document the workaround so an
-    // operator can still accomplish the dedup via a local hop.
-    if opts.content_addressed && opts.paths.is_empty() && opts.delete.is_empty() {
-        anyhow::bail!(
-            "tzip u --content-addressed on http(s)://: in-place CAS rebuild not yet \
-             supported (#283). Workaround: download the archive locally, run \
-             `tzip u /local/archive.zip --content-addressed`, upload it back."
-        );
+    // #283: in-place CAS rebuild on http(s):// routes through the
+    // shared `run_update_remote_mpu` hybrid UploadPartCopy +
+    // UploadPart machinery. No `--atomic` / `--sort` compat since
+    // those still fall back to the whole-archive PUT path below.
+    if opts.content_addressed
+        && opts.paths.is_empty()
+        && opts.delete.is_empty()
+        && !opts.atomic
+        && !opts.sort
+    {
+        return crate::update_s3::run_update_http_serve_mpu(opts);
     }
     if opts.atomic || opts.sort {
         // Universal fallback — MPU can't handle these.

@@ -23,6 +23,8 @@ pub mod sevenz;
 pub mod update;
 #[path = "update/s3.rs"]
 pub mod update_s3;
+#[path = "update/s3_dedup.rs"]
+pub mod update_s3_dedup;
 #[path = "update/http.rs"]
 pub mod update_http;
 #[path = "update/rewrap.rs"]

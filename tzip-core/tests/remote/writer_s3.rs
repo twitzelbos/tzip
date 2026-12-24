@@ -1412,3 +1412,184 @@ fn s3_update_content_addressed_dedups_new_against_kept() {
         "expected `3 copies` in cluster line; got {stdout:?}",
     );
 }
+
+// ── #283: S3 in-place content-addressed rebuild ────────────────────────────
+
+/// `tzip u s3://... --content-addressed` with no new entries and no
+/// `--delete` collapses existing duplicate bodies server-side via the
+/// hybrid `UploadPartCopy` + `UploadPart` machinery. The pre-hash
+/// pass fills in SHA-256 for CDR entries built without
+/// `--write-sha256`.
+#[test]
+fn s3_content_addressed_rebuild_collapses_existing_duplicates() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Build a corpus with 3 copies of a 256 KiB body + 1 unique file.
+    // Plain create (no --content-addressed, no --write-sha256) so the
+    // pre-hash pass has to run.
+    let body: Vec<u8> = (0..(256 * 1024u32))
+        .map(|i| i.wrapping_mul(2_654_435_761) as u8)
+        .collect();
+    fs::create_dir_all(tmp.path().join("corpus")).unwrap();
+    fs::write(tmp.path().join("corpus/a.bin"), &body).unwrap();
+    fs::write(tmp.path().join("corpus/b.bin"), &body).unwrap();
+    fs::write(tmp.path().join("corpus/c.bin"), &body).unwrap();
+    fs::write(tmp.path().join("corpus/u.txt"), b"unique\n").unwrap();
+    run_tzip_create(
+        tmp.path(),
+        &["create", "out.zip", "corpus", "-m", "store", "-q"],
+    );
+    let initial_body = fs::read(tmp.path().join("out.zip")).unwrap();
+    let initial_len = initial_body.len();
+
+    let server = serve_mock_s3_mpu("mybucket", "out.zip", initial_body);
+    let initial_etag = server.current_etag();
+
+    let env = env_s3(&server);
+    let env_ref = env_s3_refs(&env);
+    let (ok, _stdout, stderr) = run_tzip(
+        tmp.path(),
+        &["u", "s3://mybucket/out.zip", "--content-addressed"],
+        &env_ref,
+    );
+    assert!(ok, "s3 u --content-addressed failed: {stderr}");
+    assert!(
+        stderr.contains("hashing"),
+        "expected pre-hash progress line, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("s3 dedup"),
+        "expected s3 dedup summary, got: {stderr}"
+    );
+    assert_ne!(
+        server.current_etag(),
+        initial_etag,
+        "ETag must advance after dedup rebuild",
+    );
+
+    // Composed object must be smaller — two 256 KiB bodies collapse.
+    let new_len = server.current_body().len();
+    let saved = initial_len.saturating_sub(new_len);
+    assert!(
+        saved > 400_000,
+        "expected ~500 KiB savings; initial={initial_len} new={new_len} saved={saved}",
+    );
+
+    // All entries still extract to their original bytes via the
+    // updated s3 object (ls + cat round-trip).
+    let (ok, stdout, _) = run_tzip(
+        tmp.path(),
+        &["ls", "s3://mybucket/out.zip"],
+        &env_ref,
+    );
+    assert!(ok);
+    let listing = String::from_utf8_lossy(&stdout);
+    for name in ["corpus/a.bin", "corpus/b.bin", "corpus/c.bin", "corpus/u.txt"] {
+        assert!(
+            listing.contains(name),
+            "entry {name} missing after dedup: {listing}"
+        );
+    }
+    for name in ["corpus/a.bin", "corpus/b.bin", "corpus/c.bin"] {
+        let (ok, got, stderr) = run_tzip(
+            tmp.path(),
+            &["cat", "s3://mybucket/out.zip", name],
+            &env_ref,
+        );
+        assert!(ok, "cat {name} failed: {stderr}");
+        assert_eq!(got, body, "{name} body corrupted after dedup");
+    }
+}
+
+/// `tzip u s3://... --content-addressed` on an object whose CDR
+/// already carries `--write-sha256` extras skips the on-the-fly
+/// pre-hash pass and still dedups correctly.
+#[test]
+fn s3_content_addressed_rebuild_uses_stored_sha256() {
+    let tmp = tempfile::tempdir().unwrap();
+    let body: Vec<u8> = (0..(256 * 1024u32))
+        .map(|i| i.wrapping_mul(2_654_435_761) as u8)
+        .collect();
+    fs::create_dir_all(tmp.path().join("corpus")).unwrap();
+    fs::write(tmp.path().join("corpus/a.bin"), &body).unwrap();
+    fs::write(tmp.path().join("corpus/b.bin"), &body).unwrap();
+    run_tzip_create(
+        tmp.path(),
+        &[
+            "create", "out.zip", "corpus", "-m", "store",
+            "--write-sha256", "-q",
+        ],
+    );
+    let initial_body = fs::read(tmp.path().join("out.zip")).unwrap();
+    let server = serve_mock_s3_mpu("mybucket", "out.zip", initial_body);
+
+    let env = env_s3(&server);
+    let env_ref = env_s3_refs(&env);
+    let (ok, _stdout, stderr) = run_tzip(
+        tmp.path(),
+        &["u", "s3://mybucket/out.zip", "--content-addressed"],
+        &env_ref,
+    );
+    assert!(ok, "s3 u --content-addressed failed: {stderr}");
+    assert!(
+        !stderr.contains("hashing"),
+        "pre-hash pass should NOT run when CDR carries SHA-256: {stderr}"
+    );
+    assert!(
+        stderr.contains("s3 dedup"),
+        "expected s3 dedup summary, got: {stderr}"
+    );
+
+    // Both entries still extract.
+    for name in ["corpus/a.bin", "corpus/b.bin"] {
+        let (ok, got, stderr) = run_tzip(
+            tmp.path(),
+            &["cat", "s3://mybucket/out.zip", name],
+            &env_ref,
+        );
+        assert!(ok, "cat {name} failed: {stderr}");
+        assert_eq!(got, body, "{name} body corrupted after dedup");
+    }
+}
+
+/// `tzip u s3://... --content-addressed` on an object with no
+/// duplicates and no stale manifests is a no-op — we don't want to
+/// burn egress + an MPU to byte-for-byte reupload the object.
+#[test]
+fn s3_content_addressed_rebuild_noop_when_no_duplicates() {
+    let tmp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(tmp.path().join("corpus")).unwrap();
+    fs::write(tmp.path().join("corpus/a.txt"), b"alpha\n").unwrap();
+    fs::write(tmp.path().join("corpus/b.txt"), b"beta\n").unwrap();
+    fs::write(tmp.path().join("corpus/c.txt"), b"gamma\n").unwrap();
+    // --content-addressed at create-time stamps SHA-256 without
+    // leaving a manifest to re-stamp.
+    run_tzip_create(
+        tmp.path(),
+        &[
+            "create", "out.zip", "corpus", "-m", "store",
+            "--content-addressed", "-q",
+        ],
+    );
+    let initial_body = fs::read(tmp.path().join("out.zip")).unwrap();
+    let server = serve_mock_s3_mpu("mybucket", "out.zip", initial_body);
+    let initial_etag = server.current_etag();
+
+    let env = env_s3(&server);
+    let env_ref = env_s3_refs(&env);
+    let (ok, _stdout, stderr) = run_tzip(
+        tmp.path(),
+        &["u", "s3://mybucket/out.zip", "--content-addressed"],
+        &env_ref,
+    );
+    assert!(ok, "s3 u no-op failed: {stderr}");
+    assert!(
+        stderr.contains("nothing to collapse"),
+        "expected no-op summary, got: {stderr}"
+    );
+    // Object must be untouched — same ETag.
+    assert_eq!(
+        server.current_etag(),
+        initial_etag,
+        "no-op must not mutate the object",
+    );
+}

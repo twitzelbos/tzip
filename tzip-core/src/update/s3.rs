@@ -425,16 +425,28 @@ fn run_update_remote_mpu(opts: Options, backend: RemoteBackend) -> Result<()> {
         let target = backend
             .open_target()
             .with_context(|| format!("open remote target for {}", archive_url))?;
+        let quiet = opts.quiet;
         return crate::update_s3_dedup::run_update_s3_dedup(
             &opts,
-            &target,
             &object_url,
             &source_etag,
-            &backend,
             orig_file_size,
             cd_offset,
             &existing,
             parent_gen,
+            |keep_ranges, temp, tail_len| {
+                multipart_rebuild_with_deletes(
+                    &target,
+                    &object_url,
+                    &source_etag,
+                    &backend,
+                    orig_file_size,
+                    keep_ranges,
+                    temp,
+                    tail_len,
+                    quiet,
+                )
+            },
         );
     }
 
@@ -1307,11 +1319,11 @@ fn single_put_fallback(
 /// before this entry)`. The rewritten CDR reports this new offset,
 /// so a reader of the composed object can locate the LFH+body at
 /// the shifted position.
-pub(crate) struct KeptSpan {
-    pub(crate) source_start: u64,
-    pub(crate) source_end: u64,
-    pub(crate) new_lfh_offset: u64,
-    pub(crate) entry: crate::zipreader::ReadEntry,
+struct KeptSpan {
+    source_start: u64,
+    source_end: u64,
+    new_lfh_offset: u64,
+    entry: crate::zipreader::ReadEntry,
 }
 
 /// Minimum bytes a keep-range needs for direct server-side
@@ -1595,7 +1607,7 @@ fn encode_delete_tail(
 /// CDR) with the same accumulator discipline. Final flush drains
 /// whatever's left as the last part (exempt from `MIN_PART_SIZE`).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn multipart_rebuild_with_deletes(
+fn multipart_rebuild_with_deletes(
     target: &S3Target,
     object_url: &str,
     source_etag: &str,

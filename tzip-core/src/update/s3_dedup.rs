@@ -3,27 +3,34 @@
 //! archives. Issue #283.
 //!
 //! Split out of `update/s3.rs` because that file hit the 2000-line
-//! long-file deslop budget. The s3 module still owns the dispatch
-//! (`run_update_remote_mpu` detects the dedup conditions and calls
-//! into this module), plus the pre-hash pass that stream-hashes
-//! kept entries missing `sha256_digest`, plus the shared
-//! `multipart_rebuild_with_deletes` mover and the `KeptSpan` type —
-//! this file is just the decide-kept-vs-duplicate loop and the
-//! fresh-CDR encoder.
+//! long-file deslop budget. To stay free of the import cycle this
+//! module decides what to keep and encodes the new tail; the caller
+//! (s3.rs) passes a closure that runs the hybrid
+//! `UploadPartCopy` + `UploadPart` rebuild once we've computed
+//! `keep_ranges` and the tail bytes.
 
 use anyhow::{Context, Result};
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 
 use crate::options::Options;
-use crate::sources::s3_write::S3Target;
-use crate::update_s3::{multipart_rebuild_with_deletes, KeptSpan, RemoteBackend};
 use crate::zipwriter::ZipWriter;
+
+/// Local span type — mirrors `s3::KeptSpan` but holds only the
+/// byte-offset triple we need for coalescing into `keep_ranges`.
+/// Keeping it local means `s3_dedup` has no import edge into
+/// `update_s3` (which would close a cycle — `update_s3` dispatches
+/// into here).
+struct DedupSpan {
+    source_start: u64,
+    source_end: u64,
+}
 
 /// #283: `tzip u s3://... --content-addressed` with no new entries
 /// and no `--delete`. Collapses bodies that share
-/// (sha256, method_on_wire, encrypted) via the same hybrid
-/// `UploadPartCopy` + `UploadPart` machinery the delete path uses.
+/// (sha256, method_on_wire, encrypted). The caller supplies the
+/// actual multipart rebuild via `rebuild` — this module stays pure
+/// planning + CDR encoding.
 ///
 /// Layout of the composed object:
 ///   `[kept_bodies in CDR order, no gaps][manifest LFH+bodies][new CDR]`
@@ -33,17 +40,19 @@ use crate::zipwriter::ZipWriter;
 /// shifted `lfh_offset`. Manifest sentinels drop out; fresh ones at
 /// `parent_gen + 1` are appended to the tail.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_update_s3_dedup(
+pub(crate) fn run_update_s3_dedup<F>(
     opts: &Options,
-    target: &S3Target,
     object_url: &str,
     source_etag: &str,
-    backend: &RemoteBackend,
     orig_file_size: u64,
     cd_offset: u64,
     existing: &[crate::zipreader::ReadEntry],
     parent_gen: u64,
-) -> Result<()> {
+    rebuild: F,
+) -> Result<()>
+where
+    F: FnOnce(&[(u64, u64)], &mut File, u64) -> Result<()>,
+{
     use std::collections::HashMap;
 
     // ── 1. Decide kept vs duplicate, in CDR order ──────────────
@@ -56,7 +65,7 @@ pub(crate) fn run_update_s3_dedup(
     // `write_entry_maybe_dedup_keyed` so extracted bytes stay
     // correct. An entry without `sha256_digest` (AE-2 encrypted
     // without the password) always survives.
-    let mut kept_spans: Vec<KeptSpan> = Vec::with_capacity(existing.len());
+    let mut kept_spans: Vec<DedupSpan> = Vec::with_capacity(existing.len());
     // Parallel to `existing`: for every input entry, the
     // `new_lfh_offset` its CDR record should point at. For kept
     // entries that's its own shifted offset; for duplicates, the
@@ -104,11 +113,9 @@ pub(crate) fn run_update_s3_dedup(
         if let Some(key) = dedup_key {
             seen.insert(key, new_lfh_offset);
         }
-        kept_spans.push(KeptSpan {
+        kept_spans.push(DedupSpan {
             source_start: entry.lfh_offset,
             source_end,
-            new_lfh_offset,
-            entry: entry.clone(),
         });
         per_entry_new_lfh.push(new_lfh_offset);
     }
@@ -183,27 +190,17 @@ pub(crate) fn run_update_s3_dedup(
         .sync_all()
         .context("fsync temp dedup tail")?;
 
-    // ── 5. Hybrid multipart rebuild (reuses the delete-path mover) ─
-    multipart_rebuild_with_deletes(
-        target,
-        object_url,
-        source_etag,
-        backend,
-        orig_file_size,
-        &keep_ranges,
-        temp.as_file_mut(),
-        tail_len,
-        opts.quiet,
-    )
+    // ── 5. Hand off to the caller-provided rebuild (s3.rs's
+    //       `multipart_rebuild_with_deletes`) — this keeps the
+    //       `UploadPartCopy` + `UploadPart` machinery in one place
+    //       and avoids importing `S3Target` / `RemoteBackend` here.
+    rebuild(&keep_ranges, temp.as_file_mut(), tail_len)
 }
 
 /// Encode the dedup tail: a fresh CDR that lists every non-sentinel
 /// source entry at its shifted `new_lfh_offset` (duplicates point at
 /// the winner's offset), followed by fresh v1 + v2 manifest sentinels
 /// at `parent_gen + 1`.
-///
-/// Unlike `encode_delete_tail`, there are no new-entry bodies to
-/// splice — just CDR records + manifests.
 fn encode_dedup_tail(
     opts: &Options,
     temp: &mut File,

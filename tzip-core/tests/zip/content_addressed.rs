@@ -322,26 +322,29 @@ fn update_content_addressed_uses_stored_sha256() {
     );
 }
 
-/// #283: on s3:// archives, `tzip u --content-addressed` with no new
-/// entries bails with a clear workaround pointer rather than silently
-/// doing nothing or trying to run a half-wired remote path.
+/// #283: `tzip u s3://... --content-addressed` with no new entries
+/// drives the server-side rebuild — the hybrid
+/// `UploadPartCopy` + `UploadPart` path tested end-to-end in
+/// `writer_s3.rs::s3_content_addressed_*`. This test only asserts
+/// that the CLI accepts the invocation (no nonexistent bucket →
+/// network error, since we can't reach AWS from a unit test without
+/// a mock).
 #[test]
-fn update_content_addressed_s3_bails_with_pointer() {
+fn update_content_addressed_s3_dispatches_without_cli_bail() {
     let tmp = tempfile::tempdir().unwrap();
     let out = Command::new(tzip_bin())
         .current_dir(tmp.path())
         .args(["u", "s3://nonexistent-bucket/x.zip", "--content-addressed"])
         .output()
         .expect("run tzip u on s3:// --content-addressed");
-    assert!(!out.status.success(), "expected s3 bail, got success");
+    // Expected to fail — the bucket doesn't exist — but the error
+    // must come from the S3 client (DNS / HTTP / auth), not from a
+    // front-door CLI bail about the feature being unsupported.
+    assert!(!out.status.success(), "expected a network error, got success");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("#283") && stderr.contains("not yet supported"),
-        "stderr missing s3 #283 bail: {stderr}"
-    );
-    assert!(
-        stderr.contains("aws s3 cp"),
-        "stderr missing workaround recipe: {stderr}"
+        !stderr.contains("not yet supported"),
+        "CLI must no longer bail with #283-style pointer: {stderr}"
     );
 }
 

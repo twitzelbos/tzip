@@ -176,18 +176,6 @@ pub fn is_s3_archive(archive: &Path) -> bool {
 /// that builds the `RemoteBackend::S3` variant and delegates to
 /// `run_update_remote_mpu`.
 pub fn run_update_s3(mut opts: Options) -> Result<()> {
-    // #283: in-place CAS rebuild (`--content-addressed` with no new
-    // entries + no delete) on s3:// isn't wired yet — the
-    // UploadPartCopy-driven server-side rebuild needs its own
-    // 5-MiB-min-part batching math. Bail with a #283 pointer so
-    // operators can script around it rather than hit a silent no-op.
-    if opts.content_addressed && opts.paths.is_empty() && opts.delete.is_empty() {
-        anyhow::bail!(
-            "tzip u --content-addressed on s3://: in-place CAS rebuild not yet \
-             supported (#283). Workaround: `aws s3 cp s3://... /local/archive.zip`, \
-             `tzip u /local/archive.zip --content-addressed`, `aws s3 cp ... s3://...`."
-        );
-    }
     // #183: content-addressed dedup needs plaintext SHA-256 on
     // every new entry so the main thread can detect duplicates;
     // force write_sha256 regardless of what the user passed.
@@ -331,7 +319,7 @@ fn run_update_remote_mpu(opts: Options, backend: RemoteBackend) -> Result<()> {
         }
     }
 
-    if new_items.is_empty() && delete_matches.is_empty() {
+    if new_items.is_empty() && delete_matches.is_empty() && !opts.content_addressed {
         if !opts.quiet {
             eprintln!("tzip: nothing to do");
         }
@@ -366,7 +354,89 @@ fn run_update_remote_mpu(opts: Options, backend: RemoteBackend) -> Result<()> {
     // leaves the parent's manifests in place. See the rationale on
     // the local append path in `update/local.rs` (#201 regression).
     let parent_gen = crate::update::parent_generation(&mut arch);
+
+    // #283: when we're about to dispatch to the dedup rebuild
+    // path, pre-compute SHA-256 for any `existing` entry whose
+    // CDR doesn't carry a stored digest. Archives built without
+    // `--write-sha256` land here. Stream each body via
+    // `arch.stream_entry_to` (Range-GET on s3://) through a
+    // Sha256 sink; attach the result back to the snapshot used
+    // by `run_update_s3_dedup` below.
+    let dedup_mode =
+        opts.content_addressed && new_items.is_empty() && delete_matches.is_empty();
+    let mut existing = existing;
+    if dedup_mode {
+        use sha2::{Digest as _, Sha256};
+        struct Sha256Sink(Sha256);
+        impl std::io::Write for Sha256Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.update(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let pw_ref = opts.password.as_deref();
+        let missing_count = existing
+            .iter()
+            .filter(|e| e.sha256_digest.is_none() && !(e.encrypted && pw_ref.is_none()))
+            .count();
+        if missing_count > 0 && !opts.quiet {
+            eprintln!(
+                "tzip u --content-addressed: hashing {} entries from {} \
+                 (no --write-sha256 digest in CDR) …",
+                missing_count, archive_url,
+            );
+        }
+        let mut hashed = 0usize;
+        for (idx, re) in existing.iter_mut().enumerate() {
+            if re.sha256_digest.is_some() {
+                continue;
+            }
+            if re.encrypted && pw_ref.is_none() {
+                continue;
+            }
+            let mut sink = Sha256Sink(Sha256::new());
+            arch.stream_entry_to(idx, pw_ref, &mut sink)
+                .with_context(|| {
+                    format!(
+                        "s3 content-addressed hash pass: stream-hash entry {:?}",
+                        re.name,
+                    )
+                })?;
+            let digest = sink.0.finalize();
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&digest);
+            re.sha256_digest = Some(arr);
+            hashed += 1;
+            if !opts.quiet && hashed.is_multiple_of(500) {
+                eprintln!("  hashed {}/{}", hashed, missing_count);
+            }
+        }
+    }
     drop(arch);
+
+    // ── #283: content-addressed rebuild path ──────────────────
+    // `tzip u s3://... --content-addressed` with no new entries
+    // (and no --delete) rebuilds the object in place with
+    // same-SHA256 bodies collapsed. Hybrid UploadPartCopy +
+    // UploadPart via `multipart_rebuild_with_deletes` — the same
+    // machinery the delete path uses.
+    if opts.content_addressed && new_items.is_empty() && delete_matches.is_empty() {
+        let target = backend
+            .open_target()
+            .with_context(|| format!("open remote target for {}", archive_url))?;
+        return run_update_s3_dedup(
+            &opts,
+            &target,
+            &object_url,
+            &source_etag,
+            &backend,
+            orig_file_size,
+            cd_offset,
+            &existing,
+            parent_gen,
+        );
+    }
 
     // ── Delete path — takes over whenever at least one entry matched ──
     if !delete_matches.is_empty() {
@@ -1491,6 +1561,224 @@ fn encode_delete_tail(
     let tail_len = inner.get_mut().stream_position()?;
     drop(inner);
     progress.finish("tail encoded");
+    Ok(tail_len)
+}
+
+/// #283: `tzip u s3://... --content-addressed` with no new entries
+/// and no `--delete`. Collapses bodies that share
+/// (sha256, method_on_wire, encrypted) via the same hybrid
+/// `UploadPartCopy` + `UploadPart` machinery the delete path uses.
+///
+/// Layout of the composed object:
+///   `[kept_bodies in CDR order, no gaps][manifest LFH+bodies][new CDR]`
+///
+/// First occurrence of each (sha, method, encrypted) wins the body
+/// slot; later occurrences get a CDR record pointing at the winner's
+/// shifted `lfh_offset`. Manifest sentinels drop out; fresh ones at
+/// `parent_gen + 1` are appended to the tail.
+#[allow(clippy::too_many_arguments)]
+fn run_update_s3_dedup(
+    opts: &Options,
+    target: &S3Target,
+    object_url: &str,
+    source_etag: &str,
+    backend: &RemoteBackend,
+    orig_file_size: u64,
+    cd_offset: u64,
+    existing: &[crate::zipreader::ReadEntry],
+    parent_gen: u64,
+) -> Result<()> {
+    use std::collections::HashMap;
+
+    // ── 1. Decide kept vs duplicate, in CDR order ──────────────
+    //
+    // Walk `existing`. For each entry compute `source_end` (next
+    // entry's `lfh_offset` or `cd_offset` for the last one). Drop
+    // manifest sentinels unconditionally — fresh ones get stamped
+    // at `parent_gen + 1`. For the rest, dedup on
+    // (sha256, method_on_wire, encrypted) — matching
+    // `write_entry_maybe_dedup_keyed` so extracted bytes stay
+    // correct. An entry without `sha256_digest` (AE-2 encrypted
+    // without the password) always survives.
+    let mut kept_spans: Vec<KeptSpan> = Vec::with_capacity(existing.len());
+    // Parallel to `existing`: for every input entry, the
+    // `new_lfh_offset` its CDR record should point at. For kept
+    // entries that's its own shifted offset; for duplicates, the
+    // winner's shifted offset. Sentinel entries get `0` (unused —
+    // their CDR records are skipped in `encode_dedup_tail`).
+    let mut per_entry_new_lfh: Vec<u64> = Vec::with_capacity(existing.len());
+    let mut seen: HashMap<([u8; 32], u16, bool), u64> = HashMap::new();
+    let mut deduped_bytes_so_far: u64 = 0;
+    let mut dup_count: u64 = 0;
+    let mut dup_bytes: u64 = 0;
+    let mut dropped_sentinels: u64 = 0;
+
+    for (i, entry) in existing.iter().enumerate() {
+        let source_end = if i + 1 < existing.len() {
+            existing[i + 1].lfh_offset
+        } else {
+            cd_offset
+        };
+        let body_bytes = source_end - entry.lfh_offset;
+
+        if entry.name == crate::manifest::MANIFEST_ENTRY_NAME
+            || entry.name == crate::manifest::MANIFEST_V2_ENTRY_NAME
+        {
+            deduped_bytes_so_far += body_bytes;
+            per_entry_new_lfh.push(0);
+            dropped_sentinels += 1;
+            continue;
+        }
+
+        let dedup_key = entry
+            .sha256_digest
+            .map(|hash| (hash, entry.method_on_wire, entry.encrypted));
+
+        if let Some(key) = dedup_key {
+            if let Some(&prior_lfh) = seen.get(&key) {
+                deduped_bytes_so_far += body_bytes;
+                per_entry_new_lfh.push(prior_lfh);
+                dup_count += 1;
+                dup_bytes += body_bytes;
+                continue;
+            }
+        }
+
+        let new_lfh_offset = entry.lfh_offset - deduped_bytes_so_far;
+        if let Some(key) = dedup_key {
+            seen.insert(key, new_lfh_offset);
+        }
+        kept_spans.push(KeptSpan {
+            source_start: entry.lfh_offset,
+            source_end,
+            new_lfh_offset,
+            entry: entry.clone(),
+        });
+        per_entry_new_lfh.push(new_lfh_offset);
+    }
+
+    let total_kept_bytes: u64 = kept_spans
+        .iter()
+        .map(|s| s.source_end - s.source_start)
+        .sum();
+
+    // ── 2. Coalesce adjacent kept-entry spans into byte ranges ─
+    //
+    // Adjacency: previous span's `source_end` equals this span's
+    // `source_start`. Longer merged ranges mean more work offloads
+    // to `UploadPartCopy`; fragmented runs fall back to client-
+    // buffered `UploadPart`.
+    let mut keep_ranges: Vec<(u64, u64)> = Vec::new();
+    for span in &kept_spans {
+        match keep_ranges.last_mut() {
+            Some(last) if last.1 == span.source_start => {
+                last.1 = span.source_end;
+            }
+            _ => keep_ranges.push((span.source_start, span.source_end)),
+        }
+    }
+
+    // ── 3. Short-circuit when there's genuinely nothing to do ──
+    //
+    // No duplicates AND no stale manifests → rebuilding would just
+    // byte-for-byte reupload the object with a fresh manifest.
+    // That's wasted egress + MPU complete; skip.
+    if dup_count == 0 && dropped_sentinels == 0 {
+        if !opts.quiet {
+            eprintln!(
+                "tzip u s3 --content-addressed: nothing to collapse \
+                 ({} entries scanned, 0 duplicates, 0 manifests to re-stamp). \
+                 Object {} left unchanged.",
+                existing.len(),
+                object_url,
+            );
+        }
+        return Ok(());
+    }
+
+    if !opts.quiet {
+        eprintln!(
+            "tzip: s3 dedup — object {} ({} bytes, etag {}): keep {}, \
+             collapse {} duplicate bodies ({} bytes), drop {} stale manifest(s); \
+             keep-ranges={}",
+            object_url,
+            orig_file_size,
+            source_etag,
+            kept_spans.len(),
+            dup_count,
+            dup_bytes,
+            dropped_sentinels,
+            keep_ranges.len(),
+        );
+    }
+
+    // ── 4. Encode the new tail: fresh CDR + fresh manifests ───
+    let mut temp = tempfile::NamedTempFile::new()
+        .context("allocate temp file for s3 dedup tail")?;
+    let tail_len = encode_dedup_tail(
+        opts,
+        temp.as_file_mut(),
+        existing,
+        &per_entry_new_lfh,
+        total_kept_bytes,
+        parent_gen,
+    )?;
+    temp.as_file_mut()
+        .sync_all()
+        .context("fsync temp dedup tail")?;
+
+    // ── 5. Hybrid multipart rebuild (reuses the delete-path mover) ─
+    multipart_rebuild_with_deletes(
+        target,
+        object_url,
+        source_etag,
+        backend,
+        orig_file_size,
+        &keep_ranges,
+        temp.as_file_mut(),
+        tail_len,
+        opts.quiet,
+    )
+}
+
+/// Encode the dedup tail: a fresh CDR that lists every non-sentinel
+/// source entry at its shifted `new_lfh_offset` (duplicates point at
+/// the winner's offset), followed by fresh v1 + v2 manifest sentinels
+/// at `parent_gen + 1`.
+///
+/// Unlike `encode_delete_tail`, there are no new-entry bodies to
+/// splice — just CDR records + manifests.
+fn encode_dedup_tail(
+    opts: &Options,
+    temp: &mut File,
+    existing: &[crate::zipreader::ReadEntry],
+    per_entry_new_lfh: &[u64],
+    total_kept_bytes: u64,
+    parent_gen: u64,
+) -> Result<u64> {
+    use std::io::BufWriter;
+    temp.seek(SeekFrom::Start(0))?;
+    let writer = BufWriter::with_capacity(1024 * 1024, temp.try_clone()?);
+    let mut zw = ZipWriter::new_at(writer, total_kept_bytes);
+
+    for (i, entry) in existing.iter().enumerate() {
+        if entry.name == crate::manifest::MANIFEST_ENTRY_NAME
+            || entry.name == crate::manifest::MANIFEST_V2_ENTRY_NAME
+        {
+            continue;
+        }
+        zw.record_existing(entry, per_entry_new_lfh[i]);
+    }
+
+    // #201: fresh v1 + v2 manifest sentinels at `parent_gen + 1`.
+    // These land AFTER `total_kept_bytes` in the composed object,
+    // which is exactly where `new_at` places the write cursor.
+    crate::update::emit_update_manifests(&mut zw, opts, parent_gen + 1)?;
+
+    let mut inner = zw.finish()?;
+    inner.flush()?;
+    let tail_len = inner.get_mut().stream_position()?;
+    drop(inner);
     Ok(tail_len)
 }
 

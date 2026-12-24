@@ -166,9 +166,14 @@ tzip u pdfs.zip --content-addressed
   but single-pass: minutes, not hours.
 - Archives already carrying SHA-256 extras skip the hash pass and
   go straight to the rebuild.
-- Local-only in this slice. For `s3://` or `http(s)://` archives,
-  download, dedup locally, upload back — the server-side
-  `UploadPartCopy`-driven rebuild is tracked as #283.
+- Works against `s3://` and `http(s)://` archives too:
+  `tzip u s3://bucket/key.zip --content-addressed`. The pre-hash
+  pass streams each entry's body over Range GETs (CPU-local, no
+  disk spill), then the rebuild is a hybrid
+  `UploadPartCopy` + `UploadPart` — consecutive kept bodies copy
+  server-side (zero egress), small kept ranges are client-buffered
+  and uploaded. The composed object lands atomically via
+  `CompleteMultipartUpload`.
 
 ## Related
 

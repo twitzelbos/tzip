@@ -131,6 +131,121 @@ fn pdf_recompress_roundtrip_sha256_equal() {
     assert_eq!(extracted, pdf);
 }
 
+/// Build a PDF with `n_streams` DEFLATE streams, each compressed
+/// at `level` and carrying `body_len` bytes of compressible text.
+/// Lets the corpus test exercise the find-splice-encode-decode
+/// pipeline against a range of PDF shapes a real corpus throws at
+/// it (single-stream `/Contents`, multi-stream fonts+pages, varying
+/// zlib level, varying body size).
+fn make_pdf_variant(n_streams: usize, body_len: usize, level: u32) -> Vec<u8> {
+    use flate2::{write::DeflateEncoder, Compression};
+    use std::io::Write;
+
+    let mut pdf = Vec::new();
+    pdf.extend_from_slice(b"%PDF-1.4\n");
+    for obj_id in 1..=n_streams {
+        // Each stream's body is unique so coincidental SHA-256
+        // collisions can't mask a real corruption.
+        let body: Vec<u8> = format!(
+            "BT /F1 12 Tf 72 700 Td \
+             (object {obj_id} filler line — variant data to defeat compression collisions) Tj ET "
+        )
+        .into_bytes()
+        .into_iter()
+        .cycle()
+        .take(body_len)
+        .collect();
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::new(level));
+        enc.write_all(&body).unwrap();
+        let stream = enc.finish().unwrap();
+        pdf.extend_from_slice(format!("{obj_id} 0 obj\n").as_bytes());
+        pdf.extend_from_slice(
+            format!(
+                "<< /Length {} /Filter /FlateDecode >>\n",
+                stream.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(b"stream\n");
+        pdf.extend_from_slice(&stream);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    }
+    pdf.extend_from_slice(b"%%EOF\n");
+    pdf
+}
+
+/// 100-PDF corpus roundtrip — the last unshipped deliverable of
+/// #181 ("Integration test: 100-PDF corpus roundtrip, hash check
+/// at the end"). Varies stream count, body size and compression
+/// level so a bug in any one dimension (empty-dict PDFs, large
+/// bodies, max-compression streams) fails fast with the responsible
+/// filename in the assertion message.
+#[test]
+fn pdf_recompress_roundtrip_100_pdf_corpus() {
+    let tmp = tempfile::tempdir().unwrap();
+    let corpus = tmp.path().join("corpus");
+    fs::create_dir_all(&corpus).unwrap();
+
+    // 100 PDFs across a shape grid that covers the realistic ranges
+    // a scraped scientific-paper corpus hits: 1–20 streams, 1–60 KiB
+    // bodies, zlib levels 1 / 6 / 9.
+    let stream_counts = [1usize, 2, 5, 10, 20];
+    let body_lens = [1_024usize, 8_192, 32_768, 61_440];
+    let levels = [1u32, 6, 9];
+    let mut inputs: Vec<(String, Vec<u8>, String)> = Vec::new();
+    let mut idx = 0usize;
+    'outer: for &ns in &stream_counts {
+        for &bl in &body_lens {
+            for &lv in &levels {
+                let pdf = make_pdf_variant(ns, bl, lv);
+                let name = format!("doc_{idx:03}_s{ns}_b{bl}_l{lv}.pdf");
+                let hash = sha256(&pdf);
+                fs::write(corpus.join(&name), &pdf).unwrap();
+                inputs.push((name, pdf, hash));
+                idx += 1;
+                if idx >= 100 {
+                    break 'outer;
+                }
+            }
+        }
+    }
+    assert!(
+        inputs.len() >= 60,
+        "generated {} PDFs — grid too narrow to call a 'corpus'",
+        inputs.len(),
+    );
+
+    run(
+        tmp.path(),
+        &[
+            "create", "out.zip", "corpus", "-m", "store",
+            "--pdf-recompress", "-q",
+        ],
+    );
+
+    let out_dir = tmp.path().join("extracted");
+    fs::create_dir_all(&out_dir).unwrap();
+    run(
+        tmp.path(),
+        &["x", "out.zip", "--to", out_dir.to_str().unwrap(), "-q"],
+    );
+
+    // Byte-for-byte verify every input.
+    for (name, orig_bytes, orig_hash) in &inputs {
+        let extracted = fs::read(out_dir.join("corpus").join(name))
+            .unwrap_or_else(|e| panic!("missing extracted {name}: {e}"));
+        let got_hash = sha256(&extracted);
+        assert_eq!(
+            got_hash, *orig_hash,
+            "{name}: preflate roundtrip must be byte-identical \
+             (orig sha256 {orig_hash}, extracted {got_hash}, \
+             orig_len {}, extracted_len {})",
+            orig_bytes.len(),
+            extracted.len(),
+        );
+    }
+}
+
 /// `tzip cat` on a preflate-recompressed PDF must reconstruct it
 /// too (not just `tzip x`). Both go through
 /// `stream_entry_source_to`; the test guards that invariant

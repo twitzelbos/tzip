@@ -162,18 +162,6 @@ pub fn find_deflate_streams(pdf: &[u8]) -> Vec<DeflateStream> {
     out
 }
 
-/// Replace each `(src[streams[i].offset..][..streams[i].len])` with
-/// `replacements[i]`. Returns the resulting byte vec. Replacement
-/// lengths can differ from source lengths.
-///
-/// Used both ways in the preflate pipeline:
-///
-/// - **encode**: `replacements` = preflate plaintexts, so the
-///   returned vec is smaller and more compressible than the
-///   original PDF.
-/// - **decode**: `replacements` = preflate-reconstructed DEFLATE
-///   streams, byte-identical to the originals — so the vec this
-///   returns IS byte-identical to the original PDF.
 /// Zstd compression level used for the tzip-native preflated-PDF
 /// blob. Level 10 picks a thoughtful middle: better ratio than
 /// default (3) on text-heavy PDF plaintext bodies, well under
@@ -348,6 +336,18 @@ pub fn decode_preflated_pdf(zstd_blob: &[u8]) -> Result<Vec<u8>> {
     splice_streams(splice_out, &splice_ranges, &reconstructed)
 }
 
+/// Replace each `(src[streams[i].offset..][..streams[i].len])` with
+/// `replacements[i]`. Returns the resulting byte vec. Replacement
+/// lengths can differ from source lengths.
+///
+/// Used both ways in the preflate pipeline:
+///
+/// - **encode**: `replacements` = preflate plaintexts, so the
+///   returned vec is smaller and more compressible than the
+///   original PDF.
+/// - **decode**: `replacements` = preflate-reconstructed DEFLATE
+///   streams, byte-identical to the originals — so the vec this
+///   returns IS byte-identical to the original PDF.
 pub fn splice_streams(
     src: &[u8],
     streams: &[DeflateStream],
@@ -941,7 +941,8 @@ mod tests {
         // representation (we wouldn't do this on disk — real
         // encoder recompresses with zstd here — but it exercises
         // the splicer).
-        let intermediate = splice_streams(&pdf, &streams, &[plain.clone()]).unwrap();
+        let intermediate =
+            splice_streams(&pdf, &streams, std::slice::from_ref(&plain)).unwrap();
         assert_eq!(
             intermediate.len(),
             pdf.len() - streams[0].len + plain.len()

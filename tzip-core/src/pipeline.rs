@@ -64,6 +64,7 @@ pub(crate) fn encode_item(
     index_terms_match: bool,
     want_facet_body: bool,
     pdf_recompress: bool,
+    pdf_allow_truncated: bool,
     pdf_metadata: bool,
     pdf_fulltext: bool,
 ) -> Result<EncodedEntry> {
@@ -80,6 +81,7 @@ pub(crate) fn encode_item(
         index_terms_match,
         want_facet_body,
         pdf_recompress,
+        pdf_allow_truncated,
         pdf_metadata,
         pdf_fulltext,
     )
@@ -736,6 +738,7 @@ pub fn run(opts: Options) -> Result<()> {
     // asked for `--write-sha256` explicitly.
     let want_sha256 = opts.write_sha256 || opts.content_addressed;
     let pdf_recompress = opts.pdf_recompress;
+    let pdf_allow_truncated = opts.pdf_allow_truncated;
     let pdf_metadata = opts.pdf_metadata;
     let pdf_fulltext = opts.pdf_fulltext;
     let content_addressed = opts.content_addressed;
@@ -840,6 +843,7 @@ pub fn run(opts: Options) -> Result<()> {
                     index_terms_match,
                     want_facet_body,
                     pdf_recompress,
+                    pdf_allow_truncated,
                     pdf_metadata,
                     pdf_fulltext,
                 )?;
@@ -1457,12 +1461,14 @@ fn encode_one(
     index_terms_match: bool,
     want_facet_body: bool,
     pdf_recompress: bool,
+    pdf_allow_truncated: bool,
     pdf_metadata: bool,
     pdf_fulltext: bool,
 ) -> Result<EncodedEntry> {
     let RawItem { index, item, bytes } = raw;
     let uncompressed_size = bytes.len() as u64;
     let _ = pdf_recompress; // may be unused on non-feature builds
+    let _ = pdf_allow_truncated; // only read inside `pdf-preflate`
     let _ = pdf_metadata; // may be unused on non-feature builds
     let _ = pdf_fulltext; // may be unused on non-feature builds
 
@@ -1574,7 +1580,7 @@ fn encode_one(
     #[cfg(feature = "pdf-preflate")]
     let preflated: Option<Vec<u8>> =
         if pdf_recompress && item.name_in_archive.to_ascii_lowercase().ends_with(".pdf") {
-            crate::pdf::encode_preflated_pdf(&bytes[..])?
+            crate::pdf::encode_preflated_pdf(&bytes[..], pdf_allow_truncated)?
         } else {
             None
         };

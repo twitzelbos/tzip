@@ -795,7 +795,7 @@ impl ServeState {
             index_names: false, index_terms: Vec::new(), facet: Vec::new(),
             write_columnar: None,
             strict_columnar: false,
-            pdf_recompress: false, pdf_metadata: false,
+            pdf_recompress: false, pdf_allow_truncated: false, pdf_metadata: false,
             content_addressed: false, dedup_dry_run: false, pdf_fulltext: false,
             recipients: Vec::new(),
             pqc_recipient_overrides: std::collections::HashMap::new(),

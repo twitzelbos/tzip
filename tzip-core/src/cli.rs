@@ -292,6 +292,15 @@ pub struct CreateArgs {
     /// PDF preflate recompression. Needs `--features pdf-preflate`. #181.
     #[arg(long)]
     pub pdf_recompress: bool,
+    /// Tolerate PDF DEFLATE streams whose final block omits the
+    /// end-of-block symbol / BFINAL=1 (an RFC-1951 violation that
+    /// Fonet / Ghostscript ≤ 9.06 / PDFlib PLOP 2.x / Antenna House
+    /// ≤ 7 produce). Requires `--pdf-recompress`. Adds a few bytes of
+    /// per-stream metadata to every preflated stream; only worth it
+    /// on corpora dominated by those producers — see `pdf.rs` for
+    /// the full discussion.
+    #[arg(long, requires = "pdf_recompress")]
+    pub pdf_allow_truncated: bool,
     /// PDF metadata extraction. Needs `--features pdf-metadata`. #182.
     #[arg(long)]
     pub pdf_metadata: bool,
@@ -430,6 +439,13 @@ pub struct UpdateArgs {
     /// PDF preflate recompression. See #181.
     #[arg(long)]
     pub pdf_recompress: bool,
+    /// Tolerate PDF DEFLATE streams whose final block omits the
+    /// end-of-block symbol / BFINAL=1 (RFC-1951 violation emitted by
+    /// Fonet / Ghostscript ≤ 9.06 / PDFlib PLOP 2.x / Antenna House
+    /// ≤ 7). Requires `--pdf-recompress`; see `tzip create
+    /// --pdf-allow-truncated` for the tradeoff.
+    #[arg(long, requires = "pdf_recompress")]
+    pub pdf_allow_truncated: bool,
     /// PDF metadata extraction. See #182.
     #[arg(long)]
     pub pdf_metadata: bool,
@@ -464,8 +480,8 @@ pub struct UpdateArgs {
     /// and .tzip/* sidecars. See #252.
     #[arg(long, conflicts_with_all = [
         "delete", "atomic", "sort", "index_names", "index_terms",
-        "facet", "write_columnar", "pdf_recompress", "pdf_metadata",
-        "content_addressed", "pdf_fulltext",
+        "facet", "write_columnar", "pdf_recompress", "pdf_allow_truncated",
+        "pdf_metadata", "content_addressed", "pdf_fulltext",
     ])]
     pub rewrap: bool,
     /// Hybrid PQC identity private key(s) for `--rewrap`. Required
@@ -1194,7 +1210,7 @@ impl CreateArgs {
             write_md5: self.write_md5, write_sha256: self.write_sha256,
             index_names: self.index_names, index_terms: self.index_terms, facet: self.facet,
             write_columnar: if self.write_columnar { Some(self.columnar_schema.unwrap_or_default()) } else { None },
-            strict_columnar: self.strict_columnar, pdf_recompress: self.pdf_recompress,
+            strict_columnar: self.strict_columnar, pdf_recompress: self.pdf_recompress, pdf_allow_truncated: self.pdf_allow_truncated,
             pdf_metadata: self.pdf_metadata, content_addressed: self.content_addressed,
             dedup_dry_run: false,
             pdf_fulltext: self.pdf_fulltext, recipients: self.recipient,
@@ -1259,7 +1275,7 @@ impl UpdateArgs {
             write_md5: self.write_md5, write_sha256: self.write_sha256,
             index_names: self.index_names, index_terms: self.index_terms, facet: self.facet,
             write_columnar: if self.write_columnar { Some(self.columnar_schema.unwrap_or_default()) } else { None },
-            strict_columnar: self.strict_columnar, pdf_recompress: self.pdf_recompress,
+            strict_columnar: self.strict_columnar, pdf_recompress: self.pdf_recompress, pdf_allow_truncated: self.pdf_allow_truncated,
             pdf_metadata: self.pdf_metadata, content_addressed: self.content_addressed,
             dedup_dry_run: self.dedup_dry_run,
             pdf_fulltext: self.pdf_fulltext, recipients: self.recipient,

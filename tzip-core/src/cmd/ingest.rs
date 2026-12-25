@@ -223,6 +223,11 @@ fn build_ingest_options(
         },
         strict_columnar: false,
         pdf_recompress: have_pdf_preflate && !opts.no_pdf_recompress,
+        // `tzip ingest` is for general-purpose PDF corpora. Leave the
+        // RFC-1951-violating producer opt-in off; operators who know
+        // they have a Fonet-dominated corpus should reach for
+        // `tzip create --pdf-recompress --pdf-allow-truncated` directly.
+        pdf_allow_truncated: false,
         pdf_metadata: have_pdf_metadata,
         content_addressed: opts.dedup,
         dedup_dry_run: false,

@@ -1478,6 +1478,7 @@ pub(crate) fn encode_items_into_writer<W: Write + Seek>(
 
     let method = opts.method;
     let pdf_recompress = opts.pdf_recompress;
+    let pdf_allow_truncated = opts.pdf_allow_truncated;
     let pdf_metadata = opts.pdf_metadata;
     let pdf_fulltext = opts.pdf_fulltext;
     let level = opts.level;
@@ -1539,6 +1540,7 @@ pub(crate) fn encode_items_into_writer<W: Write + Seek>(
                     index_terms_match,
                     want_facet_body,
                     pdf_recompress,
+                    pdf_allow_truncated,
                     pdf_metadata,
                     pdf_fulltext,
                 )?;
@@ -1686,6 +1688,7 @@ fn encode_items_to_map(
 
     let method = opts.method;
     let pdf_recompress = opts.pdf_recompress;
+    let pdf_allow_truncated = opts.pdf_allow_truncated;
     let pdf_metadata = opts.pdf_metadata;
     let pdf_fulltext = opts.pdf_fulltext;
     let level = opts.level;
@@ -1729,6 +1732,7 @@ fn encode_items_to_map(
                     false, // update mode doesn't index terms (see Phase 4)
                     false, // facets likewise deferred to Phase 4
                     pdf_recompress,
+                    pdf_allow_truncated,
                     pdf_metadata,
                     pdf_fulltext,
                 )?;

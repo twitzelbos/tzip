@@ -1675,6 +1675,7 @@ RAG / knowledge-graph pipelines:
 End-to-end walkthroughs:
 [rag-foundation.md](docs/scenarios/rag-foundation.md) (chunk/resolve),
 [rag-embeddings.md](docs/scenarios/rag-embeddings.md) (embed),
+[rag-lancedb-mirror.md](docs/scenarios/rag-lancedb-mirror.md) (lancedb),
 [rag-graphrag-ingest.md](docs/scenarios/rag-graphrag-ingest.md) (graph),
 [rag-hybrid-query.md](docs/scenarios/rag-hybrid-query.md) (ask),
 [rag-incremental-reindex.md](docs/scenarios/rag-incremental-reindex.md)

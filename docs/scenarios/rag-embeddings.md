@@ -154,9 +154,15 @@ what changed.
 - Local inference via candle lands with the `rag-local-embed`
   feature (see "Embed with the local BGE backend" above). Build size
   grows ~30 crates; keep the flag off if you only need mock + API.
-- LanceDB mirror (`rag-lancedb` feature) is a planned follow-up; the
-  canonical `.tzip/vectors.v1.parquet` ships regardless and covers the
-  provenance story on its own.
+- LanceDB mirror (`rag-lancedb` feature, #259) is opt-in: build with
+  `--features rag,rag-lancedb` and pass `--store lancedb` to
+  additionally mirror the embeddings into an `<archive-stem>.lance/`
+  directory next to the archive. The canonical
+  `.tzip/vectors.v1.parquet` ships regardless and remains the source
+  of truth; LanceDB is a query-time ANN convenience. Rerunning
+  overwrites the table instead of stacking stale rows. See
+  [rag-lancedb-mirror.md](rag-lancedb-mirror.md) for a dedicated
+  walk-through.
 
 ## Features at work
 
@@ -167,6 +173,9 @@ what changed.
   BERT + hf-hub cache + tokenizers; CLS pooling + L2 normalise.
 - `tzip-rag::store::write_vectors_parquet` — arrow FixedSizeList
   column + SNAPPY compression + file-level key_value_metadata.
+- `tzip-rag::store::write_vectors_lancedb` (feature `lancedb`) —
+  same columns + schema metadata written as a Lance dataset via
+  `lancedb::connect(path).create_table("vectors", batch).mode(Overwrite)`.
 - `tzip-core::embed_cmd` — the CLI shim over the three embedders and
   the parquet writer. Reuses `tzip chunk`'s inline chunker machinery.
 - Links: design doc at `docs/design/tzip-rag-foundation.md`, scenario

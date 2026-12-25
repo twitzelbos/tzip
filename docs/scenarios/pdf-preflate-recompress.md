@@ -147,6 +147,98 @@ See [Content-addressed dedup](content-addressed-dedup.md).
   if the goal is in-PDF image downscaling — preflate preserves bytes,
   it doesn't re-encode images at a lower quality.
 
+## When a PDF falls through to verbatim (and `--pdf-allow-truncated`)
+
+Preflate works per inner FlateDecode stream. When the decoder refuses
+a single stream — most commonly because the stream is malformed per
+RFC 1951 — tzip stores *that stream* verbatim and still preflates the
+rest of the PDF. You can see the per-stream outcome with
+`TZIP_PDF_LOG=1` on stderr:
+
+```sh
+TZIP_PDF_LOG=1 tzip create test.zip paper.pdf --pdf-recompress
+# ...
+# TZIP_PDF_LOG:   stream #4 off=12019929 len=825 → plaintext 114 B, corrections 29 B
+# TZIP_PDF_LOG:   stream #5 off=12020905 len=1151106 → verbatim (preflate_decompose: ShortRead...)
+# TZIP_PDF_LOG: summary: 6/7 preflated, 1 verbatim fallback
+```
+
+### The missing-EOB producers
+
+A specific class of PDFs trips the strict decoder on *every* stream:
+the producer emits DEFLATE bytes until the plaintext is encoded and
+then stops, without emitting the end-of-block symbol (literal code
+256) and without setting `BFINAL=1` on the final block. PDF viewers
+accept this because PDF §7.4.4 terminates the stream on the container
+`/Length`, not the DEFLATE marker. preflate-rs (correctly, per
+RFC 1951) refuses the stream and tzip falls back to verbatim.
+
+Observed in the wild, by `/Producer`:
+
+- **Fonet** (`Fonet, Version=1.0.4944.26895, …`) — .NET XSL-FO
+  formatter, every stream has the bug
+- **Ghostscript ≤ 9.06** and **ESP Ghostscript 815.x** — varying
+  density per PDF; later Ghostscript versions emit EOB correctly
+- **PDFlib PLOP 2.x** — Sun-era, `/Length`-reliant
+- **Antenna House PDF Output Library ≤ 7**, **cairo 1.16.0**,
+  **PageGenie PDFGenerator**, **PDFlib+PDI 9.x** — observed less
+  frequently
+
+### The opt-in
+
+```sh
+# Default: strict. Broken streams fall back to verbatim per stream.
+tzip create catalog.zip ./papers/ --pdf-recompress -x 12
+
+# Opt-in: tolerate missing-EOB on the final block; preserve the
+# leftover trailing bits so reconstruct stays byte-identical.
+tzip create catalog.zip ./papers/ --pdf-recompress --pdf-allow-truncated -x 12
+```
+
+`--pdf-allow-truncated` requires `--pdf-recompress` (clap enforces
+this). It's a per-stream decoder relaxation, not a file-level one.
+
+### When it's worth turning on
+
+The honest answer is *rarely*. The flag adds a few bytes of
+per-stream metadata to **every** preflated stream in the archive, so
+on a corpus where strict mode was already preflating most streams the
+overhead washes out any gain from rescuing the few verbatim ones. The
+flag only pays for itself when a significant fraction of the corpus
+is PDFs where **every** FlateDecode stream has the bug.
+
+A measured example from the corpus that motivated this feature — a
+single 468 KB Fonet-produced medical form PDF with 127 inner
+FlateDecode streams, every one missing EOB:
+
+| Mode | Archive size | Per-stream outcome |
+|---|---|---|
+| `--pdf-recompress` (strict default) | 379 KB | 0/127 preflated, 127 verbatim |
+| `--pdf-recompress --pdf-allow-truncated` | **109 KB** | 127/127 preflated, 0 verbatim |
+
+Same corpus, re-measured over a ~3,600 PDF mixed tree (mostly
+academic papers, data sheets, mixed producers): aggregate archive
+size moved by less than 0.3% between strict and lax. The handful of
+Fonet-style PDFs shrink dramatically; everything else is a wash.
+
+Rule of thumb: enable only if you know your corpus is dominated by
+Fonet, old Ghostscript, PDFlib PLOP 2.x, or the other producers
+listed above. For a general catalog, leave it off.
+
+### Correctness and compatibility
+
+- Round-trip is byte-identical either way: `tzip x` reproduces the
+  original PDF to the byte, strict or lax. The `TPDF` blob bumps to
+  v3 when the feature is used, storing the original 4-byte Adler-32
+  verbatim so even producers that wrote a wrong Adler-32 (observed
+  on Fonet) still reconstruct exactly.
+- Archives written by one mode are read correctly by any build that
+  understands blob v3. Archives written at blob v2 are still read.
+- The feature piggybacks on an opt-in upstream `preflate-rs`
+  (microsoft/preflate-rs#85 at time of writing). Default
+  (`allow_truncated_stream = false`) preserves strict RFC-1951
+  decoding for all callers who don't ask for it.
+
 ## Related
 
 - [PDF corpus ingest](pdf-corpus-ingest.md) — end-to-end one-command flow

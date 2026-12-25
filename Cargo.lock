@@ -1344,16 +1344,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cabac"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "606873b80c9b424f9b6ed0cd03da139edc26d325eb9b31969ebf27c2bdd98f68"
-dependencies = [
- "bytemuck",
- "byteorder",
-]
-
-[[package]]
 name = "camino"
 version = "1.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6248,13 +6238,11 @@ dependencies = [
 
 [[package]]
 name = "preflate-rs"
-version = "0.7.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a2e9d0ac8c6cd9bb134681e11b5a32c7c56b89c5958cf785775080def38537c"
+version = "0.8.0"
+source = "git+https://github.com/twitzelbos/preflate-rs?branch=feat%2Fallow-truncated-stream#70bf20a9cc574d53760726d8211133fdcbf7231d"
 dependencies = [
  "bitcode",
  "byteorder",
- "cabac",
  "default-boxed",
  "deranged",
 ]

@@ -174,7 +174,11 @@ security-framework = { version = "2.11", optional = true }
 # #181: reversible DEFLATE-stream recompression, gated behind
 # `pdf-preflate`. Transitively pulls in the LGPL `cabac` crate, so
 # the default BSD-3 build leaves this opt-in.
-preflate-rs = { version = "0.7", optional = true }
+# Tracks the `feat/allow-truncated-stream` branch on a fork; upstream PR
+# at microsoft/preflate-rs#85. Swap to a crates.io version once that
+# lands and a release cuts. #181 follow-up — see
+# `docs/scenarios/pdf-preflate-recompress.md` for what this unlocks.
+preflate-rs = { git = "https://github.com/twitzelbos/preflate-rs", branch = "feat/allow-truncated-stream", optional = true }
 # #182: PDF metadata extraction, gated behind `pdf-metadata`. The
 # default BSD-3 build leaves this opt-in so operators who don't
 # care about PDF-shaped archives don't pay the dependency cost.

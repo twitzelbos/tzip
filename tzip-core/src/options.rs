@@ -139,6 +139,24 @@ pub struct Options {
     /// Non-PDF entries fall through to the regular `-m` method
     /// unchanged.
     pub pdf_recompress: bool,
+    /// #181 follow-up: when true, the per-stream preflate decoder
+    /// tolerates streams whose final DEFLATE block ends before the
+    /// end-of-block symbol / BFINAL=1 are emitted. That's an
+    /// RFC-1951 violation but it's what a few PDF producers do in
+    /// the wild (notably Fonet, Ghostscript ≤ 9.06, PDFlib PLOP 2.x,
+    /// Antenna House ≤ 7); they stop flushing bits once they've
+    /// emitted enough bytes to encode the plaintext and let the
+    /// PDF container `/Length` terminate the stream.
+    ///
+    /// Default: **false** (strict RFC-1951 decoding; broken streams
+    /// fall back to verbatim). Opt in via `--pdf-allow-truncated`
+    /// only when your corpus is dominated by one of those producers
+    /// — strict mode already preflates every well-formed stream and
+    /// the per-stream fallback for the rest costs little; enabling
+    /// truncation adds small metadata overhead on every preflated
+    /// stream in exchange for recovering streams that would
+    /// otherwise store verbatim.
+    pub pdf_allow_truncated: bool,
     /// #182 phase 2: extract metadata (/Info dict, page count,
     /// pdf version) from `.pdf` entries and route the synthesised
     /// JSON through the columnar builder so `tzip query` can

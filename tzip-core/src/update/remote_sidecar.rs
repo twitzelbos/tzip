@@ -160,6 +160,7 @@ fn update_options_for_sidecar(
         write_columnar: None,
         strict_columnar: false,
         pdf_recompress: false,
+        pdf_allow_truncated: false,
         pdf_metadata: false,
         content_addressed: false,
         dedup_dry_run: false,

@@ -29,7 +29,7 @@ default = ["rag"]
 # `tzip embed`. On by default — foundation primitives for RAG and
 # knowledge-graph layers on top of tzip archives. Adds the `tzip-rag`
 # crate as a dependency plus serde_json for JSONL emission.
-rag = ["dep:tzip-rag", "dep:chrono"]
+rag = ["dep:tzip-rag", "dep:chrono", "dep:serde_yml"]
 # Increment 2 sub-feature: local embeddings via candle + BGE-small-en-v1.5.
 # Not default-on — pulls in candle + tokenizers + hf-hub + ~130 MB
 # model weights on first use. Users who want local inference opt in
@@ -231,6 +231,10 @@ rand_core = "0.6"
 # the one `produced_at` timestamp in the chunks sidecar header line.
 tzip-rag = { path = "../tzip-rag", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
+# Classify (#294): parse the user-supplied YAML label taxonomy. Only
+# touched by `tzip classify`; pulled in alongside `tzip-rag` under the
+# `rag` feature to avoid adding a new feature flag for one parser.
+serde_yml = { version = "0.0.12", optional = true }
 
 # Linux io_uring reader (optional, behind the `io-uring` feature) +
 # FUSE3 for `tzip mount`. `fuser` only compiles on Linux.
@@ -390,6 +394,10 @@ required-features = ["rag"]
 [[test]]
 name = "rag_ask"
 path = "tests/cmd/rag/ask.rs"
+required-features = ["rag"]
+[[test]]
+name = "rag_classify_cluster"
+path = "tests/cmd/rag/classify_cluster.rs"
 required-features = ["rag"]
 [[test]]
 name = "crash_matrix"

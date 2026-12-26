@@ -67,6 +67,11 @@ pub struct Cluster {
 /// `1 - cosine_similarity`. We minimize the sum of `(1 - dot)` across
 /// all chunks. Convergence declared when no chunk changes cluster or
 /// `max_iters` is hit, whichever first.
+// Index-based loops here are intentional: we're iterating over parallel
+// buffers (assignments, centroids, min_d2, index.vector(i)) where the
+// shared index `i` ties them together. The iterator form would require
+// zip'ing three or four streams and reads worse than the direct form.
+#[allow(clippy::needless_range_loop)]
 pub fn kmeans(
     index: &VectorIndex,
     k: usize,

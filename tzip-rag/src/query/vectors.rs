@@ -162,10 +162,11 @@ impl VectorIndex {
         })
     }
 
-    /// Build an index directly from raw parts. For tests + for
-    /// downstream code that already has vectors in memory (classifier
-    /// + clusterer in `tzip_rag::classify` / `tzip_rag::cluster`).
-    /// Does not validate L2-normalization; caller is responsible.
+    /// Build an index directly from raw parts. For tests, and for
+    /// downstream code that already has vectors in memory (the
+    /// classifier and clusterer in `tzip_rag::classify` /
+    /// `tzip_rag::cluster`). Does not validate L2-normalization;
+    /// caller is responsible.
     pub fn from_parts(
         model: String,
         archive_sha256: Option<String>,

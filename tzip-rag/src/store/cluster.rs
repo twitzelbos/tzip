@@ -292,7 +292,7 @@ mod tests {
             title: None,
             summary: None,
         }];
-        let err = write_cluster_clusters_parquet(&mut Vec::new(), &c, &meta()).unwrap_err();
+        let err = write_cluster_clusters_parquet(Vec::new(), &c, &meta()).unwrap_err();
         assert!(matches!(err, ClusterWriteError::BadCentroid { got: 10, .. }));
     }
 

@@ -16,6 +16,10 @@ pub use crate::{chunk_cmd::{ChunkArgs, ChunkFormatArg}, embed_cmd::{EmbedArgs, E
 pub use crate::graphrag_cmd::{GraphragArgs, GraphragCmd, GraphragIngestArgs};
 #[cfg(feature = "rag")]
 pub use crate::ask_cmd::{AskArgs, AskModeArg, OutputFormatArg};
+#[cfg(feature = "rag")]
+pub use crate::classify_cmd::ClassifyArgs;
+#[cfg(feature = "rag")]
+pub use crate::cluster_cmd::{ClusterArgs, LabelViaArg};
 
 impl UserSetFlags {
     /// Call with the matches of the `create` or `u` subcommand.
@@ -152,6 +156,14 @@ pub enum Cmd {
     #[cfg(feature = "rag")]
     #[command(alias = "retrieve", alias = "search")]
     Ask(AskArgs),
+    /// Classify chunks + entries against a user-supplied label
+    /// taxonomy. Zero-shot cosine over the vectors sidecar. #294.
+    #[cfg(feature = "rag")]
+    Classify(ClassifyArgs),
+    /// Unsupervised k-means clustering over the vectors sidecar;
+    /// optional --label-via llm for auto-naming clusters. #294.
+    #[cfg(feature = "rag")]
+    Cluster(ClusterArgs),
 }
 
 // ── Create ─────────────────────────────────────────────────────────────────

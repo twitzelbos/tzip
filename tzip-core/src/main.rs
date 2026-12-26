@@ -128,6 +128,10 @@ fn main() -> Result<()> {
         cli::Cmd::Graphrag(args) => tzip::graphrag_cmd::run(args),
         #[cfg(feature = "rag")]
         cli::Cmd::Ask(args) => tzip::ask_cmd::run(args),
+        #[cfg(feature = "rag")]
+        cli::Cmd::Classify(args) => tzip::classify_cmd::run(args),
+        #[cfg(feature = "rag")]
+        cli::Cmd::Cluster(args) => tzip::cluster_cmd::run(args),
     }
 }
 

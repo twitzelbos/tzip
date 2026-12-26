@@ -27,6 +27,8 @@ pub mod store;
 pub mod graphrag;
 pub mod query;
 pub mod incremental;
+pub mod classify;
+pub mod cluster;
 
 pub use uri::{ArchiveRef, TzipUri, UriError};
 pub use incremental::{diff, ChunkDelta, ChunkId};

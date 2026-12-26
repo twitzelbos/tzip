@@ -162,6 +162,29 @@ impl VectorIndex {
         })
     }
 
+    /// Build an index directly from raw parts. For tests + for
+    /// downstream code that already has vectors in memory (classifier
+    /// + clusterer in `tzip_rag::classify` / `tzip_rag::cluster`).
+    /// Does not validate L2-normalization; caller is responsible.
+    pub fn from_parts(
+        model: String,
+        archive_sha256: Option<String>,
+        rows: Vec<VectorRow>,
+        vectors: Vec<f32>,
+    ) -> Self {
+        debug_assert_eq!(
+            vectors.len(),
+            rows.len() * EMBEDDING_DIM,
+            "from_parts: vector slab size doesn't match row count"
+        );
+        Self {
+            model,
+            archive_sha256,
+            rows,
+            vectors,
+        }
+    }
+
     /// Number of embedded chunks in the index.
     pub fn len(&self) -> usize {
         self.rows.len()

@@ -37,9 +37,19 @@
 //!                           row groups)
 
 pub mod parquet;
+pub mod classify;
+pub mod cluster;
 #[cfg(feature = "lancedb")]
 pub mod lancedb;
 
 pub use parquet::{write_vectors_parquet, ParquetWriteError, VectorsParquetMeta};
+pub use classify::{
+    write_classify_chunks_parquet, write_classify_entries_parquet, ClassifyParquetMeta,
+    ClassifyWriteError,
+};
+pub use cluster::{
+    write_cluster_chunks_parquet, write_cluster_clusters_parquet, write_cluster_entries_parquet,
+    ClusterParquetMeta, ClusterWriteError,
+};
 #[cfg(feature = "lancedb")]
 pub use self::lancedb::{write_vectors_lancedb, LancedbWriteError, TABLE_NAME as LANCEDB_TABLE_NAME};

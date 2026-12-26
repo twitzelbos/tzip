@@ -176,6 +176,16 @@ pub mod graphrag_cmd;
 #[cfg(feature = "rag")]
 #[path = "cmd/rag/ask.rs"]
 pub mod ask_cmd;
+// Classify + cluster: themes & topics over a vectors sidecar (#294).
+#[cfg(feature = "rag")]
+#[path = "cmd/rag/classify.rs"]
+pub mod classify_cmd;
+#[cfg(feature = "rag")]
+#[path = "cmd/rag/cluster.rs"]
+pub mod cluster_cmd;
+#[cfg(feature = "rag")]
+#[path = "cmd/rag/llm_labeler.rs"]
+pub mod llm_labeler;
 
 // #181: reversible PDF-stream recompression. Behind
 // `--features pdf-preflate` because preflate-rs transitively pulls

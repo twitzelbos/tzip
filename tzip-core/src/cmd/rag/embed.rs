@@ -208,10 +208,7 @@ pub fn run(args: EmbedArgs) -> Result<()> {
 
     // #259: optional LanceDB mirror alongside the parquet sidecar.
     // Parquet stays the source of truth; LanceDB is a query-time
-    // read optimization. Writer itself is pending (lance/lancedb
-    // crate upgrade for arrow 60 compatibility — see #259 for the
-    // dep-hell details). We accept the flag so operators can script
-    // against a stable CLI contract today.
+    // read optimization.
     if matches!(args.store, StoreKindArg::Lancedb) {
         #[cfg(not(feature = "rag-lancedb"))]
         bail!(
@@ -222,12 +219,7 @@ pub fn run(args: EmbedArgs) -> Result<()> {
              the LanceDB mirror."
         );
         #[cfg(feature = "rag-lancedb")]
-        bail!(
-            "tzip embed --store lancedb: the LanceDB mirror writer is \
-             not yet implemented; the parquet sidecar at \
-             .tzip/vectors.v1.parquet HAS been written and is fully \
-             usable. Progress + dep status tracked in #259."
-        );
+        write_lancedb_mirror(&args, &embeddings, &meta)?;
     }
 
     if !args.quiet {
@@ -632,6 +624,62 @@ fn write_to_file(
         .with_context(|| format!("tzip embed: create {}", out_path.display()))?;
     write_vectors_parquet(f, embeddings, meta)
         .with_context(|| format!("tzip embed: write {}", out_path.display()))?;
+    Ok(())
+}
+
+/// Write the LanceDB mirror next to the archive (local path) or into
+/// the current working directory (remote archive).
+///
+/// The parquet sidecar is the source of truth; this is an optional
+/// query-time index. It lands at `<basename>.lance/`, a Lance database
+/// directory containing a single table named
+/// `tzip_rag::LANCEDB_TABLE_NAME`. Overwritten on repeat runs.
+#[cfg(feature = "rag-lancedb")]
+fn write_lancedb_mirror(
+    args: &EmbedArgs,
+    embeddings: &[Embedding],
+    meta: &VectorsParquetMeta,
+) -> Result<()> {
+    use std::path::Path;
+
+    // Derive the lance dir path:
+    //   * local archive → next to the archive file
+    //   * remote archive (http(s)://, s3://) → cwd, using the URL's
+    //     trailing path segment as the basename
+    let lance_dir = {
+        let archive = &args.archive;
+        let is_remote = archive.starts_with("s3://")
+            || archive.starts_with("http://")
+            || archive.starts_with("https://");
+        if is_remote {
+            let basename = archive
+                .rsplit('/')
+                .find(|s| !s.is_empty())
+                .unwrap_or("archive");
+            let stem = Path::new(basename)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(basename);
+            PathBuf::from(format!("{stem}.lance"))
+        } else {
+            Path::new(archive).with_extension("lance")
+        }
+    };
+
+    tzip_rag::write_vectors_lancedb(&lance_dir, embeddings, meta).with_context(|| {
+        format!(
+            "tzip embed --store lancedb: write LanceDB mirror at {}",
+            lance_dir.display()
+        )
+    })?;
+
+    if !args.quiet {
+        eprintln!(
+            "tzip embed: LanceDB mirror written to {} (table: {})",
+            lance_dir.display(),
+            tzip_rag::LANCEDB_TABLE_NAME,
+        );
+    }
     Ok(())
 }
 

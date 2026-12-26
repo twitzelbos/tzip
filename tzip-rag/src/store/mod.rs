@@ -37,5 +37,9 @@
 //!                           row groups)
 
 pub mod parquet;
+#[cfg(feature = "lancedb")]
+pub mod lancedb;
 
 pub use parquet::{write_vectors_parquet, ParquetWriteError, VectorsParquetMeta};
+#[cfg(feature = "lancedb")]
+pub use self::lancedb::{write_vectors_lancedb, LancedbWriteError, TABLE_NAME as LANCEDB_TABLE_NAME};

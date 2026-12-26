@@ -30,6 +30,7 @@ today — and in published cloud pricing / disk-level numbers.
 - [Post-quantum release signing](pqc-release-signing.md) — ML-DSA-65 multi-signer `.tzip/sig.v1` sentinel (#234, #235)
 - [RAG foundation: chunk a corpus, resolve citations](rag-foundation.md) — `tzip chunk` + `tzip resolve` + `tzip://` URI (#256, increment 1)
 - [RAG embeddings: parquet vector sidecar with provenance](rag-embeddings.md) — `tzip embed` (mock / OpenAI-compatible), `.tzip/vectors.v1.parquet` sidecar (increment 2)
+- [RAG LanceDB mirror alongside the parquet sidecar](rag-lancedb-mirror.md) — opt-in `--features rag-lancedb` + `--store lancedb` writes `<archive>.lance/` for faster ANN queries (#259)
 - [RAG GraphRAG ingest: knowledge-graph sidecars with tzip:// provenance](rag-graphrag-ingest.md) — `tzip graphrag ingest` bolt-on over Microsoft's Python GraphRAG (increment 3)
 - [RAG GraphRAG over a book, end to end](rag-graphrag-book.md) — walk the full pipeline against Alice in Wonderland: 375 chunks, concrete LLM cost (~$0.26 on gpt-4o-mini), the six output tables, and `tzip ask` on top
 - [RAG hybrid query: `tzip ask` over vectors + graphrag sidecars](rag-hybrid-query.md) — brute-force cosine, entity ego-net expansion, union-dedup + graph_boost; `.tzip/sig.v1` verified before reading sidecar bytes (increment 4)

@@ -576,6 +576,7 @@ fn embed_store_parquet_explicit_matches_default() {
 /// with a message pointing operators at the rebuild-with-feature
 /// instruction, not silently succeed and not drop a half-written
 /// mirror. #259.
+#[cfg(not(feature = "rag-lancedb"))]
 #[test]
 fn embed_store_lancedb_bails_without_feature() {
     let tmp = tempfile::tempdir().unwrap();
@@ -598,25 +599,111 @@ fn embed_store_lancedb_bails_without_feature() {
         ],
     );
 
-    // Two acceptable outcomes depending on which feature combination
-    // the test binary was built with:
-    //   * without rag-lancedb (the default test build): bail with
-    //     "Rebuild with ... --features rag-lancedb"
-    //   * with rag-lancedb: bail with "writer is not yet implemented"
-    // Both messages must mention #259 so the operator can follow the
-    // tracking issue.
     assert!(!ok, "expected --store lancedb to bail, got success\nstderr: {err}");
     assert!(
-        err.contains("#259")
-            || err.contains("rag-lancedb")
-            || err.contains("not yet implemented"),
-        "stderr missing LanceDB bail message: {err}"
+        err.contains("rag-lancedb"),
+        "stderr should direct operator to rebuild with rag-lancedb: {err}"
+    );
+}
+
+/// `--store lancedb` with the `rag-lancedb` build feature must produce
+/// a `<archive-basename>.lance/` directory next to the archive with a
+/// valid Lance manifest + the `vectors` table populated. #259.
+#[cfg(feature = "rag-lancedb")]
+#[test]
+fn embed_store_lancedb_writes_mirror() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    fs::write(
+        cwd.join("doc.txt"),
+        "lance mirror integration test corpus\n",
+    )
+    .unwrap();
+    fs::write(cwd.join("notes.md"), "# notes\n\nmore content for embeddings\n").unwrap();
+
+    let (ok, _, err) = run(
+        cwd,
+        &["create", "out.zip", "doc.txt", "notes.md", "-m", "store", "-q"],
+    );
+    assert!(ok, "create: {err}");
+
+    let (ok, _, err) = run(
+        cwd,
+        &[
+            "embed",
+            "out.zip",
+            "-o",
+            "vectors.parquet",
+            "--store",
+            "lancedb",
+            "--quiet",
+        ],
+    );
+    assert!(ok, "embed --store lancedb failed: {err}");
+
+    // Parquet sidecar still written — LanceDB is a mirror, not a
+    // replacement.
+    let parquet = fs::read(cwd.join("vectors.parquet")).unwrap();
+    assert_eq!(&parquet[..4], b"PAR1");
+
+    // LanceDB mirror directory lives at `<archive-stem>.lance/`.
+    let lance_dir = cwd.join("out.lance");
+    assert!(
+        lance_dir.is_dir(),
+        "expected LanceDB dir at {}",
+        lance_dir.display()
     );
 
-    // Parquet sidecar at the external path IS allowed to be present
-    // (the writer may have emitted it before the bail); the invariant
-    // is only that lancedb wasn't silently claimed. Nothing to assert
-    // on the filesystem side here.
+    // Table subdirectory named `vectors.lance` (Lance's on-disk
+    // convention: one subdir per table).
+    let tbl = lance_dir.join("vectors.lance");
+    assert!(
+        tbl.is_dir(),
+        "expected vectors table at {}",
+        tbl.display()
+    );
+    // Non-empty — at least a manifest file plus one data fragment.
+    let entries: Vec<_> = fs::read_dir(&tbl)
+        .unwrap()
+        .filter_map(|r| r.ok())
+        .collect();
+    assert!(
+        !entries.is_empty(),
+        "lance table dir {} is unexpectedly empty",
+        tbl.display()
+    );
+}
+
+/// Second invocation of `--store lancedb` on the same archive must
+/// overwrite the existing table, not fail or stack stale rows. #259.
+#[cfg(feature = "rag-lancedb")]
+#[test]
+fn embed_store_lancedb_overwrites_on_rerun() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    fs::write(cwd.join("doc.txt"), "overwrite test corpus\n").unwrap();
+
+    let (ok, _, err) = run(cwd, &["create", "out.zip", "doc.txt", "-m", "store", "-q"]);
+    assert!(ok, "create: {err}");
+
+    for pass in 1..=2 {
+        let (ok, _, err) = run(
+            cwd,
+            &[
+                "embed",
+                "out.zip",
+                "-o",
+                "vectors.parquet",
+                "--store",
+                "lancedb",
+                "--quiet",
+            ],
+        );
+        assert!(ok, "embed pass {pass} failed: {err}");
+    }
+
+    let tbl = cwd.join("out.lance").join("vectors.lance");
+    assert!(tbl.is_dir(), "table dir still present after rerun");
 }
 
 fn extract_count(line: &str, label: &str) -> usize {

@@ -86,8 +86,8 @@ hf-hub = { version = "0.3", optional = true }
 # because it drags in tokio + ~40 transitive crates — the canonical
 # `.tzip/vectors.v1.parquet` sidecar covers the provenance story
 # without this.
-lance = { version = "0.19", optional = true, default-features = false }
-lancedb = { version = "0.11", optional = true, default-features = false, features = ["remote"] }
+lance = { version = "15", optional = true, default-features = false }
+lancedb = { version = "0.42", optional = true, default-features = false, features = ["remote"] }
 tokio = { version = "1", optional = true, features = ["rt-multi-thread"] }
 
 [dev-dependencies]

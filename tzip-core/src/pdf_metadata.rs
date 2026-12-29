@@ -106,8 +106,9 @@ fn get_string_field(dict: &lopdf::Dictionary, key: &[u8]) -> Option<String> {
     // Simple heuristic for UTF-16 BOM; falls back to lossy UTF-8.
     if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
         // UTF-16BE with BOM.
-        let u16s: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
+        let (pairs, _rem) = bytes[2..].as_chunks::<2>();
+        let u16s: Vec<u16> = pairs
+            .iter()
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
         return Some(String::from_utf16_lossy(&u16s));

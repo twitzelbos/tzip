@@ -29,7 +29,11 @@ default = ["rag"]
 # `tzip embed`. On by default — foundation primitives for RAG and
 # knowledge-graph layers on top of tzip archives. Adds the `tzip-rag`
 # crate as a dependency plus serde_json for JSONL emission.
-rag = ["dep:tzip-rag", "dep:chrono", "dep:serde_yml"]
+# Pulls in `pdf-metadata` so `tzip chunk` on PDF entries extracts
+# real paper text via lopdf. Without it, the fallback was chunking
+# raw PDF container bytes (FlateDecode streams, xref, font tables)
+# as text — clusters trained on that are noise. See #296.
+rag = ["dep:tzip-rag", "dep:chrono", "dep:serde_yml", "pdf-metadata"]
 # Increment 2 sub-feature: local embeddings via candle + BGE-small-en-v1.5.
 # Not default-on — pulls in candle + tokenizers + hf-hub + ~130 MB
 # model weights on first use. Users who want local inference opt in

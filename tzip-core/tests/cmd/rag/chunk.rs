@@ -235,3 +235,125 @@ fn chunk_incremental_detects_added_entry() {
     );
     assert_eq!(delta["removed"].as_u64().unwrap(), 0, "removed should be 0: {delta}");
 }
+
+/// Build a tiny single-page PDF with real text via lopdf. Shared by
+/// the pdf-skip tests below; mirrors `pdf_fulltext::tests::two_page_pdf`
+/// so these tests don't depend on a third-party PDF toolchain.
+fn tiny_pdf_with_text(text: &str) -> Vec<u8> {
+    use lopdf::content::{Content, Operation};
+    use lopdf::dictionary;
+    use lopdf::{Document, Object, Stream};
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let resources_id = doc.add_object(dictionary! {
+        "Font" => dictionary! { "F1" => font_id },
+    });
+    let content = Content {
+        operations: vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 12.into()]),
+            Operation::new("Td", vec![100.into(), 700.into()]),
+            Operation::new("Tj", vec![Object::string_literal(text.to_string())]),
+            Operation::new("ET", vec![]),
+        ],
+    };
+    let content_id = doc.add_object(Stream::new(
+        dictionary! {},
+        content.encode().unwrap(),
+    ));
+    let page_id = doc.add_object(dictionary! {
+        "Type" => "Page",
+        "Parent" => pages_id,
+        "Contents" => content_id,
+    });
+    let pages = dictionary! {
+        "Type" => "Pages",
+        "Kids" => vec![page_id.into()],
+        "Count" => 1,
+        "Resources" => resources_id,
+        "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+    };
+    doc.objects.insert(pages_id, Object::Dictionary(pages));
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+    let mut buf: Vec<u8> = Vec::new();
+    doc.save_to(&mut buf).unwrap();
+    buf
+}
+
+/// A PDF whose text is extractable produces real-text chunks (not the
+/// raw FlateDecode / xref bytes that the pre-#296 fallback emitted).
+#[test]
+fn chunk_pdf_extracts_real_text_not_container_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    fs::write(cwd.join("paper.pdf"), tiny_pdf_with_text("ribosome biogenesis review")).unwrap();
+
+    let (ok, _, err) = run(cwd, &["create", "arch.zip", "paper.pdf", "-q"]);
+    assert!(ok, "create: {err}");
+
+    let (ok, stdout, err) = run(cwd, &["chunk", "arch.zip", "-q"]);
+    assert!(ok, "chunk: {err}");
+
+    let lines = parse_jsonl(&stdout);
+    assert!(lines.len() >= 2, "expected header + >=1 chunk, got {}", lines.len());
+    let chunk = &lines[1];
+    let text = chunk["text"].as_str().unwrap();
+    assert!(
+        text.contains("ribosome"),
+        "PDF text not extracted — got container bytes instead: {text:?}"
+    );
+    // Guard against the old fallback regressing: raw PDF container
+    // always starts with `%PDF-` or contains FlateDecode markers.
+    assert!(
+        !text.contains("%PDF-") && !text.contains("FlateDecode"),
+        "chunk text looks like raw PDF container bytes: {text:?}"
+    );
+}
+
+/// A PDF with no extractable text (image-only / malformed streams)
+/// is skipped with a stderr warning. The resulting JSONL has no
+/// chunks for that entry — rather than polluting with raw bytes.
+#[test]
+fn chunk_pdf_with_no_text_is_skipped_with_warning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    // A "PDF" header with no page content stream — lopdf parses it
+    // but extract_pages returns an empty list.
+    fs::write(cwd.join("blank.pdf"), b"%PDF-1.4\n%garbage not a real pdf\n").unwrap();
+    // Plus a real PDF so we can confirm only the blank one is skipped.
+    fs::write(cwd.join("real.pdf"), tiny_pdf_with_text("real paper content here")).unwrap();
+
+    let (ok, _, err) = run(cwd, &["create", "arch.zip", "blank.pdf", "real.pdf", "-q"]);
+    assert!(ok, "create: {err}");
+
+    let (ok, stdout, err) = run(cwd, &["chunk", "arch.zip"]);
+    assert!(ok, "chunk: {err}");
+
+    assert!(
+        err.contains("no extractable text in") && err.contains("blank.pdf"),
+        "expected skip warning for blank.pdf, got stderr: {err}"
+    );
+    assert!(
+        err.contains("skipped 1 PDFs"),
+        "expected summary line to mention 1 skip, got: {err}"
+    );
+
+    // Only real.pdf should have chunks in the JSONL.
+    let lines = parse_jsonl(&stdout);
+    let entries: std::collections::HashSet<&str> = lines
+        .iter()
+        .skip(1)
+        .map(|v| v["entry"].as_str().unwrap())
+        .collect();
+    assert!(entries.contains("real.pdf"), "real.pdf missing from chunks: {entries:?}");
+    assert!(!entries.contains("blank.pdf"), "blank.pdf should have been skipped: {entries:?}");
+}

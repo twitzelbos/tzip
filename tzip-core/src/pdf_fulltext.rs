@@ -45,10 +45,8 @@ pub fn extract_pages(pdf: &[u8]) -> Result<Vec<(u32, String)>> {
             MAX_PAGE_DECOMPRESSED,
         );
         let mut text = String::new();
-        for chunk in chunks {
-            if let Ok(s) = chunk {
-                text.push_str(&s);
-            }
+        for s in chunks.into_iter().flatten() {
+            text.push_str(&s);
         }
         if !text.is_empty() {
             out.push((page_num, text));

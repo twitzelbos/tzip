@@ -802,6 +802,7 @@ fn emit_pdf_match(
 /// sidecar, so skipping them is correctness-safe. `None` scans
 /// every page.
 #[cfg(feature = "pdf-metadata")]
+#[allow(clippy::too_many_arguments)]
 fn scan_pdf_entry(
     url: &str,
     source: &mut dyn crate::sources::ReadSeek,

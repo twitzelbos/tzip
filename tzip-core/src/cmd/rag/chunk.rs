@@ -207,6 +207,7 @@ pub fn run(args: ChunkArgs) -> Result<()> {
     };
 
     let mut all_chunks: Vec<Chunk> = Vec::new();
+    let mut skipped_pdfs: Vec<String> = Vec::new();
     for (idx, name) in &names {
         // Always skip existing tzip sentinels — chunking the chunks
         // sidecar on re-run would compound on itself.
@@ -222,7 +223,21 @@ pub fn run(args: ChunkArgs) -> Result<()> {
         let bytes = decompress_entry(&mut arch, *idx, identities_opt)?;
         let format = pick_format(name, cfg.format);
         let raws = match format {
-            ChunkFormat::Pdf => chunk_pdf_entry(&bytes, &cfg)?,
+            ChunkFormat::Pdf => {
+                let r = chunk_pdf_entry(&bytes, &cfg)?;
+                if r.is_empty() {
+                    // PDF text extraction produced nothing (image-only
+                    // scan, encrypted content stream, or lopdf decode
+                    // failure). Skip rather than silently fall through
+                    // to chunking the raw PDF container bytes — those
+                    // only pollute downstream embeddings. #296.
+                    skipped_pdfs.push(name.clone());
+                    if !args.quiet {
+                        eprintln!("tzip chunk: no extractable text in {name} — skipped");
+                    }
+                }
+                r
+            }
             _ => {
                 // Text + code both operate on UTF-8 bytes. Lossily
                 // decode so arbitrary byte sequences don't crash the
@@ -289,11 +304,17 @@ pub fn run(args: ChunkArgs) -> Result<()> {
     }
 
     if !args.quiet {
+        let skipped_note = if skipped_pdfs.is_empty() {
+            String::new()
+        } else {
+            format!(" (skipped {} PDFs with no extractable text)", skipped_pdfs.len())
+        };
         eprintln!(
-            "tzip chunk: {} chunks across {} entries{}",
+            "tzip chunk: {} chunks across {} entries{}{}",
             all_chunks.len(),
             names.len(),
-            if args.with_manifest { " (injected as .tzip/chunks.v1.jsonl)" } else { "" }
+            if args.with_manifest { " (injected as .tzip/chunks.v1.jsonl)" } else { "" },
+            skipped_note,
         );
     }
     Ok(())
@@ -430,18 +451,17 @@ pub(crate) fn read_existing_chunks_sidecar(
     Ok(out)
 }
 
-/// PDF chunking path. When the `pdf-metadata` feature is on, we
-/// extract per-page text via the existing PDF backend and hand the
-/// page list to tzip-rag's PDF chunker. When off, fall back to
-/// treating the entry bytes as text — graceful, tested, documented.
-#[cfg(feature = "pdf-metadata")]
+/// PDF chunking path. Uses lopdf (via `pdf_fulltext::extract_pages`,
+/// gated on `pdf-metadata` which the `rag` feature now requires) to
+/// pull per-page text, then hands the page list to tzip-rag's PDF
+/// chunker. Returns an empty Vec when the PDF yields no text — the
+/// caller skips the entry with a warning. We deliberately do NOT
+/// fall back to chunking the raw PDF container bytes: those are
+/// FlateDecode streams, xref tables and font widths which pollute
+/// downstream embeddings. See #296 for the before/after cluster
+/// quality evidence.
 fn chunk_pdf_entry(bytes: &[u8], cfg: &ChunkConfig) -> Result<Vec<tzip_rag::RawChunk>> {
     use tzip_rag::chunk::pdf;
-    // `extract_pages` returns (page_num_1indexed, text) tuples;
-    // tzip-rag's PDF chunker just wants a Vec<String> in page order.
-    // Pages the extractor could not decode are simply absent; fill the
-    // missing indices with empty strings so per-page numbering stays
-    // aligned with real page numbers.
     let mut pairs = crate::pdf_fulltext::extract_pages(bytes).unwrap_or_default();
     pairs.sort_by_key(|(p, _)| *p);
     let max_page = pairs.last().map(|(p, _)| *p).unwrap_or(0);
@@ -452,23 +472,11 @@ fn chunk_pdf_entry(bytes: &[u8], cfg: &ChunkConfig) -> Result<Vec<tzip_rag::RawC
         }
     }
     if pages.iter().all(|s| s.is_empty()) {
-        // Nothing extractable — treat the whole PDF as a single text blob.
-        let text = String::from_utf8_lossy(bytes).into_owned();
-        return Ok(tzip_rag::chunk::text::chunk_text(
-            &text, cfg.chunk_size, cfg.chunk_overlap, 0,
-        ));
+        return Ok(Vec::new());
     }
     if cfg.pdf_pages {
         Ok(pdf::chunk_per_page(&pages))
     } else {
         Ok(pdf::chunk_concat(&pages, cfg.chunk_size, cfg.chunk_overlap))
     }
-}
-
-#[cfg(not(feature = "pdf-metadata"))]
-fn chunk_pdf_entry(bytes: &[u8], cfg: &ChunkConfig) -> Result<Vec<tzip_rag::RawChunk>> {
-    let text = String::from_utf8_lossy(bytes).into_owned();
-    Ok(tzip_rag::chunk::text::chunk_text(
-        &text, cfg.chunk_size, cfg.chunk_overlap, 0,
-    ))
 }

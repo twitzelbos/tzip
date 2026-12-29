@@ -137,6 +137,46 @@ Requires the archive to already have `.tzip/chunks.v1.jsonl` from
 `tzip chunk --with-manifest` (that's where the exemplar texts come
 from).
 
+## PDFs: text extraction is mandatory
+
+`tzip chunk` on PDFs needs to see the actual readable text of each
+page, not the raw container bytes. Since v0.2.x (#296) the `rag`
+feature auto-pulls `pdf-metadata`, which backs the chunker with a
+lopdf-based per-page text extractor. If the extractor can't recover
+any text from a PDF (image-only scans, encrypted content streams,
+or malformed CIDs), `tzip chunk` skips that entry with a stderr
+warning like:
+
+```
+tzip chunk: no extractable text in scans/figure-plate.pdf — skipped
+tzip chunk: 7428 chunks across 312 entries (skipped 4 PDFs with no extractable text)
+```
+
+### Before/after evidence
+
+A 30-PDF scientific-papers sample clustered at k=10 shows the gap
+starkly. Pre-fix (chunking raw container bytes because `pdf-metadata`
+was off): one cluster at 5 510 chunks (75% of the corpus) and every
+paper dominated by it at 48–93%. Top chunks read as
+`0000154035 00000 n …` or `/Rect[.. 232.5 .. ]/Subtype/Link`.
+
+Post-fix (extracting text first): 10 well-balanced clusters each with
+a coherent theme — IRB ethics, aging biomarkers, NMR phase cycling,
+RF electronics, superconducting magnets, MR imaging techniques,
+relaxation physics, radiomics, MR safety. Per-cluster top chunks are
+readable prose from the papers.
+
+The classifier + clusterer code paths are identical in both runs.
+The quality gap was entirely upstream, in what `tzip chunk` was
+feeding them.
+
+### Builds you need
+
+- Default `cargo build --release` ships with `rag` → gets PDF text
+  extraction automatically.
+- Custom builds using `--no-default-features` need to opt into
+  `pdf-metadata` explicitly if the corpus has PDFs.
+
 Cost reality: one LLM call per cluster, each with ~5 short-text
 exemplars. 10 clusters × ~500 tokens each on gpt-4o-mini ≈ **$0.01**.
 

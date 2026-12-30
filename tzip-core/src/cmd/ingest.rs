@@ -12,14 +12,17 @@
 //!   tzip-native 65533 method; byte-identical on extract, smaller
 //!   on-disk.
 //! - Append mode when the archive already exists; create mode
-//!   otherwise. Idempotent re-runs are the whole point.
-//!
-//! Dedup (#183) is intentionally out of scope for this phase. Once
-//! #183 lands, `ingest` will key new entries off the content-hash
-//! index and skip duplicates; until then every run adds whatever
-//! the walker finds.
+//!   otherwise. Idempotent re-runs are the whole point: before
+//!   invoking the underlying pipeline we walk the sources, hash
+//!   each file, and compare against the existing archive's
+//!   `sha256_digest` index. When every source matches an existing
+//!   entry by name AND content, we short-circuit — no rewrite,
+//!   no dropped sidecars. This is what makes `tzip ingest` safe
+//!   to schedule nightly.
 
 use anyhow::{anyhow, Context, Result};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::cli::IngestArgs;
@@ -103,6 +106,27 @@ pub fn run(args: IngestArgs) -> Result<()> {
         );
     }
 
+    // Idempotence: classify each source file against the existing
+    // archive's SHA-256 index. If every source already matches by
+    // name+hash, we exit without touching the archive. If only some
+    // match, we still run the pipeline (it rewrites everything today;
+    // partial skip is a follow-up) but report honest counts.
+    let stats = if opts.archive.exists() {
+        classify_against_archive(&opts.archive, &opts.paths)?
+    } else {
+        IngestStats::create_mode(n_pdfs + n_other)
+    };
+
+    if stats.can_check && stats.imported_or_changed == 0 && stats.failed == 0 {
+        if !opts.quiet {
+            eprintln!(
+                "tzip ingest: idempotent no-op — {} entries already match (unchanged={})",
+                stats.unchanged, stats.unchanged,
+            );
+        }
+        return Ok(());
+    }
+
     // Stage the embedded schema to a temp file so the existing
     // `--columnar-schema PATH` plumbing picks it up unchanged.
     // Only needed when pdf-metadata is on; otherwise the columnar
@@ -145,6 +169,12 @@ pub fn run(args: IngestArgs) -> Result<()> {
         .map(|m| m.len())
         .unwrap_or(0);
     if !opts.quiet {
+        if stats.can_check {
+            eprintln!(
+                "tzip ingest: imported={} unchanged={} failed={}",
+                stats.imported_or_changed, stats.unchanged, stats.failed,
+            );
+        }
         eprintln!(
             "tzip ingest: done in {:.1}s — {} → {} ({})",
             elapsed.as_secs_f64(),
@@ -209,7 +239,10 @@ fn build_ingest_options(
         verify_resume: false,
         atomic: false,
         write_md5: false,
-        write_sha256: false,
+        // Always on: idempotence on re-run depends on the archive
+        // carrying a SHA-256 per entry so classify_against_archive
+        // can decide whether to skip a source file.
+        write_sha256: true,
         index_names: false,
         // PDFs don't tokenize to useful term lists; leave terms
         // index off. Users who want term index on JSON entries in
@@ -307,4 +340,108 @@ fn fmt_bytes(n: u64) -> String {
 #[allow(dead_code)]
 fn _unused() -> Result<()> {
     Err(anyhow!("marker"))
+}
+
+/// Per-run classification of source files against the existing
+/// archive. `can_check` is false when idempotence can't be judged
+/// (archive missing a SHA-256 index, for example); callers treat
+/// that as "fall through to the pipeline, don't report counts."
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct IngestStats {
+    pub unchanged: usize,
+    pub imported_or_changed: usize,
+    pub failed: usize,
+    pub can_check: bool,
+}
+
+impl IngestStats {
+    fn create_mode(n: usize) -> Self {
+        Self {
+            unchanged: 0,
+            imported_or_changed: n,
+            failed: 0,
+            // Nothing to compare against on first run; the final
+            // summary skips the breakdown line.
+            can_check: false,
+        }
+    }
+}
+
+/// Walk `paths` the same way the pipeline will, hash each file, and
+/// cross-reference against the SHA-256 index in `archive`. Returns
+/// counts of unchanged / imported-or-changed / failed. Walks and
+/// hashes are serial — `tzip ingest` runs are typically small enough
+/// (nightly scraper output, not whole-disk ingests) that a parallel
+/// pre-hash isn't worth the complexity.
+fn classify_against_archive(
+    archive: &std::path::Path,
+    paths: &[PathBuf],
+) -> Result<IngestStats> {
+    use crate::walker::{walk, WalkOpts};
+    use crate::zipreader::Archive;
+
+    let arch = Archive::open(archive)
+        .with_context(|| format!("open {} for idempotence check", archive.display()))?;
+
+    // Build name → sha256 map. Entries without a digest (archive
+    // built before #184's write_sha256-always rule) are absent;
+    // any source file whose name would collide with one of those
+    // counts as "changed" because we can't prove otherwise.
+    let mut existing: HashMap<String, [u8; 32]> = HashMap::new();
+    for e in arch.iter_entries() {
+        if let Some(d) = e.sha256_digest {
+            existing.insert(e.name.clone(), d);
+        }
+    }
+
+    // If the archive carries no SHA-256 index at all, we can't
+    // make a decision — fall through to the pipeline.
+    if existing.is_empty() {
+        return Ok(IngestStats::default());
+    }
+
+    let items = walk(WalkOpts {
+        roots: paths,
+        exclude: &[],
+        sort: false,
+        walk_threads: 1,
+        basename_only: false,
+    })
+    .context("walk sources for idempotence check")?;
+
+    let mut stats = IngestStats {
+        can_check: true,
+        ..IngestStats::default()
+    };
+    for item in items {
+        match hash_file(&item.path) {
+            Ok(h) => {
+                if existing.get(&item.name_in_archive) == Some(&h) {
+                    stats.unchanged += 1;
+                } else {
+                    stats.imported_or_changed += 1;
+                }
+            }
+            Err(_) => {
+                stats.failed += 1;
+            }
+        }
+    }
+    Ok(stats)
+}
+
+fn hash_file(path: &std::path::Path) -> Result<[u8; 32]> {
+    let mut f = std::fs::File::open(path)
+        .with_context(|| format!("open {} for hashing", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut f, &mut buf)
+            .with_context(|| format!("read {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
 }

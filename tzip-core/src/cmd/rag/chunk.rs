@@ -88,6 +88,17 @@ pub struct ChunkArgs {
     #[arg(long)]
     pub identity: Vec<PathBuf>,
 
+    /// Skip signature verification. Only use on trusted inputs. Same
+    /// semantics as `tzip resolve --no-verify`. #302.
+    #[arg(long = "no-verify")]
+    pub no_verify: bool,
+
+    /// Verifying ML-DSA-65 public key. Repeatable. When supplied,
+    /// `.tzip/sig.v1` must carry a signature matching at least one
+    /// of these fingerprints. #302.
+    #[arg(long = "signer")]
+    pub signers: Vec<PathBuf>,
+
     /// Quiet: suppress stderr progress / summary line.
     #[arg(short = 'q', long)]
     pub quiet: bool,
@@ -101,6 +112,16 @@ pub struct ChunkArgs {
     /// to decide what to reuse vs re-encode.
     #[arg(long)]
     pub incremental: bool,
+
+    /// Under `--incremental`, override the chunking-params hash guard
+    /// and re-chunk anyway. Normally `--incremental` refuses to merge
+    /// against a prior sidecar that was built with different chunk-
+    /// size / overlap / format — because then every chunk looks
+    /// "added" and downstream embedders silently re-embed the whole
+    /// corpus. If you really intend to re-chunk with new params,
+    /// pass `--force` to acknowledge it. #303.
+    #[arg(long)]
+    pub force: bool,
 }
 
 /// clap mirror of `tzip_rag::ChunkFormat` — same shape, lives here so
@@ -136,12 +157,48 @@ pub struct RunHeader {
     pub source_archive_sha256: Option<String>,
     pub args: serde_json::Value,
     pub tzip_version: &'static str,
+    /// Stable hash over the chunking parameters that influence
+    /// chunk-boundary placement (and therefore chunk ids). `tzip
+    /// chunk --incremental` refuses to merge against a prior sidecar
+    /// with a different hash — otherwise every chunk looks "added"
+    /// and we silently re-embed the corpus. #303.
+    pub chunking_params_hash: String,
     /// Set only when `--incremental` ran. Counts of chunks added /
     /// removed / unchanged relative to the prior sidecar. Downstream
     /// subcommands with `--incremental` read this to avoid repeating
     /// the diff. Absent on full (non-incremental) runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incremental_delta: Option<IncrementalDeltaHeader>,
+}
+
+/// Compute a stable hash over everything that affects chunk-boundary
+/// placement. Serialized as a canonical JSON object so the hash is
+/// reproducible across runs and across tzip versions that read the
+/// same inputs. #303.
+///
+/// Inputs deliberately NOT in the hash:
+/// - `include` / `exclude` globs (they filter which entries we touch
+///   but don't change how a given entry is chunked)
+/// - `with_manifest` / `output` (storage destination, not content)
+/// - `incremental` (the mode flag itself)
+/// - `tzip_version` (patch upgrades that leave chunker behavior
+///   identical shouldn't force a re-chunk)
+pub fn compute_chunking_params_hash(args: &ChunkArgs) -> String {
+    let format_name = match args.format {
+        ChunkFormatArg::Text => "text",
+        ChunkFormatArg::Pdf => "pdf",
+        ChunkFormatArg::Code => "code",
+        ChunkFormatArg::Auto => "auto",
+    };
+    let canonical = serde_json::json!({
+        "chunk_size": args.chunk_size,
+        "chunk_overlap": args.chunk_overlap,
+        "format": format_name,
+        "pdf_pages": args.pdf_pages,
+    });
+    let mut h = Sha256::new();
+    h.update(canonical.to_string().as_bytes());
+    hex::encode(h.finalize())
 }
 
 /// Compact delta summary for the run header. Full `removed` id list
@@ -165,6 +222,20 @@ pub fn run(args: ChunkArgs) -> Result<()> {
     }
     if args.with_manifest && args.output.is_some() {
         bail!("tzip chunk: --with-manifest and --output are mutually exclusive");
+    }
+
+    // Identity + authenticity check before we read anything. Over a
+    // long-horizon ingest loop, a tampered archive silently flowing
+    // through `tzip chunk` would poison every downstream sidecar.
+    // Mirror `tzip resolve` / `tzip ask` semantics. #302.
+    if !args.no_verify {
+        crate::resolve_cmd::verify_signature_public(&args.archive, &args.signers)
+            .with_context(|| {
+                format!(
+                    "verify signature on {} (pass --no-verify to skip)",
+                    args.archive
+                )
+            })?;
     }
 
     // Identify the archive. For local files we compute the SHA once
@@ -250,10 +321,29 @@ pub fn run(args: ChunkArgs) -> Result<()> {
         all_chunks.extend(chunks);
     }
 
+    let params_hash = compute_chunking_params_hash(&args);
+
     // Incremental diff against the prior sidecar, if any.
     let incremental_delta = if args.incremental {
-        let prev = read_existing_chunks_sidecar(&mut arch, identities_opt)
-            .context("tzip chunk --incremental: read prior .tzip/chunks.v1.jsonl")?;
+        // Read + validate prior sidecar. Compare chunking-params hash
+        // first — if the operator changed chunk-size / overlap /
+        // format, every chunk id rotates and the delta is misleading
+        // (looks like "corpus completely replaced"). Bail unless
+        // `--force` acknowledges the re-chunk. #303.
+        let (prev_params_hash, prev) =
+            read_existing_chunks_sidecar_with_params(&mut arch, identities_opt)
+                .context("tzip chunk --incremental: read prior .tzip/chunks.v1.jsonl")?;
+        if let Some(prev_hash) = prev_params_hash.as_deref() {
+            if prev_hash != params_hash && !args.force {
+                bail!(
+                    "tzip chunk --incremental: prior sidecar's chunking_params_hash \
+                     ({prev_hash}) differs from current params ({params_hash}). \
+                     Every chunk id would rotate and downstream embedders would \
+                     silently re-embed the whole corpus. Run a full re-chunk \
+                     (drop --incremental) or pass --force to acknowledge."
+                );
+            }
+        }
         let delta = tzip_rag::diff(&prev, &all_chunks);
         let (added, removed, unchanged) = delta.counts();
         if !args.quiet {
@@ -294,6 +384,7 @@ pub fn run(args: ChunkArgs) -> Result<()> {
             "incremental": args.incremental,
         }),
         tzip_version: env!("CARGO_PKG_VERSION"),
+        chunking_params_hash: params_hash,
         incremental_delta,
     };
 
@@ -421,23 +512,63 @@ fn decompress_entry(
 }
 
 /// Read the archive's existing `.tzip/chunks.v1.jsonl` sidecar — the
-/// prior state `--incremental` diffs against. Absent sidecar returns
-/// an empty vec (first-time incremental run against a fresh archive
-/// is a legitimate case, treated as "everything added").
-pub(crate) fn read_existing_chunks_sidecar(
+/// prior state `--incremental` diffs against. Returns the prior
+/// sidecar's `chunking_params_hash` (or `None` on a sidecar written
+/// before the field existed) alongside the chunks. Absent sidecar
+/// returns an empty vec + `None` (first-time incremental run against
+/// a fresh archive is a legitimate case, treated as "everything
+/// added"). The params-hash enables `--incremental`'s guard against
+/// silent re-chunk with changed boundary parameters. #303.
+pub(crate) fn read_existing_chunks_sidecar_with_params(
     arch: &mut crate::zipreader::Archive,
     identities: Option<&[crate::pqc::HybridIdentity]>,
-) -> Result<Vec<Chunk>> {
+) -> Result<(Option<String>, Vec<Chunk>)> {
     let idx = match arch.iter_entries().position(|e| e.name == CHUNKS_SIDECAR_NAME) {
         Some(i) => i,
-        None => return Ok(Vec::new()),
+        None => return Ok((None, Vec::new())),
     };
     let bytes = decompress_entry(arch, idx, identities)?;
     let text = std::str::from_utf8(&bytes)
         .context("prior chunks sidecar is not valid UTF-8")?;
     let mut lines = text.lines();
-    // First line is the run header — skip (we don't need it for diffing).
-    let _ = lines.next();
+    // First line is the run header. Validate `schema` + `version`
+    // before trusting the rest of the file — a future v2 sidecar read
+    // through a v1 incremental merge would silently lose chunks. #301.
+    // `RunHeader` uses `&'static str` for schema/version so we can't
+    // deserialize borrowed strs from `bytes`; peek as JSON Value.
+    let header_line = lines
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("prior chunks sidecar is empty — no run header"))?;
+    let header_val: serde_json::Value = serde_json::from_str(header_line)
+        .context("parse prior chunks sidecar run header")?;
+    let header_schema = header_val
+        .get("schema")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if header_schema != "tzip-chunks" {
+        bail!(
+            "prior {CHUNKS_SIDECAR_NAME} has schema={:?}, expected \"tzip-chunks\"",
+            header_schema
+        );
+    }
+    let header_version = header_val
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if header_version != "v1" {
+        bail!(
+            "prior {CHUNKS_SIDECAR_NAME} was written with version={:?} but this \
+             tzip supports \"v1\" — upgrade tzip to read it",
+            header_version
+        );
+    }
+    // `chunking_params_hash` is Some on sidecars written by tzip
+    // post-#303, None on older ones (we still trust-but-warn there —
+    // only post-#303 sidecars can be guard-checked).
+    let prior_params = header_val
+        .get("chunking_params_hash")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
     let mut out = Vec::new();
     for (lineno, line) in lines.enumerate() {
         if line.trim().is_empty() {
@@ -448,7 +579,7 @@ pub(crate) fn read_existing_chunks_sidecar(
         })?;
         out.push(c);
     }
-    Ok(out)
+    Ok((prior_params, out))
 }
 
 /// PDF chunking path. Uses lopdf (via `pdf_fulltext::extract_pages`,

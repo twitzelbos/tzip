@@ -39,6 +39,8 @@ pub enum VectorsLoadError {
     DimMismatch { got: usize, expected: usize },
     #[error("vectors sidecar row {row} has null vector")]
     NullVector { row: usize },
+    #[error("vectors sidecar schema/version: {0}")]
+    SchemaVersion(#[from] crate::schema_version::SchemaVersionError),
 }
 
 /// Per-row metadata on an embedded chunk, plus the in-memory vector offset.
@@ -90,6 +92,24 @@ impl VectorIndex {
         let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes))?;
 
         // File-level metadata lives under the parquet file's key_value_metadata.
+        // Validate `tzip.schema` + `tzip.version` first so a future v2
+        // sidecar doesn't silently misread through a v1 reader. #301.
+        let kv_pairs: Vec<(String, String)> = builder
+            .metadata()
+            .file_metadata()
+            .key_value_metadata()
+            .map(|kv| {
+                kv.iter()
+                    .filter_map(|p| p.value.as_ref().map(|v| (p.key.clone(), v.clone())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        crate::schema_version::check_schema_version(
+            kv_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+            "tzip-vectors",
+            ".tzip/vectors.v1.parquet",
+        )?;
+
         let (model, archive_sha256) = extract_file_metadata(&builder);
 
         let reader = builder.build()?;
@@ -417,5 +437,61 @@ mod tests {
         let idx = VectorIndex::load_bytes(mk_sidecar(&embs)).unwrap();
         let q = vec![0.0; 10];
         assert!(idx.scan_cosine(&q, 5, 0.0).is_empty());
+    }
+
+    /// Builds a well-formed vectors parquet, then rewrites its file-
+    /// level kv metadata with a bogus schema/version, and verifies
+    /// the reader refuses to load it. Guards against a future-v2
+    /// sidecar silently misreading through a v1 reader. #301.
+    fn mk_sidecar_with_bad_meta(embs: &[Embedding], schema: &str, version: &str) -> Vec<u8> {
+        use ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use ::parquet::arrow::ArrowWriter;
+        use ::parquet::file::metadata::KeyValue;
+        use ::parquet::file::properties::WriterProperties;
+        use bytes::Bytes;
+        let good = mk_sidecar(embs);
+        let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(good)).unwrap();
+        let schema_arrow = builder.schema().clone();
+        let reader = builder.build().unwrap();
+        let batches: Vec<_> = reader.map(|b| b.unwrap()).collect();
+        let props = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![
+                KeyValue::new("tzip.schema".into(), Some(schema.into())),
+                KeyValue::new("tzip.version".into(), Some(version.into())),
+                KeyValue::new("tzip.archive_sha256".into(), Some("deadbeef".into())),
+                KeyValue::new("tzip.embedding_dim".into(), Some(EMBEDDING_DIM.to_string())),
+            ]))
+            .build();
+        let mut out = Vec::new();
+        {
+            let mut w = ArrowWriter::try_new(&mut out, schema_arrow, Some(props)).unwrap();
+            for b in batches {
+                w.write(&b).unwrap();
+            }
+            w.close().unwrap();
+        }
+        out
+    }
+
+    #[test]
+    fn load_rejects_wrong_schema() {
+        let embs = vec![mk_embedding("aaa", "x")];
+        let bytes = mk_sidecar_with_bad_meta(&embs, "tzip-cluster", "v1");
+        let err = VectorIndex::load_bytes(bytes).unwrap_err();
+        assert!(
+            matches!(err, VectorsLoadError::SchemaVersion(_)),
+            "expected SchemaVersion error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn load_rejects_future_version() {
+        let embs = vec![mk_embedding("aaa", "x")];
+        let bytes = mk_sidecar_with_bad_meta(&embs, "tzip-vectors", "v2");
+        let err = VectorIndex::load_bytes(bytes).unwrap_err();
+        assert!(
+            matches!(err, VectorsLoadError::SchemaVersion(_)),
+            "expected SchemaVersion error, got: {err:?}"
+        );
     }
 }

@@ -53,3 +53,8 @@ pub use cluster::{
 };
 #[cfg(feature = "lancedb")]
 pub use self::lancedb::{write_vectors_lancedb, LancedbWriteError, TABLE_NAME as LANCEDB_TABLE_NAME};
+
+// Schema+version helper lives in `tzip_rag::schema_version` (a leaf
+// module) so it doesn't create a module cycle: `query::vectors` uses
+// it, and store writers are already downstream of classify/cluster
+// which depend on query. #301.

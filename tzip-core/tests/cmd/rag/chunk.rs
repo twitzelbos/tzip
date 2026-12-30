@@ -357,3 +357,112 @@ fn chunk_pdf_with_no_text_is_skipped_with_warning() {
     assert!(entries.contains("real.pdf"), "real.pdf missing from chunks: {entries:?}");
     assert!(!entries.contains("blank.pdf"), "blank.pdf should have been skipped: {entries:?}");
 }
+
+/// `tzip chunk --signer <key>` on an unsigned archive must bail —
+/// otherwise a user who thinks they've asked for authenticity gets
+/// silent pass-through. Mirrors `tzip resolve`'s contract. #302.
+#[test]
+fn chunk_signer_flag_bails_on_unsigned_archive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    fs::write(cwd.join("doc.txt"), b"hello world\n").unwrap();
+    let (ok, _, err) = run(cwd, &["create", "arch.zip", "doc.txt", "-q"]);
+    assert!(ok, "create: {err}");
+
+    // Signer path doesn't need to exist — the sig sentinel is missing,
+    // so the verifier short-circuits before loading the key.
+    let (ok, _, err) = run(cwd, &["chunk", "arch.zip", "--signer", "nonexistent.pem", "-q"]);
+    assert!(!ok, "expected chunk to fail with --signer on unsigned archive");
+    assert!(
+        err.contains("--signer") || err.contains("sentinel"),
+        "unexpected error: {err}"
+    );
+}
+
+/// `tzip chunk --incremental` must refuse to merge against a prior
+/// sidecar built with different chunking params — otherwise every
+/// chunk id rotates and downstream embedders silently re-embed the
+/// whole corpus. #303.
+#[test]
+fn chunk_incremental_refuses_params_mismatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    fs::write(
+        cwd.join("doc.txt"),
+        b"one two three four five six seven eight nine ten eleven twelve\n",
+    )
+    .unwrap();
+
+    let (ok, _, err) = run(cwd, &["create", "arch.zip", "doc.txt", "-q"]);
+    assert!(ok, "create: {err}");
+
+    // Baseline chunk with chunk-size=20.
+    let (ok, _, err) = run(
+        cwd,
+        &["chunk", "arch.zip", "--with-manifest", "--chunk-size", "20",
+          "--chunk-overlap", "4", "-q"],
+    );
+    assert!(ok, "baseline chunk: {err}");
+
+    // Incremental with chunk-size=40 — different params → every id rotates.
+    let (ok, _, err) = run(
+        cwd,
+        &["chunk", "arch.zip", "--with-manifest", "--incremental",
+          "--chunk-size", "40", "--chunk-overlap", "4"],
+    );
+    assert!(!ok, "expected chunk --incremental to refuse param change");
+    assert!(
+        err.contains("chunking_params_hash") || err.contains("--force"),
+        "unexpected error for params mismatch: {err}"
+    );
+}
+
+/// `tzip chunk --incremental --force` must accept the params change
+/// even though every chunk id rotates. The operator is acknowledging
+/// that they expect a full re-encode downstream.
+#[test]
+fn chunk_incremental_force_accepts_params_mismatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    fs::write(
+        cwd.join("doc.txt"),
+        b"one two three four five six seven eight nine ten eleven twelve\n",
+    )
+    .unwrap();
+
+    let (ok, _, err) = run(cwd, &["create", "arch.zip", "doc.txt", "-q"]);
+    assert!(ok, "create: {err}");
+
+    let (ok, _, err) = run(
+        cwd,
+        &["chunk", "arch.zip", "--with-manifest", "--chunk-size", "20",
+          "--chunk-overlap", "4", "-q"],
+    );
+    assert!(ok, "baseline chunk: {err}");
+
+    let (ok, _, err) = run(
+        cwd,
+        &["chunk", "arch.zip", "--with-manifest", "--incremental", "--force",
+          "--chunk-size", "40", "--chunk-overlap", "4", "-q"],
+    );
+    assert!(ok, "chunk --incremental --force should succeed: {err}");
+}
+
+/// `tzip chunk --no-verify` lets the operator opt out explicitly.
+/// Covers the escape hatch for exploratory / read-only cases.
+#[test]
+fn chunk_no_verify_bypasses_signature_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    fs::write(cwd.join("doc.txt"), b"hello world\n").unwrap();
+    let (ok, _, err) = run(cwd, &["create", "arch.zip", "doc.txt", "-q"]);
+    assert!(ok, "create: {err}");
+
+    // Even with --signer set to a bogus path, --no-verify should
+    // bypass the sig check entirely.
+    let (ok, _, err) = run(
+        cwd,
+        &["chunk", "arch.zip", "--no-verify", "--signer", "nonexistent.pem", "-q"],
+    );
+    assert!(ok, "chunk with --no-verify should succeed: {err}");
+}

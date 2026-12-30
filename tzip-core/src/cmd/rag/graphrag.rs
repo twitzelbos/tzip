@@ -111,6 +111,16 @@ pub struct GraphragIngestArgs {
     #[arg(long)]
     pub identity: Vec<PathBuf>,
 
+    /// Skip signature verification. Only use on trusted inputs. #302.
+    #[arg(long = "no-verify")]
+    pub no_verify: bool,
+
+    /// Verifying ML-DSA-65 public key. Repeatable. When supplied,
+    /// `.tzip/sig.v1` must carry a signature matching at least one
+    /// of these fingerprints. #302.
+    #[arg(long = "signer")]
+    pub signers: Vec<PathBuf>,
+
     /// Quiet: suppress our own progress stderr. GraphRAG's own
     /// stderr still streams through (it's the operator's only
     /// visibility into a long-running LLM pipeline).
@@ -144,6 +154,17 @@ fn run_ingest(args: GraphragIngestArgs) -> Result<()> {
     // down, same as `tzip chunk/embed --with-manifest`.
     if args.llm_model.trim().is_empty() {
         bail!("tzip graphrag ingest: --llm-model must be a non-empty model identifier");
+    }
+
+    // Verify archive signature before reading chunks sidecar. #302.
+    if !args.no_verify {
+        crate::resolve_cmd::verify_signature_public(&args.archive, &args.signers)
+            .with_context(|| {
+                format!(
+                    "verify signature on {} (pass --no-verify to skip)",
+                    args.archive
+                )
+            })?;
     }
     if args.llm_url.trim().is_empty() {
         bail!("tzip graphrag ingest: --llm-url must be a non-empty URL");

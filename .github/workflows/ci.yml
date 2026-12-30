@@ -58,12 +58,7 @@ jobs:
       - name: Install deslop-please
         run: cargo install --locked deslop-please@0.1.4
       - name: Run deslop-please
-        # `--allow .deslop-allow` grandfathers two wide-directory
-        # debts (`tzip-core/src/` + `tzip-core/src/cmd/`) that the
-        # default-`rag` build now surfaces because `pdf-metadata`
-        # ships by default. Fixes to those directories never fail
-        # CI; new wide-directory issues still do.
-        run: deslop-please --allow .deslop-allow
+        run: deslop-please
 
   test:
     name: test (${{ matrix.os }})

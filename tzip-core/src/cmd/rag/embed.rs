@@ -87,6 +87,16 @@ pub struct EmbedArgs {
     #[arg(long)]
     pub identity: Vec<PathBuf>,
 
+    /// Skip signature verification. Only use on trusted inputs. #302.
+    #[arg(long = "no-verify")]
+    pub no_verify: bool,
+
+    /// Verifying ML-DSA-65 public key. Repeatable. When supplied,
+    /// `.tzip/sig.v1` must carry a signature matching at least one
+    /// of these fingerprints. #302.
+    #[arg(long = "signer")]
+    pub signers: Vec<PathBuf>,
+
     // ── Embedder selection ──────────────────────────────────────────────
     /// Embedding backend.
     #[arg(long, value_enum, default_value = "mock")]
@@ -167,6 +177,17 @@ pub fn run(args: EmbedArgs) -> Result<()> {
     }
     if args.batch_size == 0 {
         bail!("tzip embed: --batch-size must be > 0");
+    }
+
+    // Verify archive signature before reading anything. #302.
+    if !args.no_verify {
+        crate::resolve_cmd::verify_signature_public(&args.archive, &args.signers)
+            .with_context(|| {
+                format!(
+                    "verify signature on {} (pass --no-verify to skip)",
+                    args.archive
+                )
+            })?;
     }
 
     // Pick the embedder up front so config errors surface before any
@@ -321,6 +342,11 @@ fn inline_chunk(args: &EmbedArgs) -> Result<(Option<String>, Vec<Chunk>)> {
         pdf_pages: args.pdf_pages,
         with_manifest: false,
         identity: args.identity.clone(),
+        // Signature was already verified at tzip embed's top level —
+        // the inline-chunk pass re-opens the same archive in-process,
+        // so we skip the duplicate verify here. #302.
+        no_verify: true,
+        signers: Vec::new(),
         quiet: true,
         incremental: false,
     };

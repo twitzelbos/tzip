@@ -81,6 +81,16 @@ pub struct ClusterArgs {
     #[arg(long)]
     pub identity: Vec<PathBuf>,
 
+    /// Skip signature verification. Only use on trusted inputs. #302.
+    #[arg(long = "no-verify")]
+    pub no_verify: bool,
+
+    /// Verifying ML-DSA-65 public key. Repeatable. When supplied,
+    /// `.tzip/sig.v1` must carry a signature matching at least one
+    /// of these fingerprints. #302.
+    #[arg(long = "signer")]
+    pub signers: Vec<PathBuf>,
+
     #[arg(short = 'q', long)]
     pub quiet: bool,
 }
@@ -100,6 +110,17 @@ pub fn run(args: ClusterArgs) -> Result<()> {
     }
     if args.k == 0 {
         bail!("tzip cluster: --k must be >= 1");
+    }
+
+    // Verify archive signature before reading sidecars. #302.
+    if !args.no_verify {
+        crate::resolve_cmd::verify_signature_public(&args.archive, &args.signers)
+            .with_context(|| {
+                format!(
+                    "verify signature on {} (pass --no-verify to skip)",
+                    args.archive
+                )
+            })?;
     }
 
     // 1. Load vectors sidecar.

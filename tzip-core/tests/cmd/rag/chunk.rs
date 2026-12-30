@@ -357,3 +357,43 @@ fn chunk_pdf_with_no_text_is_skipped_with_warning() {
     assert!(entries.contains("real.pdf"), "real.pdf missing from chunks: {entries:?}");
     assert!(!entries.contains("blank.pdf"), "blank.pdf should have been skipped: {entries:?}");
 }
+
+/// `tzip chunk --signer <key>` on an unsigned archive must bail —
+/// otherwise a user who thinks they've asked for authenticity gets
+/// silent pass-through. Mirrors `tzip resolve`'s contract. #302.
+#[test]
+fn chunk_signer_flag_bails_on_unsigned_archive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    fs::write(cwd.join("doc.txt"), b"hello world\n").unwrap();
+    let (ok, _, err) = run(cwd, &["create", "arch.zip", "doc.txt", "-q"]);
+    assert!(ok, "create: {err}");
+
+    // Signer path doesn't need to exist — the sig sentinel is missing,
+    // so the verifier short-circuits before loading the key.
+    let (ok, _, err) = run(cwd, &["chunk", "arch.zip", "--signer", "nonexistent.pem", "-q"]);
+    assert!(!ok, "expected chunk to fail with --signer on unsigned archive");
+    assert!(
+        err.contains("--signer") || err.contains("sentinel"),
+        "unexpected error: {err}"
+    );
+}
+
+/// `tzip chunk --no-verify` lets the operator opt out explicitly.
+/// Covers the escape hatch for exploratory / read-only cases.
+#[test]
+fn chunk_no_verify_bypasses_signature_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    fs::write(cwd.join("doc.txt"), b"hello world\n").unwrap();
+    let (ok, _, err) = run(cwd, &["create", "arch.zip", "doc.txt", "-q"]);
+    assert!(ok, "create: {err}");
+
+    // Even with --signer set to a bogus path, --no-verify should
+    // bypass the sig check entirely.
+    let (ok, _, err) = run(
+        cwd,
+        &["chunk", "arch.zip", "--no-verify", "--signer", "nonexistent.pem", "-q"],
+    );
+    assert!(ok, "chunk with --no-verify should succeed: {err}");
+}

@@ -88,6 +88,17 @@ pub struct ChunkArgs {
     #[arg(long)]
     pub identity: Vec<PathBuf>,
 
+    /// Skip signature verification. Only use on trusted inputs. Same
+    /// semantics as `tzip resolve --no-verify`. #302.
+    #[arg(long = "no-verify")]
+    pub no_verify: bool,
+
+    /// Verifying ML-DSA-65 public key. Repeatable. When supplied,
+    /// `.tzip/sig.v1` must carry a signature matching at least one
+    /// of these fingerprints. #302.
+    #[arg(long = "signer")]
+    pub signers: Vec<PathBuf>,
+
     /// Quiet: suppress stderr progress / summary line.
     #[arg(short = 'q', long)]
     pub quiet: bool,
@@ -165,6 +176,20 @@ pub fn run(args: ChunkArgs) -> Result<()> {
     }
     if args.with_manifest && args.output.is_some() {
         bail!("tzip chunk: --with-manifest and --output are mutually exclusive");
+    }
+
+    // Identity + authenticity check before we read anything. Over a
+    // long-horizon ingest loop, a tampered archive silently flowing
+    // through `tzip chunk` would poison every downstream sidecar.
+    // Mirror `tzip resolve` / `tzip ask` semantics. #302.
+    if !args.no_verify {
+        crate::resolve_cmd::verify_signature_public(&args.archive, &args.signers)
+            .with_context(|| {
+                format!(
+                    "verify signature on {} (pass --no-verify to skip)",
+                    args.archive
+                )
+            })?;
     }
 
     // Identify the archive. For local files we compute the SHA once

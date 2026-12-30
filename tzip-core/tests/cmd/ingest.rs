@@ -102,6 +102,59 @@ fn ingest_creates_archive_with_queryable_metadata() {
 }
 
 #[test]
+fn ingest_rerun_on_unchanged_dir_is_a_noop() {
+    // #184: nightly cron on an unchanged corpus must not rewrite
+    // the archive or drop sidecars.
+    let tmp = tempfile::tempdir().unwrap();
+    let dls = tmp.path().join("downloads");
+    fs::create_dir_all(&dls).unwrap();
+    fs::write(dls.join("one.pdf"), tiny_pdf("One", "A")).unwrap();
+    fs::write(dls.join("two.pdf"), tiny_pdf("Two", "B")).unwrap();
+
+    // First run: create.
+    run(tmp.path(), &["ingest", "papers.zip", "downloads", "-q"]);
+    let size_1 = fs::metadata(tmp.path().join("papers.zip")).unwrap().len();
+    let mtime_1 = fs::metadata(tmp.path().join("papers.zip")).unwrap().modified().unwrap();
+
+    // Second run: no source change → idempotent no-op.
+    let out = run(tmp.path(), &["ingest", "papers.zip", "downloads"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("idempotent no-op"),
+        "second ingest should log idempotent no-op: {stderr}"
+    );
+    assert!(
+        stderr.contains("unchanged=2"),
+        "no-op summary should report unchanged=2: {stderr}"
+    );
+
+    let size_2 = fs::metadata(tmp.path().join("papers.zip")).unwrap().len();
+    let mtime_2 = fs::metadata(tmp.path().join("papers.zip")).unwrap().modified().unwrap();
+    assert_eq!(size_1, size_2, "archive size must not change on no-op re-run");
+    assert_eq!(mtime_1, mtime_2, "archive mtime must not change on no-op re-run");
+}
+
+#[test]
+fn ingest_summary_reports_imported_and_unchanged_counts() {
+    // #184: partial add → summary breaks down imported vs unchanged.
+    let tmp = tempfile::tempdir().unwrap();
+    let dls = tmp.path().join("downloads");
+    fs::create_dir_all(&dls).unwrap();
+    fs::write(dls.join("one.pdf"), tiny_pdf("One", "A")).unwrap();
+    fs::write(dls.join("two.pdf"), tiny_pdf("Two", "B")).unwrap();
+    run(tmp.path(), &["ingest", "papers.zip", "downloads", "-q"]);
+
+    // Drop a new PDF into the same dir; existing two unchanged.
+    fs::write(dls.join("three.pdf"), tiny_pdf("Three", "C")).unwrap();
+    let out = run(tmp.path(), &["ingest", "papers.zip", "downloads"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("imported=1") && stderr.contains("unchanged=2"),
+        "summary must break down imported vs unchanged: {stderr}"
+    );
+}
+
+#[test]
 fn ingest_append_mode_adds_to_existing_archive() {
     if !have_duckdb() {
         eprintln!("skipping: duckdb not on PATH");

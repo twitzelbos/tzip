@@ -65,7 +65,7 @@ fskit = ["dep:security-framework", "dep:cbindgen"]
 # #181: reversible PDF-stream recompression via preflate. Enabling this
 # feature links the LGPL-licensed `cabac` crate transitively through
 # `preflate-rs`; keep it opt-in so the default BSD-3 build stays clean.
-# See `src/pdf.rs` for the roundtrip API.
+# See `src/pdf/preflate.rs` for the roundtrip API.
 pdf-preflate = ["dep:preflate-rs"]
 # #182 phase 1: PDF metadata extraction (/Info dict, page count, pdf
 # version) via `lopdf`. Enables `tzip create --pdf-metadata` which

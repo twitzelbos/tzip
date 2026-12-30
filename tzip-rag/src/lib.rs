@@ -23,6 +23,7 @@
 pub mod uri;
 pub mod chunk;
 pub mod embed;
+pub mod schema_version;
 pub mod store;
 pub mod graphrag;
 pub mod query;

@@ -40,7 +40,7 @@ pub enum VectorsLoadError {
     #[error("vectors sidecar row {row} has null vector")]
     NullVector { row: usize },
     #[error("vectors sidecar schema/version: {0}")]
-    SchemaVersion(#[from] crate::store::SchemaVersionError),
+    SchemaVersion(#[from] crate::schema_version::SchemaVersionError),
 }
 
 /// Per-row metadata on an embedded chunk, plus the in-memory vector offset.
@@ -104,7 +104,7 @@ impl VectorIndex {
                     .collect()
             })
             .unwrap_or_default();
-        crate::store::check_schema_version(
+        crate::schema_version::check_schema_version(
             kv_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())),
             "tzip-vectors",
             ".tzip/vectors.v1.parquet",

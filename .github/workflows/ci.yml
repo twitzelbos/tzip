@@ -56,9 +56,9 @@ jobs:
           echo "$BIN" >> "$GITHUB_PATH"
           "$BIN/rust-analyzer" --version
       - name: Install deslop-please
-        run: cargo install --locked deslop-please@0.1.4
+        run: cargo install --locked deslop-please@0.3.0
       - name: Run deslop-please
-        run: deslop-please
+        run: deslop-please --allow .deslop-allow
 
   test:
     name: test (${{ matrix.os }})

@@ -149,7 +149,7 @@ pub mod keygen;
 #[path = "cmd/pqc/sign.rs"]
 pub mod sign;
 #[cfg(feature = "pdf-metadata")]
-#[path = "cmd/pdf_search.rs"]
+#[path = "cmd/pdf/search.rs"]
 pub mod pdf_search;
 
 // tzip-RAG foundation: `tzip chunk` + `tzip resolve` subcommands live
@@ -189,21 +189,21 @@ pub mod llm_labeler;
 
 // #181: reversible PDF-stream recompression. Behind
 // `--features pdf-preflate` because preflate-rs transitively pulls
-// in LGPL `cabac`; see `src/pdf.rs` for the roundtrip API + roadmap.
+// in LGPL `cabac`; see `src/pdf/preflate.rs` for the roundtrip API + roadmap.
 #[cfg(feature = "pdf-preflate")]
-#[path = "pdf.rs"]
+#[path = "pdf/preflate.rs"]
 pub mod pdf;
 
 // #182: PDF metadata extraction via lopdf. Behind `--features
 // pdf-metadata` so the default build doesn't pay the parser cost.
 #[cfg(feature = "pdf-metadata")]
-#[path = "pdf_metadata.rs"]
+#[path = "pdf/metadata.rs"]
 pub mod pdf_metadata;
 
 // #182 phase 2: per-page PDF text extraction (shares the `lopdf`
 // dep with `pdf_metadata`, so same feature gate).
 #[cfg(feature = "pdf-metadata")]
-#[path = "pdf_fulltext.rs"]
+#[path = "pdf/fulltext.rs"]
 pub mod pdf_fulltext;
 
 // ── Platform-gated modules (also live under `src/platform/`) ──────────────

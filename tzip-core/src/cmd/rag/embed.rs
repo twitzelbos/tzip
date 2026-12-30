@@ -349,6 +349,9 @@ fn inline_chunk(args: &EmbedArgs) -> Result<(Option<String>, Vec<Chunk>)> {
         signers: Vec::new(),
         quiet: true,
         incremental: false,
+        // Inline chunking is non-incremental anyway; `force` is a
+        // guard on the --incremental merge path, so it's a no-op here.
+        force: false,
     };
 
     chunk::run(chunk_args).context("tzip embed: inline chunking failed")?;

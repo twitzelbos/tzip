@@ -379,6 +379,75 @@ fn chunk_signer_flag_bails_on_unsigned_archive() {
     );
 }
 
+/// `tzip chunk --incremental` must refuse to merge against a prior
+/// sidecar built with different chunking params — otherwise every
+/// chunk id rotates and downstream embedders silently re-embed the
+/// whole corpus. #303.
+#[test]
+fn chunk_incremental_refuses_params_mismatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    fs::write(
+        cwd.join("doc.txt"),
+        b"one two three four five six seven eight nine ten eleven twelve\n",
+    )
+    .unwrap();
+
+    let (ok, _, err) = run(cwd, &["create", "arch.zip", "doc.txt", "-q"]);
+    assert!(ok, "create: {err}");
+
+    // Baseline chunk with chunk-size=20.
+    let (ok, _, err) = run(
+        cwd,
+        &["chunk", "arch.zip", "--with-manifest", "--chunk-size", "20",
+          "--chunk-overlap", "4", "-q"],
+    );
+    assert!(ok, "baseline chunk: {err}");
+
+    // Incremental with chunk-size=40 — different params → every id rotates.
+    let (ok, _, err) = run(
+        cwd,
+        &["chunk", "arch.zip", "--with-manifest", "--incremental",
+          "--chunk-size", "40", "--chunk-overlap", "4"],
+    );
+    assert!(!ok, "expected chunk --incremental to refuse param change");
+    assert!(
+        err.contains("chunking_params_hash") || err.contains("--force"),
+        "unexpected error for params mismatch: {err}"
+    );
+}
+
+/// `tzip chunk --incremental --force` must accept the params change
+/// even though every chunk id rotates. The operator is acknowledging
+/// that they expect a full re-encode downstream.
+#[test]
+fn chunk_incremental_force_accepts_params_mismatch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    fs::write(
+        cwd.join("doc.txt"),
+        b"one two three four five six seven eight nine ten eleven twelve\n",
+    )
+    .unwrap();
+
+    let (ok, _, err) = run(cwd, &["create", "arch.zip", "doc.txt", "-q"]);
+    assert!(ok, "create: {err}");
+
+    let (ok, _, err) = run(
+        cwd,
+        &["chunk", "arch.zip", "--with-manifest", "--chunk-size", "20",
+          "--chunk-overlap", "4", "-q"],
+    );
+    assert!(ok, "baseline chunk: {err}");
+
+    let (ok, _, err) = run(
+        cwd,
+        &["chunk", "arch.zip", "--with-manifest", "--incremental", "--force",
+          "--chunk-size", "40", "--chunk-overlap", "4", "-q"],
+    );
+    assert!(ok, "chunk --incremental --force should succeed: {err}");
+}
+
 /// `tzip chunk --no-verify` lets the operator opt out explicitly.
 /// Covers the escape hatch for exploratory / read-only cases.
 #[test]

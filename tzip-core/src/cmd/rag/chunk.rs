@@ -436,8 +436,37 @@ pub(crate) fn read_existing_chunks_sidecar(
     let text = std::str::from_utf8(&bytes)
         .context("prior chunks sidecar is not valid UTF-8")?;
     let mut lines = text.lines();
-    // First line is the run header — skip (we don't need it for diffing).
-    let _ = lines.next();
+    // First line is the run header. Validate `schema` + `version`
+    // before trusting the rest of the file — a future v2 sidecar read
+    // through a v1 incremental merge would silently lose chunks. #301.
+    // `RunHeader` uses `&'static str` for schema/version so we can't
+    // deserialize borrowed strs from `bytes`; peek as JSON Value.
+    let header_line = lines
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("prior chunks sidecar is empty — no run header"))?;
+    let header_val: serde_json::Value = serde_json::from_str(header_line)
+        .context("parse prior chunks sidecar run header")?;
+    let header_schema = header_val
+        .get("schema")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if header_schema != "tzip-chunks" {
+        bail!(
+            "prior {CHUNKS_SIDECAR_NAME} has schema={:?}, expected \"tzip-chunks\"",
+            header_schema
+        );
+    }
+    let header_version = header_val
+        .get("version")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if header_version != "v1" {
+        bail!(
+            "prior {CHUNKS_SIDECAR_NAME} was written with version={:?} but this \
+             tzip supports \"v1\" — upgrade tzip to read it",
+            header_version
+        );
+    }
     let mut out = Vec::new();
     for (lineno, line) in lines.enumerate() {
         if line.trim().is_empty() {

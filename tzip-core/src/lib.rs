@@ -185,6 +185,9 @@ pub mod classify_cmd;
 #[path = "cmd/rag/cluster.rs"]
 pub mod cluster_cmd;
 #[cfg(feature = "rag")]
+#[path = "cmd/rag/ingest.rs"]
+pub mod rag_ingest_cmd;
+#[cfg(feature = "rag")]
 #[path = "cmd/rag/llm_labeler.rs"]
 pub mod llm_labeler;
 

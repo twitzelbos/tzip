@@ -19,6 +19,8 @@ pub use crate::ask_cmd::{AskArgs, AskModeArg, OutputFormatArg};
 #[cfg(feature = "rag")]
 pub use crate::classify_cmd::ClassifyArgs;
 #[cfg(feature = "rag")]
+pub use crate::rag_ingest_cmd::RagIngestArgs;
+#[cfg(feature = "rag")]
 pub use crate::cluster_cmd::{ClusterArgs, LabelViaArg};
 
 impl UserSetFlags {
@@ -164,6 +166,11 @@ pub enum Cmd {
     /// optional --label-via llm for auto-naming clusters. #294.
     #[cfg(feature = "rag")]
     Cluster(ClusterArgs),
+    /// One-shot RAG pipeline orchestrator: chunk → embed → cluster
+    /// in order, with signature verification done once up front. #305.
+    #[cfg(feature = "rag")]
+    #[command(name = "rag-ingest")]
+    RagIngest(RagIngestArgs),
 }
 
 // ── Create ─────────────────────────────────────────────────────────────────

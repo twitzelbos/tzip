@@ -404,6 +404,10 @@ name = "rag_classify_cluster"
 path = "tests/cmd/rag/classify_cluster.rs"
 required-features = ["rag"]
 [[test]]
+name = "rag_ingest"
+path = "tests/cmd/rag/ingest.rs"
+required-features = ["rag"]
+[[test]]
 name = "crash_matrix"
 path = "tests/zip/crash_matrix.rs"
 [[test]]

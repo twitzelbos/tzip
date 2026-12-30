@@ -132,6 +132,8 @@ fn main() -> Result<()> {
         cli::Cmd::Classify(args) => tzip::classify_cmd::run(args),
         #[cfg(feature = "rag")]
         cli::Cmd::Cluster(args) => tzip::cluster_cmd::run(args),
+        #[cfg(feature = "rag")]
+        cli::Cmd::RagIngest(args) => tzip::rag_ingest_cmd::run(args),
     }
 }
 

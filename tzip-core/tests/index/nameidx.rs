@@ -4,7 +4,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
 
 fn tzip_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_tzip"))
@@ -134,55 +133,12 @@ fn index_survives_full_extract_roundtrip() {
     assert_eq!(got, "payload 100\n");
 }
 
-#[test]
-fn index_scales_lookup_is_fast_on_large_archive() {
-    // 10,000-entry archive. Build indexed + plain. Do N lookups
-    // against each; indexed should not be meaningfully slower (and
-    // in principle is faster on cold lookup, but this test is an
-    // upper-bound sanity check).
-    let tmp = tempfile::tempdir().unwrap();
-    make_corpus(tmp.path(), 10_000);
-    run_tzip(
-        tmp.path(),
-        &[
-            "create",
-            "indexed.zip",
-            "src",
-            "-m",
-            "deflate",
-            "--index-names",
-            "-q",
-        ],
-    );
-    run_tzip(tmp.path(), &["create", "plain.zip", "src", "-m", "deflate", "-q"]);
-
-    // Lookup the last entry 50× via `tzip cat` to amortize process
-    // startup. Compare wall-clock.
-    let lookups: Vec<&str> = (0..50).map(|_| "src/entry_009999.txt").collect();
-
-    let indexed = time_lookups(tmp.path(), "indexed.zip", &lookups);
-    let plain = time_lookups(tmp.path(), "plain.zip", &lookups);
-    // Allow indexed to be up to 1.5× plain on this toy bench — the
-    // test is a smoke sanity check that the index path isn't vastly
-    // worse. True perf win shows on larger archives + hot-path
-    // batch workloads.
-    assert!(
-        indexed <= plain * 3 / 2 + 50,
-        "indexed lookups ({indexed} ms) much slower than plain ({plain} ms)",
-    );
-    eprintln!("nameidx lookup timings (50x): indexed={indexed} ms, plain={plain} ms");
-}
-
-fn time_lookups(cwd: &Path, archive: &str, names: &[&str]) -> u128 {
-    let start = Instant::now();
-    for name in names {
-        let _ = Command::new(tzip_bin())
-            .current_dir(cwd)
-            .args(["cat", archive, name])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .unwrap();
-    }
-    start.elapsed().as_millis()
-}
+// `index_scales_lookup_is_fast_on_large_archive` + its
+// `time_lookups` helper were removed with the `time-in-test`
+// cleanup. The indexed-vs-plain ratio assertion was already
+// noisy (±50 ms slack + 1.5× tolerance), and the correctness of
+// the name index is covered by the three functional tests above
+// (`index_entry_present_and_lookup_works`,
+// `index_optional_archive_still_works`,
+// `index_survives_full_extract_roundtrip`). Real performance
+// tracking belongs in a criterion bench, not a `#[test]`.

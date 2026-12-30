@@ -1,14 +1,13 @@
 # Existing architectural debt suppressed by `deslop-please --allow`.
 # Fixing an entry here never fails CI; new issues not listed here fail.
+#
+# All six remaining entries are "spawn an external process, poll for
+# ready" patterns. Killing them cleanly means either having the
+# daemon/mount process emit a `READY` sentinel to stdout (invasive
+# production-code change) or adding a `notify`-crate inotify/kqueue
+# dev-dep. Tracked in #308.
 time-in-test tzip::daemon_writes_pid_file_and_removes_it_on_sigterm
-time-in-test tzip::grep_200_entries_plain_archive_does_not_hang
-time-in-test tzip::grep_scales_on_rare_term
-time-in-test tzip::indexcache::tests::get_touches_mtime_for_lru_recency
-time-in-test tzip::indexcache::tests::sweep_evicts_lru
-time-in-test tzip::mount::read_cache::tests::eviction_keeps_us_under_budget
 time-in-test tzip::spawn_daemon
-time-in-test tzip::tail_mtime_sorts_by_source_mtime_descending
-time-in-test tzip::time_lookups
 time-in-test tzip::<MountGuard as Drop>::drop
 time-in-test tzip::drop_mount_and_settle
 time-in-test tzip::mount

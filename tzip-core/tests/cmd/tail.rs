@@ -100,8 +100,6 @@ fn tail_added_returns_last_n_by_cdr_position() {
 
 #[test]
 fn tail_mtime_sorts_by_source_mtime_descending() {
-    use std::time::{SystemTime, UNIX_EPOCH};
-
     let tmp = tempfile::tempdir().unwrap();
     // Three files with distinct, far-apart mtimes so DOS's
     // 2-second resolution doesn't collapse them into ties.
@@ -121,10 +119,8 @@ fn tail_mtime_sorts_by_source_mtime_descending() {
             .expect("run touch");
         assert!(status.success());
     }
-    // Workaround: `touch -t` requires a reference year we can
-    // actually represent; verify we're on a system that
-    // accepted the input before trusting mtimes.
-    let _ = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    // (The `touch -t` calls above already assert success, so the
+    // previous `SystemTime::now()` sanity probe here was a no-op.)
 
     run(
         tmp.path(),

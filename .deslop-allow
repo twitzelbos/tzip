@@ -9,3 +9,7 @@ time-in-test tzip::mount::read_cache::tests::eviction_keeps_us_under_budget
 time-in-test tzip::spawn_daemon
 time-in-test tzip::tail_mtime_sorts_by_source_mtime_descending
 time-in-test tzip::time_lookups
+time-in-test tzip::<MountGuard as Drop>::drop
+time-in-test tzip::drop_mount_and_settle
+time-in-test tzip::mount
+time-in-test tzip::write_identity_on_v1_archive_warns_with_narrowing_opt_in

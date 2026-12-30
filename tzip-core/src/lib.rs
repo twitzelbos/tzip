@@ -18,6 +18,7 @@ pub mod cli;
 pub mod method;
 pub mod options;
 pub mod pipeline;
+#[path = "zip/sevenz.rs"]
 pub mod sevenz;
 #[path = "update/local.rs"]
 pub mod update;
@@ -119,17 +120,17 @@ pub mod walker;
 // ── Subcommands (`src/cmd/`) ──────────────────────────────────────────────
 #[path = "cmd/bench.rs"]
 pub mod bench;
-#[path = "cmd/diff.rs"]
+#[path = "cmd/inspect/diff.rs"]
 pub mod diff;
-#[path = "cmd/tail.rs"]
+#[path = "cmd/inspect/tail.rs"]
 pub mod tail;
-#[path = "cmd/find.rs"]
+#[path = "cmd/inspect/find.rs"]
 pub mod find;
-#[path = "cmd/grep.rs"]
+#[path = "cmd/inspect/grep.rs"]
 pub mod grep;
 #[path = "cmd/hash.rs"]
 pub mod hash;
-#[path = "cmd/jq.rs"]
+#[path = "cmd/inspect/jq.rs"]
 pub mod jq;
 #[path = "cmd/reader.rs"]
 pub mod reader;

@@ -191,6 +191,13 @@ fn touch_atime(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn set_mtime_seconds_ago(path: &Path, secs: u64) {
+        let now = std::fs::metadata(path).unwrap().modified().unwrap();
+        let past = now - std::time::Duration::from_secs(secs);
+        let f = std::fs::File::options().write(true).open(path).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(past)).unwrap();
+    }
+
     #[test]
     fn get_on_empty_cache_returns_none() {
         let tmp = tempfile::tempdir().unwrap();
@@ -233,14 +240,19 @@ mod tests {
         // older entries to be evicted.
         let c = ReadCache::open(tmp.path(), 100).unwrap();
         let big = vec![0u8; 40];
+        // Pin each entry's mtime right after writing — before the
+        // next `put`'s evict_to_fit sees it — so eviction order is
+        // deterministic regardless of filesystem mtime granularity.
+        // Done via filetime, no polling.
         c.put(1, &big);
-        // Sleep briefly so the next insert has a strictly-later
-        // atime. Filesystem atime granularity varies.
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        set_mtime_seconds_ago(&c.path_for(1), 4);
         c.put(2, &big);
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        set_mtime_seconds_ago(&c.path_for(2), 3);
         c.put(3, &big);
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        // `put(3)` evicts the oldest (= `1`), so don't touch
+        // path_for(1) past this point. `2` and `3` survive.
+        set_mtime_seconds_ago(&c.path_for(2), 2);
+        set_mtime_seconds_ago(&c.path_for(3), 1);
         c.put(4, &big);
 
         // After 4×40 = 160 inserts into a 100-byte budget, at

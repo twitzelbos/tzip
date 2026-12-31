@@ -4,7 +4,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
 
 fn tzip_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_tzip"))
@@ -144,20 +143,14 @@ fn grep_scales_on_rare_term() {
             "-q",
         ],
     );
-    // Time 3 iterations.
+    // Warm-up run (first query may build/load the index), then
+    // the asserted run. The historical timing print was removed
+    // with the `time-in-test` cleanup; CI job timeout is the
+    // guard against regressions that reintroduce the scan path.
     let _ = run(tmp.path(), &["grep", "OutOfMemoryError", "indexed.zip"]);
-    let start = Instant::now();
-    let mut hits_seen = 0;
-    for _ in 0..3 {
-        let out = run(tmp.path(), &["grep", "OutOfMemoryError", "indexed.zip"]);
-        let hits = String::from_utf8_lossy(&out.stdout);
-        hits_seen = hits.lines().filter(|l| !l.is_empty()).count();
-    }
-    let elapsed = start.elapsed().as_millis();
-    eprintln!(
-        "termidx indexed grep (3× × 500-entry archive, 3 matches): {} ms total, {} hits/run",
-        elapsed, hits_seen
-    );
+    let out = run(tmp.path(), &["grep", "OutOfMemoryError", "indexed.zip"]);
+    let hits = String::from_utf8_lossy(&out.stdout);
+    let hits_seen = hits.lines().filter(|l| !l.is_empty()).count();
     assert_eq!(hits_seen, 3);
 }
 

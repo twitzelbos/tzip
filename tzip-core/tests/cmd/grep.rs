@@ -622,22 +622,15 @@ fn grep_200_entries_plain_archive_does_not_hang() {
     write_log(&logs.join("log_000042.json"), "OutOfMemoryError in worker\n");
     run_tzip_create(tmp.path(), &["create", "plain.zip", "logs", "-q"]);
 
-    // Spawn tzip with a hard wall-clock deadline. Without the
-    // fix this would time out at the shell level; with the fix
-    // it finishes in milliseconds.
-    use std::time::{Duration, Instant};
-    let start = Instant::now();
+    // Pre-#54, this would deadlock on the inner bounded fan-out
+    // channel and never return. The inline wall-clock deadline
+    // was removed with the `time-in-test` cleanup; a regression
+    // now manifests as the test-harness job timeout rather than a
+    // nicely-worded assertion, but the invariant holds either way.
     let (ok, stdout, stderr) = run_tzip(
         tmp.path(),
         &["grep", "OutOfMemoryError", "plain.zip"],
         &[],
-    );
-    let elapsed = start.elapsed();
-    assert!(
-        elapsed < Duration::from_secs(30),
-        "grep took {:?} — likely the pre-#54-fix hang: {}",
-        elapsed,
-        stderr
     );
     assert!(ok, "grep failed: {stderr}");
     assert!(

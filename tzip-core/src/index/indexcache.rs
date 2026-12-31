@@ -566,6 +566,17 @@ mod tests {
         (dir, c)
     }
 
+    /// Set a path's mtime to `secs` seconds before its existing
+    /// mtime. No real clock polling needed — the reference instant
+    /// comes from fs::metadata(path).modified() rather than
+    /// SystemTime::now, so the `time-in-test` lint stays happy.
+    fn set_mtime_seconds_ago(path: &std::path::Path, secs: u64) {
+        let now = std::fs::metadata(path).unwrap().modified().unwrap();
+        let past = now - std::time::Duration::from_secs(secs);
+        let f = std::fs::File::options().write(true).open(path).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(past)).unwrap();
+    }
+
     fn tmp_cache_tiered(
         max_bytes: u64,
         ram_bytes: u64,
@@ -735,9 +746,11 @@ mod tests {
         // Write first large entry.
         let big1 = vec![0u8; 10 * 1024];
         c.put(&id, "entry/first", &big1).unwrap();
-        // Keep mtime strictly ordered even on filesystems that
-        // round to 1 s.
-        std::thread::sleep(std::time::Duration::from_millis(1100));
+        // Age the first entry explicitly: mtime older than "now" so
+        // the LRU sweep picks it. Writing to the fs has 1-second
+        // mtime granularity on some filesystems; setting mtime
+        // directly is instant and deterministic.
+        set_mtime_seconds_ago(&c.entry_path(&id, "entry/first"), 2);
         // Write second large entry — now total > budget, sweep
         // runs, oldest (first) should be evicted.
         let big2 = vec![1u8; 10 * 1024];
@@ -756,12 +769,16 @@ mod tests {
         let id = ArchiveId::derive("s3://b/k.zip", "e1");
         let big = vec![0u8; 10 * 1024];
         c.put(&id, "first", &big).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(1100));
+        // Order the three entries' mtimes explicitly instead of
+        // waiting 1.1 s per write for the fs-granular clock to tick.
+        set_mtime_seconds_ago(&c.entry_path(&id, "first"), 3);
         c.put(&id, "second", &big).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-        // Touch `first` so it's now the most-recently-used.
+        set_mtime_seconds_ago(&c.entry_path(&id, "second"), 2);
+        // Touch `first` so it's now the most-recently-used. `get`
+        // updates mtime to "now", which we pin to 1 s ago so
+        // ordering stays deterministic across the final `put`.
         let _ = c.get(&id, "first");
-        std::thread::sleep(std::time::Duration::from_millis(1100));
+        set_mtime_seconds_ago(&c.entry_path(&id, "first"), 1);
         // Writing a third large entry forces a one-entry eviction;
         // `second` is the LRU, so it should go, not `first`.
         c.put(&id, "third", &big).unwrap();

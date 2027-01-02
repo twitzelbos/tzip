@@ -195,6 +195,11 @@ pub fn compute_chunking_params_hash(args: &ChunkArgs) -> String {
         "chunk_overlap": args.chunk_overlap,
         "format": format_name,
         "pdf_pages": args.pdf_pages,
+        // Bump whenever `tzip_rag::chunk::text::chunk_text`'s
+        // algorithm changes in a way that produces different chunks
+        // for the same (text, size, overlap). Old sidecars detect
+        // the mismatch via chunking_params_hash and re-chunk.
+        "algorithm": "recursive-v1",
     });
     let mut h = Sha256::new();
     h.update(canonical.to_string().as_bytes());
